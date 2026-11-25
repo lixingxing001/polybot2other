@@ -213,6 +213,23 @@ class PublicFeed:
     def __init__(self):
         self.history_cache = {}
 
+    def daily_history(self, anchor):
+        if anchor not in self.history_cache:
+            hour = datetime.fromtimestamp(anchor, UTC).hour
+            candles = public_json(
+                BINANCE + "/klines",
+                {
+                    "symbol": "BTCUSDT",
+                    "interval": "1d",
+                    "timeZone": str(24 - hour),
+                    "endTime": anchor * 1000 - 1,
+                    "limit": 366,
+                },
+            )
+            history = close_history(candles, anchor)
+            self.history_cache = {anchor: history}
+        return self.history_cache[anchor]
+
     def scan(self, p, now):
         try:
             event = public_json(GAMMA + "/events/slug/" + p["event"])
@@ -229,21 +246,7 @@ class PublicFeed:
         anchor = p["cut"] if formal else p["cut"] - 86_400
         if anchor > now:
             anchor -= 86_400
-        if anchor not in self.history_cache:
-            hour = datetime.fromtimestamp(anchor, UTC).hour
-            candles = public_json(
-                BINANCE + "/klines",
-                {
-                    "symbol": "BTCUSDT",
-                    "interval": "1d",
-                    "timeZone": str(24 - hour),
-                    "endTime": anchor * 1000 - 1,
-                    "limit": 366,
-                },
-            )
-            history = close_history(candles, anchor)
-            self.history_cache = {anchor: history}
-        spot, returns = self.history_cache[anchor]
+        spot, returns = self.daily_history(anchor)
         spot_at = anchor
         if not formal:
             bars = public_json(BINANCE + "/klines", {"symbol": "BTCUSDT", "interval": "1m", "limit": 3})

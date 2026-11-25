@@ -124,56 +124,59 @@ class TailLedger:
             or not snapshot["cut"] * 1000 <= placed_ms < (snapshot["cut"] + DECISION_WINDOW) * 1000
         ):
             return
-        chosen, reason = snapshot["chosen"], snapshot["reason"]
         with self.db:
-            if self.seen(snapshot["day"]):
-                return
-            if not reason:
-                px = round(chosen["bid"] * SCALE)
-                if (
-                    not 30000 <= px <= 70000
-                    or not book["bids"]
-                    or not book["asks"]
-                    or book["bids"][0][0] != px
-                    or book["asks"][0][0] != round(chosen["ask"] * SCALE)
-                    or px % book["tick"]
-                    or not 0 <= placed_ms - book["received_ms"] <= 4000
-                    or not -2000 <= placed_ms - book["source_ms"] <= BOOK_MAX_AGE_MS
-                ):
-                    raise ValueError("入场复核盘口已变化，等待整组重新读取")
-                target = (STAKE * SCALE // px) // 10000 * 10000
-                if target < book["minimum"]:
-                    reason = "预算不足以满足官方最小份额"
-                accounts = self._accounts(self.db, placed_ms // 1000)
-                if any(
-                    a["available"] < STAKE / SCALE or a["exposure"] + STAKE / SCALE > EXPOSURE_CAP / SCALE
-                    for a in accounts
-                ):
-                    reason = "模拟账户可用资金或同方向额度不足"
-            status = "SKIPPED" if reason else "QUEUED"
-            self.db.execute(
-                """INSERT INTO rounds(day,event,cut,end_at,status,reason,decision,slug,condition_id,
-                token,strike,placed_ms,expires,px,target,ahead,entry_book) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    snapshot["day"],
-                    snapshot["event"],
-                    snapshot["cut"],
-                    snapshot["end"],
-                    status,
-                    reason,
-                    encode(snapshot),
-                    chosen and chosen["slug"],
-                    chosen and chosen["condition"],
-                    chosen and chosen["token"],
-                    chosen and chosen["strike"],
-                    None if reason else placed_ms,
-                    None if reason else placed_ms // 1000 + ORDER_LIFE,
-                    0 if reason else px,
-                    0 if reason else target,
-                    0 if reason else book["bids"][0][1],
-                    None if reason else encode(book_evidence(book)),
-                ),
-            )
+            self._write_decision(snapshot, book, placed_ms, snapshot["day"])
+
+    def _write_decision(self, snapshot, book, placed_ms, key):
+        chosen, reason = snapshot["chosen"], snapshot["reason"]
+        if self.seen(key):
+            return
+        if not reason:
+            px = round(chosen["bid"] * SCALE)
+            if (
+                not 30000 <= px <= 70000
+                or not book["bids"]
+                or not book["asks"]
+                or book["bids"][0][0] != px
+                or book["asks"][0][0] != round(chosen["ask"] * SCALE)
+                or px % book["tick"]
+                or not 0 <= placed_ms - book["received_ms"] <= 4000
+                or not -2000 <= placed_ms - book["source_ms"] <= BOOK_MAX_AGE_MS
+            ):
+                raise ValueError("入场复核盘口已变化，等待整组重新读取")
+            target = (STAKE * SCALE // px) // 10000 * 10000
+            if target < book["minimum"]:
+                reason = "预算不足以满足官方最小份额"
+            accounts = self._accounts(self.db, placed_ms // 1000)
+            if any(
+                a["available"] < STAKE / SCALE or a["exposure"] + STAKE / SCALE > EXPOSURE_CAP / SCALE
+                for a in accounts
+            ):
+                reason = "模拟账户可用资金或同方向额度不足"
+        status = "SKIPPED" if reason else "QUEUED"
+        self.db.execute(
+            """INSERT INTO rounds(day,event,cut,end_at,status,reason,decision,slug,condition_id,
+            token,strike,placed_ms,expires,px,target,ahead,entry_book) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                key,
+                snapshot["event"],
+                snapshot["cut"],
+                snapshot["end"],
+                status,
+                reason,
+                encode(snapshot),
+                chosen and chosen["slug"],
+                chosen and chosen["condition"],
+                chosen and chosen["token"],
+                chosen and chosen["strike"],
+                None if reason else placed_ms,
+                None if reason else min(placed_ms // 1000 + ORDER_LIFE, snapshot["end"]),
+                0 if reason else px,
+                0 if reason else target,
+                0 if reason else book["bids"][0][1],
+                None if reason else encode(book_evidence(book)),
+            ),
+        )
 
     def missed(self, p):
         reason = "观察窗口结束，未取得可核验的完整行情"

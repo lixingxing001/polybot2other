@@ -76,25 +76,24 @@ class TailRunner:
             self.ledger.remember("scheduled", p)
             self.scan_after = 0
         formal = p["cut"] <= now
-        if now < self.scan_after or self.ledger.seen(p["day"]):
+        if not formal or now < self.scan_after or self.ledger.seen(p["day"]):
             return
-        self.scan_after = min(now + 90, p["cut"]) if not formal else now + 10
+        self.scan_after = now + 10
         try:
             view = self.feed.scan(p, now)
-            if formal:
-                b = None
-                if not view["reason"]:
-                    candidate = view["chosen"]
-                    b = self.feed.book(candidate)
-                    if not b["bids"] or not b["asks"]:
-                        raise ValueError("缺少可核验的双边盘口")
-                    candidate["bid"] = b["bids"][0][0] / 1_000_000
-                    candidate["ask"] = b["asks"][0][0] / 1_000_000
-                    if not 0.03 <= candidate["bid"] <= 0.07:
-                        view["reason"] = "当前可挂买价超出 3～7 美分"
-                    elif candidate["probability"] < candidate["bid"] + 0.03:
-                        view["reason"] = "按当前挂单价计算，优势不足 3 个百分点"
-                self.ledger.decide(view, b, time.time_ns() // 1_000_000)
+            b = None
+            if not view["reason"]:
+                candidate = view["chosen"]
+                b = self.feed.book(candidate)
+                if not b["bids"] or not b["asks"]:
+                    raise ValueError("缺少可核验的双边盘口")
+                candidate["bid"] = b["bids"][0][0] / 1_000_000
+                candidate["ask"] = b["asks"][0][0] / 1_000_000
+                if not 0.03 <= candidate["bid"] <= 0.07:
+                    view["reason"] = "当前可挂买价超出 3～7 美分"
+                elif candidate["probability"] < candidate["bid"] + 0.03:
+                    view["reason"] = "按当前挂单价计算，优势不足 3 个百分点"
+            self.ledger.decide(view, b, time.time_ns() // 1_000_000)
             self.ledger.remember("observation", view)
             self.ledger.remember("feed", {"ok": True, "at": int(time.time()), "message": ""})
         except Exception as exc:
@@ -106,16 +105,28 @@ class StatusHandler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path not in ("/health", "/api/status"):
+        quotes = self.server.quotes
+        if self.path == "/api/quotes" and quotes:
+            body = {k: v for k, v in quotes.state.items() if k != "preview"}
+            body.update(as_of=time.time(), mode="PAPER_ONLY", strategy=self.server.strategy)
+        elif self.path in ("/health", "/api/status"):
+            now = int(time.time())
+            data = self.server.ledger_type.snapshot(self.server.db_path, now)
+            age = now - (data.get("heartbeat") or 0)
+            if self.path == "/health":
+                body = {"ok": 0 <= age <= 180, "strategy": data["strategy"], "mode": "PAPER_ONLY", "heartbeat_age": age}
+            else:
+                body = data
+                if quotes:
+                    q = quotes.state
+                    body["quote_interval"] = q["interval"]
+                    preview = q.get("preview")
+                    if preview and preview["event"] == data.get("scheduled", {}).get("event") and now < preview["cut"]:
+                        body["observation"] = preview
+                        body["feed"] = {"ok": q["ok"], "at": q["attempt_at"], "message": q["message"]}
+        else:
             self.send_error(404)
             return
-        now = int(time.time())
-        data = self.server.ledger_type.snapshot(self.server.db_path, now)
-        age = now - (data.get("heartbeat") or 0)
-        if self.path == "/health":
-            body = {"ok": 0 <= age <= 180, "strategy": data["strategy"], "mode": "PAPER_ONLY", "heartbeat_age": age}
-        else:
-            body = data
         payload = json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
         self.send_response(200 if self.path != "/health" or body["ok"] else 503)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -125,7 +136,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def run_service(ledger_type, runner_type, feed_type, filename, port, description):
+def run_service(ledger_type, runner_type, feed_type, filename, port, description, *, quote_period=None, daily_history=False):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--port", type=int, default=port)
@@ -142,6 +153,14 @@ def run_service(ledger_type, runner_type, feed_type, filename, port, description
         server.db_path = path
         server.ledger_type = ledger_type
         ledger.remember("heartbeat", int(time.time()))
+        server.quotes = None
+        quote_thread = None
+        if quote_period:
+            from .tail_quotes import DailyQuotes
+            server.quotes = DailyQuotes(quote_period, daily_history)
+            server.strategy = ledger_type.snapshot(path, int(time.time()))["strategy"]
+            quote_thread = threading.Thread(target=server.quotes.run, args=(stop,), daemon=True)
+            quote_thread.start()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         runner = runner_type(ledger, feed_type())
@@ -154,13 +173,17 @@ def run_service(ledger_type, runner_type, feed_type, filename, port, description
                 ledger.remember("heartbeat", int(time.time()))
                 stop.wait(8)
         finally:
+            stop.set()
+            if quote_thread:
+                quote_thread.join(timeout=1)
             server.shutdown()
             server.server_close()
             ledger.close()
 
 
 def main():
-    run_service(TailLedger, TailRunner, PublicFeed, "tail-r1.sqlite3", 8795, "TAIL-R1 独立日度模拟盘")
+    run_service(TailLedger, TailRunner, PublicFeed, "tail-r1.sqlite3", 8795, "TAIL-R1 独立日度模拟盘",
+                quote_period=next_period, daily_history=True)
 
 
 if __name__ == "__main__":

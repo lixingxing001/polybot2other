@@ -240,11 +240,11 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
         self._send_json(payload, include_body)
 
-    def _tail_snapshot(self, include_body=True, *, monthly=False):
-        expected = "TAIL_R1_MONTHLY_TOUCH_PAPER_V1" if monthly else "TAIL_R1_DAILY_PAPER_V1"
-        conn = HTTPConnection("127.0.0.1", 8796 if monthly else 8795, timeout=2)
+    def _tail_snapshot(self, include_body=True):
+        expected, port, path = self._tail_routes[urllib.parse.urlparse(self.path).path]
+        conn = HTTPConnection("127.0.0.1", port, timeout=2)
         try:
-            conn.request("GET", "/api/status")
+            conn.request("GET", path)
             response = conn.getresponse()
             if response.status != 200:
                 raise ValueError("runner unavailable")
@@ -258,13 +258,19 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
         self._send_json(data, include_body)
 
+    _tail_routes = {
+        "/api/tail-r1": ("TAIL_R1_DAILY_PAPER_V1", 8795, "/api/status"),
+        "/api/tail-r1/quotes": ("TAIL_R1_DAILY_PAPER_V1", 8795, "/api/quotes"),
+        "/api/tail-r1/monthly": ("TAIL_R1_MONTHLY_TOUCH_PAPER_V1", 8796, "/api/status"),
+        "/api/tail-r1/intraday": ("TAIL_R1_DAILY_5M_PAPER_V1", 8797, "/api/status"),
+        "/api/tail-r1/intraday/quotes": ("TAIL_R1_DAILY_5M_PAPER_V1", 8797, "/api/quotes"),
+    }
+
     def do_HEAD(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
-        if path == "/api/tail-r1/monthly":
-            return self._tail_snapshot(include_body=False, monthly=True)
-        if path == "/api/tail-r1":
+        if path in self._tail_routes:
             return self._tail_snapshot(include_body=False)
         if path == "/api/first-strong-paper":
             return self._first_strong_snapshot(include_body=False)
@@ -369,9 +375,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
-        if path == "/api/tail-r1/monthly":
-            return self._tail_snapshot(monthly=True)
-        if path == "/api/tail-r1":
+        if path in self._tail_routes:
             return self._tail_snapshot()
         if path == "/api/tail-r1/live":
             try:

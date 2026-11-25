@@ -41,3 +41,10 @@ body[data-page="tail"] .top-actions { display: none; }
 #tail-month-content details { margin: 14px 0 0; }
 #tail-month-content summary { cursor: pointer; font-weight: 650; }
 #tail-month-content [data-state="error"] { color: var(--amber); }
+#tail-intraday-panel { margin-bottom: 16px; }
+#tail-intraday-content, .tail-quotes { padding: 0 18px 14px; min-width: 0; }
+#tail-intraday-content details, .tail-quotes details { margin: 10px 0; }
+#tail-intraday-content summary, .tail-quotes summary { font-weight: 650; cursor: pointer; }
+#tail-intraday-content .table-wrap, .tail-quotes .table-wrap { overflow-x: auto; }
+#tail-intraday-content th, #tail-intraday-content td, .tail-quotes td { white-space: nowrap; }
+.tail-quotes p[data-state="error"] { color: var(--amber); }

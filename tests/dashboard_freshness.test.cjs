@@ -85,3 +85,11 @@ test("TAIL identifies the current decision and continues showing earlier orders 
   assert.match(withRound({day:"current", status:"SKIPPED"}), /本期跳过/);
   assert.match(tailState({...tail, heartbeat:1310, rounds:[{day:"current", status:"SKIPPED"}]}, 1310, false)[1], /本期跳过/);
 });
+
+test("TAIL uses successful quote receipt time to detect a stalled three-second preview", () => {
+  const current = {...tail, scheduled: {...tail.scheduled, event: "november"}, quote_interval: 3};
+  const quote = {event: "november", ok: true, at: 999};
+  assert.match(tailState(current, 1000, false, quote)[1], /盘前监测/);
+  assert.match(tailState(current, 1012, false, quote)[1], /扫描延迟/);
+  assert.match(tailState(current, 1000, false, {...quote, ok: false, message:"行情限流"})[2], /行情限流/);
+});

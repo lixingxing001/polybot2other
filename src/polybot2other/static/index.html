@@ -6,7 +6,7 @@
     <title>EdgePulse</title>
     <link rel="icon" type="image/svg+xml" href="/static/edgepulse.svg">
     <link rel="stylesheet" href="/static/styles.css?v=20261113-five-live-strategies">
-    <link rel="stylesheet" href="/static/tail-r1.css?v=4">
+    <link rel="stylesheet" href="/static/tail-r1.css?v=6">
     <link rel="stylesheet" href="/static/paper-growth.css?v=20261119-league">
   </head>
   <body>
@@ -740,6 +740,12 @@
             <button id="tail-month-refresh" type="button">刷新月度数据</button></div>
           <div id="tail-month-content"><p role="status">正在读取月度模拟盘…</p></div>
         </section>
+        <section class="panel tail-panel" id="tail-intraday-panel" aria-labelledby="tail-intraday-title">
+          <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 日度模拟盘</div><h2 id="tail-intraday-title">BTC 日度看跌 · 每 5 分钟判断</h2></div>
+            <button id="tail-intraday-refresh" type="button">刷新模拟记录</button></div>
+          <div id="tail-intraday-quotes" class="tail-quotes"></div>
+          <div id="tail-intraday-content"><p role="status">正在读取五分钟判断记录…</p></div>
+        </section>
         <section class="panel tail-panel" id="tail-live-panel" aria-labelledby="tail-live-title">
           <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 真实钱包</div><h2 id="tail-live-title">日度看跌实盘</h2></div>
             <strong id="tail-live-status" role="status">正在连接</strong></div>
@@ -754,7 +760,7 @@
           <details><summary>实盘判断与持仓记录</summary><div id="tail-live-history"></div></details>
         </section>
         <section class="panel tail-panel">
-          <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 独立模拟盘</div><h2>BTC 日度看跌</h2></div>
+          <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 原版模拟盘 · 到期前 24 小时判断一次</div><h2>BTC 日度看跌</h2></div>
             <button id="tail-refresh" type="button">更新数据</button></div>
           <section class="tail-activity" id="tail-activity" data-tone="wait" aria-label="模拟盘运行状态">
             <p class="tail-activity-state"><span aria-hidden="true"></span><strong id="tail-state" role="status">正在连接模拟盘</strong></p>
@@ -765,6 +771,7 @@
               <div><dt>本期正式判断（北京时间）</dt><dd id="tail-cut">—</dd><dd id="tail-countdown">—</dd></div>
             </dl>
           </section>
+          <div id="tail-daily-quotes" class="tail-quotes"></div>
           <div id="tail-content"><p role="status">正在读取独立模拟账本…</p></div>
         </section>
       </section>
@@ -821,7 +828,8 @@
     <script src="/static/paper-growth.js?v=20261122-settle"></script>
     <script src="/static/tail-live.js?v=1"></script>
     <script src="/static/tail-month.js?v=1"></script>
-    <script src="/static/tail-r1.js?v=4"></script>
+    <script src="/static/tail-intraday.js?v=1"></script>
+    <script src="/static/tail-r1.js?v=5"></script>
     <script src="/static/app.js?v=20261125-tail"></script>
   </body>
 </html>

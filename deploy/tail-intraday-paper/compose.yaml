@@ -1,0 +1,32 @@
+name: edgepulse-tail-intraday
+services:
+  intraday:
+    image: ${TAIL_INTRADAY_IMAGE:-edgepulse:tail-intraday-paper}
+    build:
+      context: ../..
+      dockerfile: deploy/tail-intraday-paper/Dockerfile
+    container_name: edgepulse-tail-intraday-paper
+    network_mode: host
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 160m
+    cpus: 0.30
+    pids_limit: 64
+    volumes:
+      - type: bind
+        source: ${TAIL_INTRADAY_DATA_DIR:-/opt/edgepulse/tail-intraday/data}
+        target: /intraday-data
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8797/health',timeout=3)); assert d['ok'] and d['strategy']=='TAIL_R1_DAILY_5M_PAPER_V1'"]
+      interval: 30s
+      timeout: 6s
+      start_period: 40s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: 3m, max-file: "2"}

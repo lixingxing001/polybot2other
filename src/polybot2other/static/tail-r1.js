@@ -13,6 +13,8 @@
   let latest;
   let clockOrigin;
   let failure = "";
+  let quote;
+  const quotes = window.TailIntraday.watchQuotes("tail-daily-quotes", "/api/tail-r1/quotes", "TAIL_R1_DAILY_PAPER_V1", value => { quote = value; updateActivity(); });
   const opened = new Set();
   const element = (tag, value, cls) => {
     const node = document.createElement(tag);
@@ -84,18 +86,21 @@
     if (value < 3600) return Math.floor(value / 60) + " 分 " + value % 60 + " 秒前";
     return Math.floor(value / 3600) + " 小时 " + Math.floor(value / 60) % 60 + " 分前";
   }
-  function activityState(d, now, unavailable) {
+  function activityState(d, now, unavailable, quote) {
     if (unavailable) return ["error", "页面连接中断，正在重试", d ? "以下是服务器上次返回的记录。" : "暂时无法读取服务器上的模拟盘状态。"];
     if (!d) return ["wait", "正在连接模拟盘", "正在读取服务器状态。"];
     if (!d.heartbeat || d.heartbeat > now + 2 || now - d.heartbeat > 180) {
       return ["error", "后台心跳待确认", "页面能连上服务器，但还没有有效的近期心跳。"];
     }
-    if (d.feed?.ok === false) return ["warn", "后台运行中 · 行情读取失败", d.feed.message || "正在重试公开行情接口。"];
+    if (quote && quote.event === d.scheduled?.event && !quote.ok) return ["warn", "后台运行中 · 行情暂时不可用", quote.message];
+    if (d.feed?.ok === false && (now >= d.scheduled?.cut || !quote?.ok)) return ["warn", "后台运行中 · 行情读取失败", d.feed.message || "正在重试公开行情接口。"];
     const current = d.rounds.find(r => r.day === d.scheduled?.day);
     const obs = d.observation;
     const samePeriod = obs && obs.day === d.scheduled?.day;
-    const scanLate = !current && samePeriod && now - obs.at > 180;
-    if (scanLate) return ["warn", "后台运行中 · 行情扫描延迟", "超过 3 分钟没有新的成功扫描，下面保留上一次行情。"];
+    const hasQuote = quote && quote.event === d.scheduled?.event;
+    const lastScan = hasQuote ? quote.at : samePeriod && obs.at;
+    const deadline = hasQuote || d.quote_interval === 3 ? 12 : 180;
+    if (!current && lastScan && now - lastScan > deadline) return ["warn", "后台运行中 · 行情扫描延迟", "最近一次成功扫描已超过 " + deadline + " 秒。"];
     const problem = d.rounds.find(r => !r.settlement && r.issue);
     if (problem) return ["warn", "后台运行中 · 有记录待核对", problem.day + " 到期合约 · " + problem.issue];
     const order = d.rounds.find(r => r.status === "QUEUED" || r.status === "CONFIRMING");
@@ -114,16 +119,15 @@
     if (!d.scheduled?.cut) return ["wait", "后台已启动 · 正在读取计划", "收到正式判断时间后会显示倒计时。"];
     if (now >= d.scheduled.cut) return ["ok", "后台运行中 · 正在判断是否挂单", "已到本期正式判断时间，正在等待本期决定写入账本。"];
     if (!samePeriod || !obs.at) return ["wait", "后台运行中 · 等待本期行情", "收到本期第一轮成功扫描后会显示目标价与判断依据。"];
-    return ["ok", "后台运行中 · 盘前监测", "约每 90 秒扫描一次行情。到正式判断时间，才会决定是否挂单。"];
+    return ["ok", "后台运行中 · 盘前监测", "每 3 秒扫描一次行情，到正式判断时间再决定是否挂单。"];
   }
   function updateActivity() {
     if (!visible || document.hidden) return;
     // Count from the server's own clock, including when the last snapshot gets stuck.
     const elapsed = latest ? (performance.now() - clockOrigin) / 1000 : 0;
     const now = latest ? Math.floor(latest.as_of + elapsed) : null;
-    const [tone, title, detail] = activityState(latest, now, Boolean(failure) || elapsed > 45);
+    const [tone, title, detail] = activityState(latest, now, Boolean(failure) || elapsed > 45, quote);
     if (activity.dataset.tone !== tone) activity.dataset.tone = tone;
-    const obs = latest?.observation;
     const schedule = latest?.scheduled;
     const cut = schedule?.cut;
     const beat = latest?.heartbeat;
@@ -138,7 +142,7 @@
     const values = {
       state:title, "state-detail":detail, heartbeat:when(beat),
       "heartbeat-age":beat && beat <= now + 2 ? age(now - beat) : "尚未确认",
-      scan:when(obs?.at), "scan-detail":obs?.at ? age(now - obs.at) + " · " + (obs.strikes || []).filter(r => r.sample).length + "/" + (obs.strikes || []).length + " 个目标有报价" : "等待首次扫描",
+      scan:when(quote?.at), "scan-detail":quote?.at ? age(now - quote.at) + " · " + quote.quoted + "/" + quote.total + " 个目标有双边报价" : "等待首次扫描",
       cut:when(cut), countdown
     };
     for (const [key, value] of Object.entries(values)) {
@@ -208,6 +212,8 @@
   }
   window.TailPaper = {setVisible(value) {
     visible = value;
+    window.TailIntraday.setVisible(value);
+    quotes.setVisible(value);
     window.TailLive?.setVisible(value);
     window.TailMonthly?.setVisible(value);
     clearInterval(pollTimer);
