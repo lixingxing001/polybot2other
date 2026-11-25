@@ -1,0 +1,16 @@
+body[data-page="tail"] .top-actions { display: none; }
+.tail-panel .panel-head { align-items: center; }
+#tail-content { padding: 18px; }
+#tail-content h3 { margin: 20px 0 8px; }
+#tail-content details { margin: 15px 0; }
+#tail-content summary { cursor: pointer; font-weight: 650; }
+#tail-content .table-wrap { overflow-x: auto; }
+#tail-content td, #tail-content th { white-space: nowrap; }
+.tail-schedule,.tail-accounts { display: flex; flex-wrap: wrap; gap: 12px 24px; }
+.tail-schedule span,.tail-card span,.tail-card p { color: var(--muted); }
+.tail-accounts { margin: 20px 0; gap: 14px; }
+.tail-card { flex: 1 1 280px; padding: 16px; border: 1px solid var(--line); border-radius: 8px; background: #171c21; }
+#tail-content .tail-card h3 { margin: 0 0 13px; }
+.tail-card strong { display: block; font-size: 26px; font-variant-numeric: tabular-nums; }
+.tail-card p { margin: 6px 0; }
+.tail-warning { color: #f3c66e; }

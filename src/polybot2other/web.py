@@ -240,10 +240,29 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
         self._send_json(payload, include_body)
 
+    def _tail_snapshot(self, include_body=True):
+        conn = HTTPConnection("127.0.0.1", 8795, timeout=2)
+        try:
+            conn.request("GET", "/api/status")
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError("runner unavailable")
+            data = json.load(response)
+            if data.get("strategy") != "TAIL_R1_DAILY_PAPER_V1" or data.get("mode") != "PAPER_ONLY":
+                raise ValueError("unexpected Paper account")
+        except (OSError, HTTPException, ValueError, AttributeError):
+            self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "尾部策略模拟服务暂不可用", include_body)
+            return
+        finally:
+            conn.close()
+        self._send_json(data, include_body)
+
     def do_HEAD(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
+        if path == "/api/tail-r1":
+            return self._tail_snapshot(include_body=False)
         if path == "/api/first-strong-paper":
             return self._first_strong_snapshot(include_body=False)
         if path == "/strategy-review.html":
@@ -347,6 +366,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
+        if path == "/api/tail-r1":
+            return self._tail_snapshot()
         if path == "/api/first-strong-paper":
             return self._first_strong_snapshot()
         if path == "/api/managed-live":

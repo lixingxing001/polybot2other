@@ -6,6 +6,7 @@
     <title>EdgePulse</title>
     <link rel="icon" type="image/svg+xml" href="/static/edgepulse.svg">
     <link rel="stylesheet" href="/static/styles.css?v=20261113-five-live-strategies">
+    <link rel="stylesheet" href="/static/tail-r1.css?v=1">
     <link rel="stylesheet" href="/static/paper-growth.css?v=20261119-league">
   </head>
   <body>
@@ -22,6 +23,7 @@
           <button id="nav-bot" class="app-nav-item is-active" type="button" data-nav-page="bot" aria-current="page">BTC</button>
           <button id="nav-market" class="app-nav-item retired-feature" type="button" data-nav-page="market">市场</button>
           <button id="nav-samples" class="app-nav-item retired-feature" type="button" data-nav-page="samples">样本</button>
+          <button id="nav-tail" class="app-nav-item" type="button" data-nav-page="tail">尾部策略</button>
           <button id="nav-status" class="app-nav-item" type="button" data-nav-page="status">状态</button>
         </nav>
         <div class="top-actions" role="group" aria-label="运行状态与操作">
@@ -731,6 +733,13 @@
           </div>
         </section>
       </section>
+      <section id="tail-page" class="app-page is-hidden" data-page="tail" aria-labelledby="nav-tail" aria-hidden="true">
+        <section class="panel tail-panel">
+          <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 独立模拟盘</div><h2>BTC 日度看跌</h2></div>
+            <button id="tail-refresh" type="button">更新数据</button></div>
+          <div id="tail-content"><p role="status">正在读取独立模拟账本…</p></div>
+        </section>
+      </section>
       <section id="status-page" class="app-page is-hidden" data-page="status" aria-labelledby="nav-status" aria-hidden="true">
         <section class="panel polymarket-status-panel">
           <div class="panel-head status-page-head">
@@ -782,6 +791,7 @@
     <script src="/static/strategy-league.js?v=20261122-settle"></script>
     <script src="/static/forecast-observations.js?v=20261119-forward"></script>
     <script src="/static/paper-growth.js?v=20261122-settle"></script>
-    <script src="/static/app.js?v=20261122-strong-overview"></script>
+    <script src="/static/tail-r1.js?v=1"></script>
+    <script src="/static/app.js?v=20261125-tail"></script>
   </body>
 </html>

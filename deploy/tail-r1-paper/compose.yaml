@@ -1,0 +1,45 @@
+name: edgepulse-tail-r1
+services:
+  tail-r1:
+    build:
+      context: ../..
+      dockerfile: deploy/tail-r1-paper/Dockerfile
+    image: edgepulse:tail-r1-paper
+    container_name: edgepulse-tail-r1-paper
+    command: ["python", "-m", "polybot2other.tail_paper", "--data-dir", "/tail-data"]
+    network_mode: host
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 160m
+    cpus: 0.25
+    pids_limit: 64
+    environment:
+      POLYBOT2OTHER_ENV_FILE: /dev/null
+      POLYBOT2OTHER_LIVE_TRADING_RUNTIME_ENABLED: "false"
+      POLYBOT2OTHER_MANAGED_LIVE_ENABLED: "false"
+    volumes:
+      - type: bind
+        source: ${TAIL_R1_DATA_DIR:-/opt/edgepulse/tail-r1/data}
+        target: /tail-data
+        bind: {create_host_path: false}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import json, urllib.request
+          with urllib.request.urlopen("http://127.0.0.1:8795/health", timeout=3) as response:
+              status = json.load(response)
+          assert status["ok"] and status["strategy"] == "TAIL_R1_DAILY_PAPER_V1"
+      interval: 30s
+      timeout: 6s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: 3m, max-file: "2"}
