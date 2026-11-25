@@ -207,6 +207,6 @@ class DailyQuotes:
                 delay = self.scan(pool)
                 # A slow request already consumed its interval. Explicit upstream
                 # backoff starts when the response arrives.
-                if delay == QUOTE_SECONDS:
+                if self.state["ok"]:
                     delay = max(0, started + QUOTE_SECONDS - time.monotonic())
                 stop.wait(delay)
