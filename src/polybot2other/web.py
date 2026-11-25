@@ -368,6 +368,15 @@ class Handler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         if path == "/api/tail-r1":
             return self._tail_snapshot()
+        if path == "/api/tail-r1/live":
+            try:
+                runner = self._managed_live_runner()
+                self._send_json({**runner.tail.snapshot(), "control_token": runner.control_token})
+            except PermissionError as exc:
+                self._send_error_json(HTTPStatus.FORBIDDEN, str(exc))
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
+            return
         if path == "/api/first-strong-paper":
             return self._first_strong_snapshot()
         if path == "/api/managed-live":
@@ -668,6 +677,15 @@ class Handler(BaseHTTPRequestHandler):
                 payload = self._read_json_body()
                 paused = _read_bool(payload, "paused")
                 self._send_json(self.server.bot.set_paper_trading_paused(paused))
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+        if self.path == "/api/tail-r1/live/settings":
+            try:
+                runner = self._managed_live_runner(write=True)
+                self._send_json(runner.tail.configure(self._read_json_body()))
+            except PermissionError as exc:
+                self._send_error_json(HTTPStatus.FORBIDDEN, str(exc))
             except ValueError as exc:
                 self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
             return

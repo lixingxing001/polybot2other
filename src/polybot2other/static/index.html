@@ -6,7 +6,7 @@
     <title>EdgePulse</title>
     <link rel="icon" type="image/svg+xml" href="/static/edgepulse.svg">
     <link rel="stylesheet" href="/static/styles.css?v=20261113-five-live-strategies">
-    <link rel="stylesheet" href="/static/tail-r1.css?v=2">
+    <link rel="stylesheet" href="/static/tail-r1.css?v=3">
     <link rel="stylesheet" href="/static/paper-growth.css?v=20261119-league">
   </head>
   <body>
@@ -734,6 +734,19 @@
         </section>
       </section>
       <section id="tail-page" class="app-page is-hidden" data-page="tail" aria-labelledby="nav-tail" aria-hidden="true">
+        <section class="panel tail-panel" id="tail-live-panel" aria-labelledby="tail-live-title">
+          <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 真实钱包</div><h2 id="tail-live-title">日度看跌实盘</h2></div>
+            <strong id="tail-live-status" role="status">正在连接</strong></div>
+          <form id="tail-live-form" class="tail-live-controls">
+            <label>退出方式<select id="tail-live-mode" disabled><option value="hold">持有到官方结算</option><option value="recover">翻倍先收回本金，剩余持有到结算</option></select></label>
+            <label>每期最多投入（美元）<input id="tail-live-budget" type="number" min="1" max="30" step="0.01" value="5" required disabled></label>
+            <button id="tail-live-save" type="submit" disabled>保存设置</button>
+            <button id="tail-live-toggle" type="button" disabled>开启实盘新开仓</button>
+          </form>
+          <p id="tail-live-wallet"></p><p id="tail-live-note"></p><p id="tail-live-feedback" role="status"></p>
+          <p class="subtle">每期最多挂一笔，15 分钟有效。关闭新开仓会撤回还在排队的买单。已成交的份额按开仓时选定的方式退出。</p>
+          <details><summary>实盘判断与持仓记录</summary><div id="tail-live-history"></div></details>
+        </section>
         <section class="panel tail-panel">
           <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 独立模拟盘</div><h2>BTC 日度看跌</h2></div>
             <button id="tail-refresh" type="button">更新数据</button></div>
@@ -800,7 +813,8 @@
     <script src="/static/strategy-league.js?v=20261122-settle"></script>
     <script src="/static/forecast-observations.js?v=20261119-forward"></script>
     <script src="/static/paper-growth.js?v=20261122-settle"></script>
-    <script src="/static/tail-r1.js?v=2"></script>
+    <script src="/static/tail-live.js?v=1"></script>
+    <script src="/static/tail-r1.js?v=3"></script>
     <script src="/static/app.js?v=20261125-tail"></script>
   </body>
 </html>

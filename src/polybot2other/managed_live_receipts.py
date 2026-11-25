@@ -65,7 +65,7 @@ def _amount(units):
     return result
 
 
-def order_receipt_amounts(receipt, *, tx_hash, order_hash, owner, exchange, side, token_id):
+def order_receipt_amounts(receipt, *, tx_hash, order_hash, owner, exchange, side, token_id, maker_takers=None):
     """Sum unique matching events. Ignore counterparty orders and FeeCharged fees."""
     if not (HASH.fullmatch(tx_hash) and HASH.fullmatch(order_hash)
             and ADDRESS.fullmatch(owner) and ADDRESS.fullmatch(exchange)):
@@ -83,6 +83,24 @@ def order_receipt_amounts(receipt, *, tx_hash, order_hash, owner, exchange, side
     if not str(token_id).isdecimal():
         raise ValueError("缺少可验证的本地代币编号")
 
+    counterparties = {_topic(exchange)}
+    if maker_takers is not None:
+        if not maker_takers or any(not HASH.fullmatch(h) for h in maker_takers):
+            raise ReceiptPending("挂单成交正在等待对手订单凭证")
+        counterparties = set()
+        for log in receipt["logs"]:
+            topics = log.get("topics") if isinstance(log, dict) else None
+            if not isinstance(topics, list) or len(topics) != 4:
+                continue
+            signature, taker_hash, party, recipient = (str(t).lower() for t in topics)
+            if (signature == ORDER_FILLED and taker_hash in maker_takers and recipient == _topic(exchange)
+                    and re.fullmatch(r"0x0{24}[0-9a-f]{40}", party)
+                    and str(log.get("address", "")).lower() == exchange.lower()
+                    and str(log.get("transactionHash", "")).lower() == tx_hash
+                    and str(log.get("blockHash", "")).lower() == block_hash and not log.get("removed")):
+                counterparties.add(party)
+        if not counterparties:
+            raise ReceiptPending("挂单成交尚未匹配同一链上交易的对手订单")
     events = {}
     for log in receipt["logs"]:
         topics = log.get("topics") if isinstance(log, dict) else None
@@ -93,7 +111,7 @@ def order_receipt_amounts(receipt, *, tx_hash, order_hash, owner, exchange, side
         if str(log.get("address", "")).lower() != exchange.lower():
             continue
         if (len(topics) != 4 or str(topics[2]).lower() != _topic(owner)
-                or str(topics[3]).lower() != _topic(exchange)):
+                or str(topics[3]).lower() not in counterparties):
             raise ValueError("Polygon 成交的钱包或撮合身份与本地订单不一致")
         if log.get("removed"):
             raise ReceiptPending("Polygon 成交区块正在重新确认")
@@ -151,6 +169,7 @@ def confirmed_receipt_fills(http, order, info, trades, *, chain_id, funder):
         fill, detail = order_receipt_amounts(
             receipt, tx_hash=tx_hash, order_hash=order["external_id"], owner=funder,
             exchange=exchange, side=order["action"], token_id=order["token_id"],
+            maker_takers={row["maker_taker_hash"] for row in rows} if "maker_taker_hash" in rows[0] else None,
         )
         # Another CLOB row for this tx can arrive on a later poll. Never apportion
         # an aggregate event across unidentified trades at their rounded prices.

@@ -17,12 +17,13 @@ from .managed_live_recovery import (FINALIZE_MIN_CHECKS, FINALIZE_MIN_SPAN_SECON
                                    finalization_evidence, direct_order_evidence)
 
 EXIT_SETTLE_LIVE = "FORECAST_EXIT_SETTLE"
+TAIL_LIVE = "TAIL_R1_DAILY_LIVE"
 STRATEGIES = {"MAIN": "主账户", "MAIN_OPTIMIZED": "主账户（优化版）",
               "MAIN_ADAPTIVE": "主账户自适应成长版", "MAIN_OPTIMIZED_FAST": "主账户（优化极速赚钱版）",
               "MAIN_OPTIMIZED_PLUS": "主账户（优化进阶版）", EXIT_SETTLE_LIVE: "拿到官方结算",
               first_strong.KEY: first_strong.LABEL}
 RETIRED_STRATEGIES = {"VALUE_CONFIRM_V1": "价值确认 V1", "MAIN_TP_SL": "主账户止盈止损"}
-STRATEGY_LABELS = {**STRATEGIES, **RETIRED_STRATEGIES}
+STRATEGY_LABELS = {**STRATEGIES, **RETIRED_STRATEGIES, TAIL_LIVE: "TAIL-R1 日度看跌"}
 ACTIVE_ORDER_STATES = ("PREPARED", "SUBMITTING", "PENDING", "UNKNOWN", "QUARANTINED")
 BUDGET_ERROR = "官方成交费用超出预算，需核对"
 BUDGET_TOLERANCE_MICROS = 10
@@ -79,6 +80,15 @@ class ManagedLiveStore:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript("""
           CREATE TABLE IF NOT EXISTS live_config(id INTEGER PRIMARY KEY CHECK(id=1),json TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS tail_live_config(id INTEGER PRIMARY KEY CHECK(id=1),
+            enabled INTEGER NOT NULL DEFAULT 0,mode TEXT NOT NULL DEFAULT 'hold',
+            budget REAL NOT NULL DEFAULT 5,revision INTEGER NOT NULL DEFAULT 0,armed_at REAL NOT NULL DEFAULT 0);
+          INSERT OR IGNORE INTO tail_live_config(id) VALUES(1);
+          CREATE TABLE IF NOT EXISTS tail_live_days(day TEXT PRIMARY KEY,at REAL NOT NULL,
+            mode TEXT NOT NULL,reason TEXT NOT NULL,order_id TEXT UNIQUE REFERENCES orders(id),expires INTEGER);
+          CREATE TABLE IF NOT EXISTS tail_cancel_requests(order_id TEXT PRIMARY KEY REFERENCES orders(id));
+          CREATE TABLE IF NOT EXISTS tail_live_checks(day TEXT PRIMARY KEY,cut INTEGER NOT NULL,mode TEXT NOT NULL,
+            last_detail TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS loss_limit_resets(
             strategy_id TEXT PRIMARY KEY,reset_at REAL NOT NULL,position_pnl_json TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS wallet_identity(id INTEGER PRIMARY KEY CHECK(id=1),identity TEXT NOT NULL);
@@ -190,6 +200,7 @@ class ManagedLiveStore:
     def update_config(self, payload):
         with self.lock:
             config = self.config()
+            master_was_on = config["enabled"]
             if not isinstance(payload, dict) or set(payload)-{"enabled", "strategies"}:
                 raise ValueError("实盘设置字段不支持")
             if "enabled" in payload:
@@ -221,7 +232,17 @@ class ManagedLiveStore:
             config["revision"] += 1
             with self.conn:
                 self.conn.execute("UPDATE live_config SET json=? WHERE id=1", (json.dumps(config),))
+                if payload.get("enabled") is False:
+                    self.request_tail_cancels()
+                elif not master_was_on and config["enabled"]:
+                    self.conn.execute("UPDATE tail_live_config SET armed_at=? WHERE enabled=1", (time.time(),))
             return config
+
+    def request_tail_cancels(self):
+        # Called inside the switch transaction so even a quick OFF -> ON cancels that order.
+        self.conn.execute("""INSERT OR IGNORE INTO tail_cancel_requests
+            SELECT id FROM orders WHERE strategy_id=? AND action='BUY'
+            AND state IN ('PREPARED','SUBMITTING','PENDING','UNKNOWN','QUARANTINED')""", (TAIL_LIVE,))
 
     def bind_wallet(self, identity):
         with self.lock, self.conn:
@@ -245,13 +266,26 @@ class ManagedLiveStore:
 
     def prepare_order(self, external_id, strategy_id, market, token_id, outcome, action,
                       limit_price, cash=0, shares=0, position_id=None, reason="", now=None, adaptive_decision=None,
-                      fast_decision=None, plus_decision=None):
+                      fast_decision=None, plus_decision=None, tail_entry=None):
         now = time.time() if now is None else now
         with self.lock, self.conn:
             if strategy_id not in STRATEGY_LABELS or action not in ("BUY", "SELL"):
                 raise ValueError("未知策略或订单方向")
-            if action == "BUY" and strategy_id not in STRATEGIES:
+            if action == "BUY" and strategy_id not in STRATEGIES and strategy_id != TAIL_LIVE:
                 raise ValueError("该策略已移除，禁止新开仓")
+            if (tail_entry is not None) != (strategy_id == TAIL_LIVE and action == "BUY"):
+                raise ValueError("尾部实盘买单须绑定当期判断")
+            if tail_entry is not None:
+                settings = self.conn.execute("SELECT * FROM tail_live_config WHERE id=1").fetchone()
+                if (not self.config()["enabled"] or not settings["enabled"]
+                        or settings["revision"] != tail_entry["revision"] or cash != settings["budget"]
+                        or settings["mode"] != tail_entry["mode"] or outcome != "No" or token_id != market.down_token
+                        or not 0.03 <= limit_price <= 0.07 or not 0 < shares
+                        or not settings["armed_at"] <= market.started_at <= now < market.started_at + 300
+                        or not now + 60 < tail_entry["expires"] <= now + 901):
+                    raise ValueError("尾部实盘开关、金额或当期挂单时段已变化")
+                if self.conn.execute("SELECT 1 FROM tail_live_days WHERE day=?", (tail_entry["day"],)).fetchone():
+                    raise ValueError("本期尾部实盘已有正式判断")
             if not external_id or now >= market.ends_at:
                 raise ValueError("缺少订单哈希或市场已结束")
             if self.active_orders(strategy_id, market.round_id):
@@ -313,6 +347,9 @@ class ManagedLiveStore:
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,'PREPARED',?,?,?,?,?,?)""",
                 (ident, external_id, strategy_id, market.round_id, token_id, outcome, action,
                  position_id, cash, shares, limit_price, now, now, reason, adaptive_json,fast_json,plus_json))
+            if tail_entry is not None:
+                self.conn.execute("INSERT INTO tail_live_days VALUES(?,?,?,?,?,?)",
+                    (tail_entry["day"], now, tail_entry["mode"], reason, ident, tail_entry["expires"]))
             return self.order(ident)
 
     def order(self, ident):
@@ -617,6 +654,27 @@ class ManagedLiveStore:
                 self.conn.execute("""UPDATE positions SET realized_pnl=round(realized_pnl+?,6),claim_due=?,
                     remaining_shares=0,remaining_cost=0,status=?,closed_at=?,resolved_outcome=? WHERE id=?""",
                     (payout-p["remaining_cost"],payout,"REDEEMABLE" if payout else "SETTLED",now,outcome,p["id"]))
+            return True
+
+    def settle_tail(self, market, evidence):
+        payout = evidence.get("payout")
+        if (type(payout) is not int or payout not in (0, 500000, 1000000)
+                or evidence.get("official_status") != "resolved" or evidence.get("source") != "Gamma"
+                or evidence.get("condition") != market.condition_id or evidence.get("token") != market.down_token
+                or time.time() < market.ends_at):
+            raise ValueError("缺少本期尾部合约的官方结算凭证")
+        with self.lock, self.conn:
+            if self.active_orders(TAIL_LIVE, market.round_id):
+                return False
+            for p in self.positions(TAIL_LIVE, open_only=True):
+                if p["round_id"] != market.round_id or p["token_id"] != market.down_token:
+                    continue
+                # Polygon pays whole collateral micro-units, including a split resolution.
+                claim = (round(p["remaining_shares"] * 1000000) * payout // 1000000) / 1000000
+                self.conn.execute("""UPDATE positions SET realized_pnl=round(realized_pnl+?,6),claim_due=?,
+                    remaining_shares=0,remaining_cost=0,status=?,closed_at=?,resolved_outcome=? WHERE id=?""",
+                    (claim-p["remaining_cost"], claim, "REDEEMABLE" if claim else "SETTLED", time.time(),
+                     {0:"Yes", 500000:"Split", 1000000:"No"}[payout], p["id"]))
             return True
 
     def reserved_cash(self, wallet_read_started_at=0):

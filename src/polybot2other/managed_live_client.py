@@ -18,6 +18,7 @@ from .live import PolymarketLiveClient
 from .managed_live_recovery import (normalize_error, FINALIZE_AFTER_END_SECONDS,
                                     is_fak_no_match,response_acceptance_evidence,saved_fak_no_match)
 from .managed_live_receipts import ReceiptPending, confirmed_receipt_fills
+from .managed_live_store import TAIL_LIVE
 
 
 class OrderConfirmationPending(RuntimeError):
@@ -64,6 +65,7 @@ class PreparedOrder:
     signed: object
     action: str
     token_id: str
+    post_only: bool = False
 
 
 class ManagedClobClient(SDKClient):
@@ -214,6 +216,8 @@ class ManagedExchange:
             raise ValueError("缺少官方费率参数")
         info = {"fee_rate": number(fee["r"]), "fee_exponent": number(fee["e"]),
                 "tick_size": str(raw["mts"]), "neg_risk": bool(raw.get("nr", False))}
+        if "to" in fee:
+            info["taker_only"] = fee["to"] is True
         if not 0 <= info["fee_rate"] <= 1 or not 0 <= info["fee_exponent"] <= 4:
             raise ValueError("不支持的官方费率参数")
         self._market_info[key] = info
@@ -261,7 +265,6 @@ class ManagedExchange:
         if self.legacy.readiness_errors():
             raise ValueError("实盘凭据或 SDK 尚未就绪")
         sdk, client = self.client()
-        from py_clob_client_v2.order_builder.builder import get_contract_config, ExchangeOrderBuilderV1, ExchangeOrderBuilderV2
         if action == "BUY":
             ratio = maximum_fee_ratio(info["fee_rate"],info["fee_exponent"],float(info["tick_size"]),limit)
             notional = math.floor(amount/(1+ratio)*100)/100
@@ -275,18 +278,50 @@ class ManagedExchange:
         args=sdk["MarketOrderArgs"](**arguments)
         options=sdk["PartialCreateOrderOptions"](tick_size=info["tick_size"],neg_risk=info["neg_risk"])
         signed = client.create_market_order(args,options)
+        return self._prepared(client, signed, info, action, token_id)
+
+    def prepare_passive_buy(self, market, shares, limit, expires, cash, info):
+        from py_clob_client_v2.clob_types import OrderArgsV2
+        if not self.settings.live_trading_runtime_enabled or self.legacy.readiness_errors():
+            raise ValueError("实盘签名未就绪")
+        if not time.time() + 60 < expires <= market.ends_at:
+            raise ValueError("实盘挂单到期时间无效")
+        sdk, client = self.client()
+        args = OrderArgsV2(token_id=market.down_token, price=limit, size=shares, side=sdk["Side"].BUY,
+                           expiration=expires)
+        options = sdk["PartialCreateOrderOptions"](tick_size=info["tick_size"], neg_risk=info["neg_risk"])
+        signed = client.create_order(args, options)
+        spending, receiving = int(signed.makerAmount), int(signed.takerAmount)
+        if (int(signed.expiration) != expires or str(signed.tokenId) != market.down_token
+                or spending > Decimal(str(cash)) * 1_000_000 or receiving != Decimal(str(shares)) * 1_000_000
+                or spending > Decimal(str(limit)) * receiving):
+            raise ValueError("实际签名金额、价格或到期时间超出尾部策略授权")
+        return self._prepared(client, signed, info, "BUY", market.down_token, post_only=True)
+
+    @staticmethod
+    def _prepared(client, signed, info, action, token_id, post_only=False):
+        from py_clob_client_v2.order_builder.builder import get_contract_config, ExchangeOrderBuilderV2
         if int(signed.makerAmount)<=0 or int(signed.takerAmount)<=0:
             raise ValueError("订单金额或份额小于交易所签名精度")
         contracts = get_contract_config(client.signer.get_chain_id())
         is_v2 = hasattr(signed,"timestamp")
         if not is_v2:
             raise ValueError("当前自动实盘仅支持已核对的 V2 成交与费用口径")
-        contract = (contracts.neg_risk_exchange_v2 if info["neg_risk"] else contracts.exchange_v2) if is_v2 else (contracts.neg_risk_exchange if info["neg_risk"] else contracts.exchange)
-        builder = (ExchangeOrderBuilderV2 if is_v2 else ExchangeOrderBuilderV1)(contract,client.signer.get_chain_id(),client.signer)
+        contract = contracts.neg_risk_exchange_v2 if info["neg_risk"] else contracts.exchange_v2
+        builder = ExchangeOrderBuilderV2(contract,client.signer.get_chain_id(),client.signer)
         ident = str(builder.build_order_hash(builder.build_order_typed_data(signed)))
         if not ident.startswith("0x") or len(ident)!=66:
             raise ValueError("无法在提交前确定官方订单哈希")
-        return PreparedOrder(ident,signed,action,str(token_id))
+        return PreparedOrder(ident,signed,action,str(token_id),post_only)
+
+    def cancel_passive_buy(self, order):
+        from py_clob_client_v2.clob_types import OrderPayload
+        if (not self.settings.live_trading_runtime_enabled or order["strategy_id"] != TAIL_LIVE
+                or order["action"] != "BUY" or (order.get("ack_id") or order["external_id"]).lower() != order["external_id"].lower()):
+            raise ValueError("撤单与尾部实盘签名订单不符")
+        _, client = self.client()
+        # Cancellation can race a fill. Only the normal reconciler releases the reservation.
+        client.cancel_order(OrderPayload(orderID=order["external_id"]))
 
     def submit(self, prepared):
         # Called once, only after PREPARED/SUBMITTING is durable. Never blind-retry POST.
@@ -294,14 +329,17 @@ class ManagedExchange:
             raise ValueError("进程级实盘功能未启用")
         sdk, client = self.client()
         try:
-            raw = client.post_order(prepared.signed,sdk["OrderType"].FAK)
+            if getattr(prepared, "post_only", False):
+                raw = client.post_order(prepared.signed, sdk["OrderType"].GTD, post_only=True)
+            else:
+                raw = client.post_order(prepared.signed,sdk["OrderType"].FAK)
         except PolyApiException as exc:
             body=getattr(exc,"error_msg",None);status=getattr(exc,"status_code",None)
             details={k:v for k,v in normalize_error(body).items() if k not in ("order_id","explicit_rejection")}
             details.update(status="UNKNOWN",http_status=status if isinstance(status,int) else None,error_type=type(exc).__name__)
             details.update(response_has_order_id=bool(normalize_error(body)["order_id"]),
                            response_acceptance_evidence=response_acceptance_evidence(body))
-            rejected=self._definite_rejection(body,status)
+            rejected=self._definite_rejection(body,status,passive=getattr(prepared, "post_only", False))
             if rejected:return rejected
             raise OrderSubmissionUncertain(details) from None
         if not isinstance(raw,dict):raise OrderConfirmationPending("提交响应不完整，需核对订单结果")
@@ -322,7 +360,7 @@ class ManagedExchange:
                 "trade_ids":[str(t) for t in raw.get("tradeIDs",[]) if isinstance(t,str)] if isinstance(raw.get("tradeIDs"),list) else []}
 
     @staticmethod
-    def _definite_rejection(raw,http_status):
+    def _definite_rejection(raw,http_status,*,passive=False):
         # Only documented client-side refusals are terminal. Timeouts, duplicates,
         # rate limits and unrecognized 5xx/bodies remain uncertain, never reposted.
         if http_status not in (400,401,403,500):return None
@@ -330,7 +368,7 @@ class ManagedExchange:
         # An identifier in an HTTP error can identify the rejected attempt. The
         # documented FAK zero-match response is terminal unless the same body
         # also carries acceptance or fill evidence. Never confuse it with a timeout.
-        if is_fak_no_match(parsed["error_message"],http_status) and not response_acceptance_evidence(raw):
+        if not passive and is_fak_no_match(parsed["error_message"],http_status) and not response_acceptance_evidence(raw):
             return {"accepted":False,"rejected":True,"external_id":None,"identity_mismatch":False,
                     "status":"REJECTED","http_status":400,"error_code":"FAK_NO_MATCH",
                     "error_message":parsed["error_message"],"rejected_reason":"FAK 无匹配成交，本笔未成交，预算已释放",
@@ -338,6 +376,11 @@ class ManagedExchange:
         if parsed["order_id"]:return None
         if response_acceptance_evidence(raw):return None
         message=parsed["error_message"].lower().strip()
+        if passive and http_status == 400 and (message in ("post-only order crosses book", "invalid post-only order: order crosses book")
+                or parsed["error_code"] == "INVALID_POST_ONLY_ORDER"):
+            return {"accepted":False,"rejected":True,"external_id":None,"identity_mismatch":False,
+                    "status":"REJECTED","http_status":400,"error_code":"POST_ONLY_REJECTED",
+                    "error_message":parsed["error_message"],"rejected_reason":"盘口变化，交易所拒绝会立即成交的挂单","trade_ids":[]}
         if "duplicat" in message or "already" in message or "delayed" in message:return None
         if http_status==500:
             if message!="order timed out":return None
@@ -375,7 +418,12 @@ class ManagedExchange:
         if isinstance(raw,dict) and raw.get("id") and str(raw["id"]).lower()!=remote_id.lower():
             raise ValueError("官方订单编号与查询订单不一致")
         complete=isinstance(raw,dict) and bool(raw.get("id")) and bool(raw.get("status")) and raw.get("size_matched") is not None
-        params = sdk["TradeParams"](market=market.condition_id,asset_id=order["token_id"],after=int(order["created_at"])-30)
+        passive = order.get("strategy_id") == TAIL_LIVE and order["action"] == "BUY"
+        if passive and complete and any(str(raw.get(k, "")).lower() != str(value).lower()
+                for k, value in (("market", market.condition_id), ("asset_id", order["token_id"]), ("side", "BUY"))):
+            raise ValueError("官方挂单的市场、方向或代币不匹配")
+        # A complementary-token match can be indexed under the taker's other asset.
+        params = sdk["TradeParams"](market=market.condition_id,asset_id=None if passive else order["token_id"],after=int(order["created_at"])-30)
         trades=[]
         try:
             found=client.get_trades(params,only_first_page=False)
@@ -388,7 +436,11 @@ class ManagedExchange:
         confirmed_rows=[];seen={};failed_ids=set();pending=False;failed_shares=0.
         for trade in trades:
             if not isinstance(trade,dict):raise ValueError("官方成交记录格式无效")
-            if str(trade.get("taker_order_id","")).lower()!=remote_id.lower():
+            if passive:
+                trade = self._maker_leg(trade, order, market, remote_id)
+                if trade is None:
+                    continue
+            elif str(trade.get("taker_order_id","")).lower()!=remote_id.lower():
                 continue
             if str(trade.get("asset_id",""))!=order["token_id"]:
                 raise ValueError("成交的资产与本地订单不一致")
@@ -423,7 +475,11 @@ class ManagedExchange:
             except ReceiptPending as exc:
                 pending=True;receipt_reason=str(exc)
         status=str(raw.get("status","")).upper() if complete else "UNAVAILABLE"
-        terminal=status in {"MATCHED","FILLED","CANCELED","CANCELLED","EXPIRED","UNMATCHED"}
+        if passive and complete:
+            linked = raw.get("associate_trades") or []
+            if not isinstance(linked,list) or not set(linked).issubset(seen):
+                pending = True
+        terminal=status in {"MATCHED","FILLED","CANCELED","CANCELLED","EXPIRED"} or (not passive and status=="UNMATCHED")
         actual=sum(t["shares"] for t in confirmed)
         reconciled=bool(complete and terminal and evidence["trades"]=="checked" and not pending
                         and (seen or (status not in {"MATCHED","FILLED"} and not matched_ack))
@@ -443,10 +499,10 @@ class ManagedExchange:
             except Exception as exc:evidence["token_balance_error"]=type(exc).__name__
             # Missing lookup alone is never proof of a no-fill. A saved successful
             # FAK acknowledgement plus all its final receipts is independent proof.
-            if (not complete and matched_ack and expected and expected==set(seen) and not pending and evidence["trades"]=="checked"
+            if (not passive and not complete and matched_ack and expected and expected==set(seen) and not pending and evidence["trades"]=="checked"
                     and evidence["open_orders"]=="checked" and evidence["matching_open_order"] is False):
                 reconciled=True;status="CONFIRMED_RECEIPTS"
-        if (order.get("state") in ("QUARANTINED","EXPIRED_UNFILLED") and not reconciled
+        if (not passive and order.get("state") in ("QUARANTINED","EXPIRED_UNFILLED") and not reconciled
                 and not saved_fak_no_match(order)
                 and time.time()-market.ends_at>=FINALIZE_AFTER_END_SECONDS and evidence["order"]=="missing"):
             try:evidence.update(self.wallet_activity_evidence(order,market))
@@ -456,6 +512,20 @@ class ManagedExchange:
         evidence["checks_completed_at"]=time.time()
         return {"fills":confirmed,"terminal":reconciled,"no_fill":reconciled and actual==0,"status":status,
                 "pending_reason":None if reconciled else receipt_reason or reason,"evidence":evidence}
+
+    @staticmethod
+    def _maker_leg(trade, order, market, remote_id):
+        legs = [m for m in (trade.get("maker_orders") or []) if isinstance(m, dict)
+                and str(m.get("order_id", "")).lower() == remote_id.lower()]
+        if not legs:
+            return None
+        if len(legs) != 1 or str(trade.get("market", "")).lower() != market.condition_id.lower():
+            raise ValueError("官方挂单成交的市场或订单编号不匹配")
+        leg = legs[0]
+        if str(leg.get("asset_id", "")) != order["token_id"] or (leg.get("side") and str(leg["side"]).upper() != order["action"]):
+            raise ValueError("官方挂单成交的代币或方向不匹配")
+        return {**trade, "asset_id": order["token_id"], "side": order["action"], "size": leg["matched_amount"],
+                "maker_taker_hash": str(trade.get("taker_order_id", "")).lower()}
 
     def wallet_activity_evidence(self,order,market):
         """Independent Data API history; require complete pagination and matching wallet/market."""

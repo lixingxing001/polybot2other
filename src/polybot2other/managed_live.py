@@ -13,7 +13,8 @@ from .live import LiveProcessLock
 from . import first_strong_rules as first_strong
 from .models import MarketRound
 from .managed_live_store import (ManagedLiveStore, STRATEGIES, STRATEGY_LABELS, ACTIVE_ORDER_STATES,
-                                 BUDGET_ERROR, EXIT_SETTLE_LIVE, IncompleteFillReceipt)
+                                 BUDGET_ERROR, EXIT_SETTLE_LIVE, TAIL_LIVE, IncompleteFillReceipt)
+from .tail_live import TailLive
 from .managed_live_client import ManagedExchange, OrderConfirmationPending, OrderSubmissionUncertain, fee_amount, maximum_fee_ratio
 from .managed_live_signals import LiveMarketFeed, LiveSignals
 from .strategy_league import _valid_book as valid_candidate_book, RETRY_SECONDS as CANDIDATE_RETRY_SECONDS
@@ -55,6 +56,7 @@ class ManagedLiveAccounts:
         self.last_error=None;self._retry_after={};self._exit_retry_after={};self._fault=None
         self._last_tick_at=0.;self._tick_wait="等待实盘策略首次检查";self._execution_statuses={}
         self._reconcile_retry_after={}
+        self.tail = TailLive(self)
         self._wallet_wake=threading.Event();self._refresh_after=0.
         self.control_token=secrets.token_urlsafe(32)
         self.process_lock=LiveProcessLock(self.path/"wallet-orders.lock")
@@ -107,14 +109,15 @@ class ManagedLiveAccounts:
         if not self._market_paused:self.feed.start()
         self._threads=[threading.Thread(target=fn,name=name,daemon=True) for fn,name in
                        ((self._wallet_loop,"live-wallet"),(self._trading_loop,"live-strategies"),
-                        (self._reconcile_loop,"live-reconcile"),(self._valuation_loop,"live-valuation"))]
+                        (self._reconcile_loop,"live-reconcile"),(self._valuation_loop,"live-valuation"),
+                        (self.tail.run,"live-tail"))]
         for worker in self._threads:worker.start()
 
     def stop(self):
         self._stop.set();self._wallet_wake.set();self.feed.stop()
         for worker in self._threads:
             if worker is not threading.current_thread():worker.join(timeout=3)
-        if not any(t.is_alive() and t.name=="live-strategies" for t in self._threads):
+        if not any(t.is_alive() and t.name in ("live-strategies","live-tail") for t in self._threads):
             self.process_lock.release()
         if self.adaptive_model is not None:
             try:self.adaptive_model.close()
@@ -165,9 +168,9 @@ class ManagedLiveAccounts:
             self.store.reset_loss_limit(strategy_id)
         return self.snapshot()
 
-    def _access_block(self, require_wallet=False):
+    def _access_block(self, require_wallet=False, *, require_btc_feed=True):
         if not self.settings.live_trading_runtime_enabled:return "进程级实盘功能未启用"
-        if require_wallet and self._market_paused:return "BTC 行情已暂停，暂不新开仓"
+        if require_wallet and require_btc_feed and self._market_paused:return "BTC 行情已暂停，暂不新开仓"
         if self._fault:return self._fault
         if not self.process_lock.locked:return "未取得本钱包的实盘执行锁"
         with self._lock:
@@ -231,7 +234,7 @@ class ManagedLiveAccounts:
 
     def refresh_valuations(self):
         """Refresh display estimates independently of execution and new-entry switches."""
-        held=self.store.positions(open_only=True)
+        held=[p for p in self.store.positions(open_only=True) if p["strategy_id"] != TAIL_LIVE]
         wanted={}
         for position in held:
             token=position["token_id"]
@@ -296,7 +299,7 @@ class ManagedLiveAccounts:
         self.store.save_market(market)
         config=self.store.config()
         active=config["enabled"] and any(s["enabled"] for s in config["strategies"].values())
-        held=self.store.positions(open_only=True)
+        held=[p for p in self.store.positions(open_only=True) if p["strategy_id"] != TAIL_LIVE]
         if not active and not held:
             return
         try:
@@ -529,6 +532,8 @@ class ManagedLiveAccounts:
                              f"预留 ${order['requested_cash']:.2f}，计入持仓与亏损限额，禁止本市场重复开仓")
 
     def close_position(self,strategy_id,position_id,reason="手动卖出"):
+        if strategy_id == TAIL_LIVE:
+            raise ValueError("尾部持仓按入场时选择的退出方式管理")
         block=self._access_block()
         if block:raise ValueError(block)
         position=self.store.position(int(position_id))
@@ -608,6 +613,7 @@ class ManagedLiveAccounts:
                 if pending["id"] in self._inflight_submissions:continue
             order=self.store.order(pending["id"])
             if not order or order["state"] not in (*ACTIVE_ORDER_STATES,"EXPIRED_UNFILLED") or order["state"]=="PREPARED":continue
+            passive = order["strategy_id"] == TAIL_LIVE and order["action"] == "BUY"
             reviewing_activity_fault=(faults.get(order["id"])==LATE_AUDIT_FAULT and wallet_only_audit_fault(order))
             if order["id"] in faults and not reviewing_activity_fault:continue
             if order.get("ack_id") and order["ack_id"].lower()!=order["external_id"].lower():continue
@@ -639,7 +645,7 @@ class ManagedLiveAccounts:
                     reason = state.get("pending_reason") or "本单已有的成交记录与最终凭证尚未核对齐全，继续核对"
                     state = {**state, "terminal": False, "no_fill": False, "fills": [], "pending_reason": reason}
                 if state["fills"]:checked["confirmed_fills"]=state["fills"]
-                if self.store.recover_fak_no_match(order["id"],checked):
+                if not passive and self.store.recover_fak_no_match(order["id"],checked):
                     self._reconcile_retry_after.pop(order["id"],None)
                     self.store.event("reconcile_rejected",f"{STRATEGY_LABELS.get(order['strategy_id'], order['strategy_id'])} FAK 无匹配成交，已释放 ${order['requested_cash']:.2f} 预留")
                     self._wallet_wake.set()
@@ -680,9 +686,11 @@ class ManagedLiveAccounts:
                     self._reconcile_retry_after.pop(order["id"],None)
                     self.store.event("reconcile_recovered" if order["state"] in ("UNKNOWN","SUBMITTING","QUARANTINED") else "reconcile_confirmed",
                                      f"{STRATEGY_LABELS.get(order['strategy_id'], order['strategy_id'])} {order['external_id']} 官方对账已完成：{result}")
+                elif passive and state["status"] in ("LIVE","OPEN","DELAYED") and not checked.get("pending_trades") and checked.get("trades") == "checked":
+                    self.store.set_order_state(order["id"],"PENDING",self.store.order(order["id"]).get("error") if self._fault else None)
                 elif state.get("pending_reason"):
                     self._wait_for_confirmation(order,state["pending_reason"])
-                if not state["terminal"]:self._try_finalize_missing(self.store.order(order["id"]),market,checked)
+                if not state["terminal"] and not passive:self._try_finalize_missing(self.store.order(order["id"]),market,checked)
             except (OrderConfirmationPending, IncompleteFillReceipt) as exc:
                 if reviewing_activity_fault:continue
                 if order["state"]=="EXPIRED_UNFILLED":
@@ -701,8 +709,9 @@ class ManagedLiveAccounts:
                 if order["state"]=="EXPIRED_UNFILLED":continue
                 self._wait_for_confirmation(order,f"官方对账暂不可用（{detail}），等待确认")
                 self.store.record_closure_probe(order["id"],False,{})
-            self._maybe_quarantine(self.store.order(order["id"]))
-        rounds={p["round_id"] for p in self.store.positions(open_only=True)}
+            if not passive or self.store.order(order["id"])["state"] != "PENDING":
+                self._maybe_quarantine(self.store.order(order["id"]))
+        rounds={p["round_id"] for p in self.store.positions(open_only=True) if p["strategy_id"] != TAIL_LIVE}
         for slug in rounds:
             market=self.store.market(slug)
             if market["ends_at"]>time.time():continue

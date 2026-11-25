@@ -279,9 +279,20 @@ class PublicFeed:
             "reason": reason,
         }
 
-    def book(self, m):
+    def book(self, m, *, live_info=None):
         raw = public_json(CLOB + "/book", {"token_id": m["token"]})
+        if live_info is not None and (raw.get("version") not in (None, "", "ctf", "v1")
+                                      or raw.get("neg_risk") is not live_info["neg_risk"]):
+            raise ValueError("盘口交易协议或撮合合约与签名配置不符")
         return parse_book(raw, m, time.time_ns() // 1_000_000)
+
+    def live_tokens(self, p, chosen):
+        event = public_json(GAMMA + "/events/slug/" + p["event"])
+        fields = ("slug", "strike", "condition", "token")
+        if not any(all(row[k] == chosen[k] for k in fields) for row in ladder(event, p)):
+            raise ValueError("本期日度合约、目标价或下跌代币已变化")
+        row = next(row for row in event["markets"] if row["slug"] == chosen["slug"])
+        return market_tokens(row)
 
     def trades(self, m):
         params = {"condition": m["condition_id"], "side": "SELL", "taker_only": "true", "limit": 200}

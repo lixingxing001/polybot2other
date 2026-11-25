@@ -54,7 +54,7 @@ def book_evidence(book):
     }
 
 
-def recover_sale(book, total, basis, fee):
+def recover_sale(book, total, basis, fee, *, original_quantity=None, original_cost=None):
     """Only return a sale if visible depth at net 2x can recover the entire purchase cost."""
     if not total or not basis:
         return None
@@ -64,7 +64,7 @@ def recover_sale(book, total, basis, fee):
         p = Decimal(px) / SCALE
         fee_per_share = rate * (p * (1 - p)) ** exponent
         net_px = Decimal(px) - SCALE * fee_per_share
-        if net_px <= 0 or net_px * total < 2 * basis * SCALE:
+        if net_px <= 0 or net_px * (original_quantity or total) < 2 * (original_cost or basis) * SCALE:
             break
         rounded_cost = remaining + (10 if fee_per_share else 0)
         needed = int((Decimal(rounded_cost) * SCALE / net_px).to_integral_value(rounding=ROUND_CEILING))

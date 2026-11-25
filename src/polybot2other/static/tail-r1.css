@@ -26,3 +26,9 @@ body[data-page="tail"] .top-actions { display: none; }
   .tail-activity-evidence { grid-template-columns: 1fr; }
   .tail-activity { margin: 12px 12px 0; }
 }
+.tail-live-controls {display:flex;align-items:end;gap:.8rem;flex-wrap:wrap;margin:1rem 0}
+.tail-live-controls label {display:grid;gap:.35rem;color:var(--muted)}
+.tail-live-controls input {max-width:10rem}
+#tail-live-panel {margin-bottom:1rem}
+#tail-live-panel p {margin:.55rem 0}
+#tail-live-history {overflow-wrap:anywhere}
