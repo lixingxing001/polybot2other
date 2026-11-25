@@ -245,7 +245,7 @@ def test_scan_loop_uses_start_to_start_and_does_not_catch_up(monkeypatch):
 
     class Stop:
         def is_set(self):
-            return len(starts) >= 4
+            return len(starts) >= 5
 
         def wait(self, n):
             clock[0] += n
@@ -255,12 +255,12 @@ def test_scan_loop_uses_start_to_start_and_does_not_catch_up(monkeypatch):
     def scan(pool):
         starts.append(clock[0])
         clock[0] += 4.1 if len(starts) == 2 else 0.35
-        return 3
+        return 10 if len(starts) == 3 else 3
 
     monkeypatch.setattr(q, "scan", scan)
     monkeypatch.setattr("time.monotonic", lambda: clock[0])
     q.run(Stop())
-    assert starts == pytest.approx([0, 3, 9, 12])
+    assert starts == pytest.approx([0, 3, 7.1, 17.45, 20.45])
 
 
 def test_offline_intervals_leave_missed_records_without_hypothetical_trades(tmp_path):

@@ -201,14 +201,12 @@ class DailyQuotes:
         return retry
 
     def run(self, stop):
-        deadline = time.monotonic()
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="daily-spot") as pool:
             while not stop.is_set():
+                started = time.monotonic()
                 delay = self.scan(pool)
-                deadline += delay
-                # Never overlap requests or replay missed scans in a burst.
-                if deadline <= time.monotonic():
-                    deadline += QUOTE_SECONDS * (
-                        1 + int((time.monotonic() - deadline) // QUOTE_SECONDS)
-                    )
-                stop.wait(max(0, deadline - time.monotonic()))
+                # A slow request already consumed its interval. Explicit upstream
+                # backoff starts when the response arrives.
+                if delay == QUOTE_SECONDS:
+                    delay = max(0, started + QUOTE_SECONDS - time.monotonic())
+                stop.wait(delay)
