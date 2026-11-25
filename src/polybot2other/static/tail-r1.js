@@ -1,13 +1,17 @@
 (() => {
   "use strict";
   const root = document.getElementById("tail-content");
-  const buttonId = "tail-refresh";
-  const refresh = document.getElementById(buttonId);
-  if (!root || !refresh) return;
+  const refresh = document.getElementById("tail-refresh");
+  const activity = document.getElementById("tail-activity");
+  if (!root || !refresh || !activity) return;
+  const fields = Object.fromEntries(["state", "state-detail", "heartbeat", "heartbeat-age", "scan",
+    "scan-detail", "cut", "countdown"].map(key => [key, document.getElementById("tail-" + key)]));
+  const beijing = new Intl.DateTimeFormat("zh-CN", {timeZone:"Asia/Shanghai", dateStyle:"short", timeStyle:"medium", hour12:false});
   let visible = false;
-  let timer;
+  let pollTimer, clockTimer;
   let request;
   let latest;
+  let clockOrigin;
   let failure = "";
   const opened = new Set();
   const element = (tag, value, cls) => {
@@ -26,7 +30,7 @@
   }
   function when(seconds) {
     if (!seconds) return "—";
-    return new Date(seconds * 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+    return beijing.format(new Date(seconds * 1000));
   }
   function cents(value) {
     if (value == null) return "—";
@@ -74,22 +78,80 @@
     QUEUED: "挂单排队", CONFIRMING: "核对成交", FILLED: "入场已成交",
     EXPIRED: "挂单已到期", SKIPPED: "本期跳过", MISSED: "错过观察窗口"
   };
+  function age(seconds) {
+    const value = Math.max(0, Math.floor(seconds));
+    if (value < 60) return value + " 秒前";
+    if (value < 3600) return Math.floor(value / 60) + " 分 " + value % 60 + " 秒前";
+    return Math.floor(value / 3600) + " 小时 " + Math.floor(value / 60) % 60 + " 分前";
+  }
+  function activityState(d, now, unavailable) {
+    if (unavailable) return ["error", "页面连接中断，正在重试", d ? "以下是服务器上次返回的记录。" : "暂时无法读取服务器上的模拟盘状态。"];
+    if (!d) return ["wait", "正在连接模拟盘", "正在读取服务器状态。"];
+    if (!d.heartbeat || d.heartbeat > now + 2 || now - d.heartbeat > 180) {
+      return ["error", "后台心跳待确认", "页面能连上服务器，但还没有有效的近期心跳。"];
+    }
+    if (d.feed?.ok === false) return ["warn", "后台运行中 · 行情读取失败", d.feed.message || "正在重试公开行情接口。"];
+    const current = d.rounds.find(r => r.day === d.scheduled?.day);
+    const obs = d.observation;
+    const samePeriod = obs && obs.day === d.scheduled?.day;
+    const scanLate = !current && samePeriod && now - obs.at > 180;
+    if (scanLate) return ["warn", "后台运行中 · 行情扫描延迟", "超过 3 分钟没有新的成功扫描，下面保留上一次行情。"];
+    const problem = d.rounds.find(r => !r.settlement && r.issue);
+    if (problem) return ["warn", "后台运行中 · 有记录待核对", problem.day + " 到期合约 · " + problem.issue];
+    const order = d.rounds.find(r => r.status === "QUEUED" || r.status === "CONFIRMING");
+    if (order) {
+      if (order.status === "CONFIRMING" || now >= order.expires) {
+        return ["ok", "后台运行中 · 正在核对成交", "挂单已到期，正在核对有效期内的公开成交。"];
+      }
+      return ["ok", "后台运行中 · 模拟挂单排队中", "正在核对同价主动卖单，轮到本单的份额才会记为买入。"];
+    }
+    const held = d.rounds.find(r => r.filled > 0 && !r.settlement);
+    if (held) {
+      if (now >= held.end_at) return ["ok", "后台运行中 · 等待官方结算", "已有模拟持仓，正在查询到期合约的官方结果。"];
+      return ["ok", "后台运行中 · 正在跟踪持仓", "已有模拟买入，正在跟踪可卖价格和合约到期时间。"];
+    }
+    if (current) return ["ok", "后台运行中 · " + (names[current.status] || "本期已判断"), current.reason || "本期决定已写入模拟账本。"];
+    if (!d.scheduled?.cut) return ["wait", "后台已启动 · 正在读取计划", "收到正式判断时间后会显示倒计时。"];
+    if (now >= d.scheduled.cut) return ["ok", "后台运行中 · 正在判断是否挂单", "已到本期正式判断时间，正在等待本期决定写入账本。"];
+    if (!samePeriod || !obs.at) return ["wait", "后台运行中 · 等待本期行情", "收到本期第一轮成功扫描后会显示目标价与判断依据。"];
+    return ["ok", "后台运行中 · 盘前监测", "约每 90 秒扫描一次行情。到正式判断时间，才会决定是否挂单。"];
+  }
+  function updateActivity() {
+    if (!visible || document.hidden) return;
+    // Count from the server's own clock, including when the last snapshot gets stuck.
+    const elapsed = latest ? (performance.now() - clockOrigin) / 1000 : 0;
+    const now = latest ? Math.floor(latest.as_of + elapsed) : null;
+    const [tone, title, detail] = activityState(latest, now, Boolean(failure) || elapsed > 45);
+    if (activity.dataset.tone !== tone) activity.dataset.tone = tone;
+    const obs = latest?.observation;
+    const schedule = latest?.scheduled;
+    const cut = schedule?.cut;
+    const beat = latest?.heartbeat;
+    const left = cut ? Math.max(0, cut - now) : 0;
+    let countdown = "等待服务器时间";
+    if (cut) {
+      if (tone === "error") countdown = "上次收到的判断时间";
+      else if (latest.rounds.some(r => r.day === schedule.day)) countdown = "本期决定已记录";
+      else if (left === 0) countdown = "已到正式判断时间";
+      else countdown = "还有 " + Math.floor(left / 3600) + " 小时 " + Math.floor(left / 60) % 60 + " 分 " + left % 60 + " 秒";
+    }
+    const values = {
+      state:title, "state-detail":detail, heartbeat:when(beat),
+      "heartbeat-age":beat && beat <= now + 2 ? age(now - beat) : "尚未确认",
+      scan:when(obs?.at), "scan-detail":obs?.at ? age(now - obs.at) + " · " + (obs.strikes || []).filter(r => r.sample).length + "/" + (obs.strikes || []).length + " 个目标有报价" : "等待首次扫描",
+      cut:when(cut), countdown
+    };
+    for (const [key, value] of Object.entries(values)) {
+      if (fields[key].textContent !== value) fields[key].textContent = value;
+    }
+  }
   function render() {
     if (!latest) {
-      root.replaceChildren(element("p", failure || "正在读取模拟账本…", "subtle"));
+      root.replaceChildren(element("p", failure ? "模拟账本暂不可用。" : "正在读取模拟账本…", "subtle"));
       return;
     }
-    const d = latest, observation = d.observation || {}, schedule = d.scheduled || {};
+    const d = latest, observation = d.observation || {};
     const page = document.createDocumentFragment();
-    const stale = d.as_of - d.heartbeat > 180;
-    let warning = failure;
-    if (!warning && stale) warning = "模拟进程超过三分钟未更新，以下为上次快照。";
-    if (!warning && d.feed && !d.feed.ok) warning = d.feed.message;
-    if (warning) page.append(element("p", warning, "tail-warning"));
-    const info = element("div");
-    info.append(element("strong", "每日观察一次"), element("span", "本期观察（北京时间） " + when(schedule.cut)), element("span", "服务更新 " + when(d.heartbeat)));
-    info.className = "tail-schedule";
-    page.append(info);
     const group = element("div", null, "tail-accounts");
     for (const a of d.accounts) {
       const card = element("article", null, "tail-card");
@@ -99,7 +161,7 @@
       group.append(card);
     }
     page.append(group);
-    const title = observation.formal ? "正式观察结果" : "盘前观察";
+    const title = observation.day && observation.day !== d.scheduled?.day ? "上一期观察记录" : observation.formal ? "正式观察结果" : "盘前观察";
     page.append(element("h3", title));
     if (!observation.at) {
       page.append(element("p", "等待第一次完整行情"));
@@ -132,21 +194,28 @@
       const response = await fetch("/api/tail-r1", {signal:ctl.signal,cache:"no-store"});
       if (!response.ok) throw new Error("暂不可用");
       const d = await response.json();
-      if (d.strategy !== "TAIL_R1_DAILY_PAPER_V1" || d.mode !== "PAPER_ONLY") throw new Error("资料不符");
+      if (d.strategy !== "TAIL_R1_DAILY_PAPER_V1" || d.mode !== "PAPER_ONLY" || !Number.isFinite(d.as_of) ||
+          !Array.isArray(d.rounds) || !d.accounts?.length || !Array.isArray(d.prints) || !d.coverage) throw new Error("资料不符");
+      if (!latest || d.as_of !== latest.as_of) clockOrigin = performance.now();
       latest = d; failure = "";
     } catch {
       failure = "尾部策略服务暂不可用，正在重试。";
     } finally {
       clearTimeout(timeout);
       request = null;
-      if (visible) render();
+      if (visible) { updateActivity(); render(); }
     }
   }
   window.TailPaper = {setVisible(value) {
     visible = value;
-    clearInterval(timer);
-    if (visible) { render(); load(); timer = setInterval(load, 15000); }
+    clearInterval(pollTimer);
+    clearInterval(clockTimer);
+    if (visible) {
+      updateActivity(); render(); load();
+      pollTimer = setInterval(load, 15000);
+      clockTimer = setInterval(updateActivity, 1000);
+    }
   }};
   refresh.addEventListener("click",load);
-  document.addEventListener("visibilitychange",() => { if (!document.hidden) load(); });
+  document.addEventListener("visibilitychange",() => { if (!document.hidden) { updateActivity(); load(); } });
 })();

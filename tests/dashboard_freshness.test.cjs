@@ -55,3 +55,33 @@ test("Paper separately identifies a fresh price, a late price, no price, and a l
   assert.match(paperStatus(null, 200).textContent, /报价/);
   assert.equal(paperStatus(7_000, 18_000).textContent, "页面正在重连");
 });
+
+const tailScript = readFileSync(path.join(staticDir, "tail-r1.js"), "utf8");
+const tailState = vm.runInNewContext(tailScript.slice(
+  tailScript.indexOf("const names ="), tailScript.indexOf("function updateActivity(")
+) + "\nactivityState");
+const tail = {
+  heartbeat: 990, scheduled: {day: "current", cut: 1100}, rounds: [],
+  observation: {day: "current", at: 950}, feed: {ok: true}
+};
+
+test("TAIL distinguishes a live preview, disconnected browser, stale worker, and stalled market feed", () => {
+  assert.match(tailState(tail, 1000, false)[1], /盘前监测/);
+  assert.match(tailState(tail, 1000, true)[1], /连接中断/);
+  assert.match(tailState({...tail, heartbeat: 600}, 1000, false)[1], /心跳待确认/);
+  assert.match(tailState({...tail, observation: {day:"current", at:700}}, 1000, false)[1], /扫描延迟/);
+  assert.match(tailState({...tail, feed:{ok:false, message:"接口超时"}}, 1000, false)[2], /接口超时/);
+  assert.match(tailState({...tail, observation:null}, 1000, false)[1], /等待本期行情/);
+});
+
+test("TAIL identifies the current decision and continues showing earlier orders and positions", () => {
+  assert.match(tailState(tail, 1100, false)[1], /正在判断/);
+  const withRound = (round) => tailState({...tail, rounds:[round]}, 1000, false)[1];
+  assert.match(withRound({day:"older", status:"QUEUED", expires:1030}), /挂单排队/);
+  assert.match(withRound({day:"older", status:"QUEUED", expires:970}), /核对成交/);
+  assert.match(withRound({day:"older", status:"FILLED", filled:10, end_at:1100}), /跟踪持仓/);
+  assert.match(withRound({day:"older", status:"EXPIRED", filled:3, end_at:990}), /官方结算/);
+  assert.match(withRound({day:"older", status:"FILLED", filled:2, issue:"盘口延迟"}), /记录待核对/);
+  assert.match(withRound({day:"current", status:"SKIPPED"}), /本期跳过/);
+  assert.match(tailState({...tail, heartbeat:1310, rounds:[{day:"current", status:"SKIPPED"}]}, 1310, false)[1], /本期跳过/);
+});

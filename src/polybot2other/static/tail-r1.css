@@ -6,11 +6,23 @@ body[data-page="tail"] .top-actions { display: none; }
 #tail-content summary { cursor: pointer; font-weight: 650; }
 #tail-content .table-wrap { overflow-x: auto; }
 #tail-content td, #tail-content th { white-space: nowrap; }
-.tail-schedule,.tail-accounts { display: flex; flex-wrap: wrap; gap: 12px 24px; }
-.tail-schedule span,.tail-card span,.tail-card p { color: var(--muted); }
-.tail-accounts { margin: 20px 0; gap: 14px; }
+.tail-card span,.tail-card p { color: var(--muted); }
+.tail-accounts { display: flex; flex-wrap: wrap; margin: 0 0 20px; gap: 14px; }
 .tail-card { flex: 1 1 280px; padding: 16px; border: 1px solid var(--line); border-radius: 8px; background: #171c21; }
 #tail-content .tail-card h3 { margin: 0 0 13px; }
 .tail-card strong { display: block; font-size: 26px; font-variant-numeric: tabular-nums; }
 .tail-card p { margin: 6px 0; }
-.tail-warning { color: #f3c66e; }
+.tail-activity { --tail-indicator: var(--muted); margin: 16px 18px 0; padding: 14px 16px; background: var(--bg); border: 1px solid var(--line); border-inline-start: 3px solid var(--tail-indicator); border-radius: 8px; }
+.tail-activity[data-tone="ok"] { --tail-indicator: var(--green); }
+.tail-activity[data-tone="warn"] { --tail-indicator: var(--amber); }
+.tail-activity[data-tone="error"] { --tail-indicator: var(--red); }
+.tail-activity-state { display: flex; align-items: center; gap: 9px; margin: 0; font-size: 1rem; }
+.tail-activity-state span { width: 9px; height: 9px; border-radius: 50%; background: var(--tail-indicator); flex: none; }
+#tail-state-detail { margin: 6px 0 14px; color: var(--muted); }
+.tail-activity-evidence { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 24px; border-top: 1px solid var(--line); padding-top: 12px; margin: 0; }
+.tail-activity-evidence dt, .tail-activity-evidence dd + dd { color: var(--muted); font-size: .85rem; }
+.tail-activity-evidence dd { margin: 3px 0 0; font-variant-numeric: tabular-nums; }
+@media (max-width: 640px) {
+  .tail-activity-evidence { grid-template-columns: 1fr; }
+  .tail-activity { margin: 12px 12px 0; }
+}
