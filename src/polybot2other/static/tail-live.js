@@ -27,15 +27,17 @@
     }
     if (!dirty) { mode.value = s.mode; budget.value = s.budget; }
     toggle.textContent = s.enabled ? "关闭实盘新开仓" : "开启实盘新开仓";
+    const short = Number.isFinite(state.capacity) && state.capacity < s.budget;
     byId("status").textContent = !s.enabled ? "实盘新开仓已关闭" : !state.master ? "共享实盘总开关已关闭" :
-      state.blocked ? "已开启，等待钱包就绪" : "实盘新开仓已开启";
+      state.blocked ? "已开启，等待钱包就绪" : short ? "已开启，等待可用资金" : "实盘新开仓已开启";
     const wallet = byId("wallet");
     wallet.textContent = "真实钱包余额 " + cash(state.balance) + " · 本策略挂单及持仓成本 " + cash(state.exposure) +
       " / " + cash(state.cap) + " · 共享实盘总开关" + (state.master ? "已开" : "已关") + " ";
     if (!state.master) {
       const link = document.createElement("a"); link.href = "#bot"; link.textContent = "去 BTC 页查看总开关"; wallet.append(link);
     }
-    byId("note").textContent = [state.blocked, state.message,
+    byId("note").textContent = [short ? "当前可用下单额度 " + cash(state.capacity) + "，低于每期设置 " + cash(s.budget) : "",
+      state.blocked, short && state.message === "已准备，等待本期正式判断" ? "" : state.message,
       state.heartbeat ? "后台最近检查 " + date(state.heartbeat) : "等待后台首次检查",
       "下次正式判断 " + date(state.next_cut) + "（北京时间）"].filter(Boolean).join(" · ");
     const history = byId("history"); history.replaceChildren();

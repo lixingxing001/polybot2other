@@ -84,10 +84,14 @@ class TailLive:
                 ORDER BY p.id DESC LIMIT 30""")]
             exposure = self.exposure()
         wallet = self.manager.wallet
+        capacity = None
+        if wallet.get("ready"):
+            capacity = max(0, min(self.manager.available_cash(), wallet.get("allowance") or 0,
+                                  EXPOSURE_CAP / SCALE - exposure))
         period = next_period(time.time())
         if settings["armed_at"] > period["cut"] or (history and history[0]["day"] == period["day"]):
             period = next_period(period["cut"] + DECISION_WINDOW)
-        return {"strategy": TAIL_LIVE, "settings": settings, "master": master, "exposure": exposure,
+        return {"strategy": TAIL_LIVE, "settings": settings, "master": master, "exposure": exposure, "capacity": capacity,
                 "cap": EXPOSURE_CAP / SCALE, "balance": wallet.get("balance") if wallet.get("ready") else None,
                 "blocked": self.entry_block(), "heartbeat": self.heartbeat,
                 "message": self.message, "next_cut": period["cut"],

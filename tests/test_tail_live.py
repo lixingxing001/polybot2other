@@ -292,3 +292,12 @@ def test_post_only_market_moved_is_a_rejection_but_ambiguous_ack_keeps_reservati
     assert result["rejected"] and result["error_code"]=="POST_ONLY_REJECTED"
     uncertain={"success":True,"orderID":"0x"+"a"*64,"error":"post-only order crosses book"}
     assert ManagedExchange._definite_rejection(uncertain,400,passive=True) is None
+
+
+def test_wallet_shortfall_visible_before_enabling_and_recorded_at_decision(rig):
+    r=rig
+    r.m.wallet["balance"]=.124262
+    assert r.m.tail.snapshot()["capacity"]==.124262
+    r.arm();r.m.tail.tick()
+    day,=r.m.tail.snapshot()["days"]
+    assert "可用余额" in day["reason"] and not day["state"] and not r.e.submitted
