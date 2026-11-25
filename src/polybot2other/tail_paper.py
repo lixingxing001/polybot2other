@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 
-from .tail_ledger import BOOKING, STRATEGY, TailLedger
+from .tail_ledger import BOOKING, TailLedger
 from .tail_market import PublicFeed, next_period, period
 
 
@@ -110,10 +110,10 @@ class StatusHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         now = int(time.time())
-        data = TailLedger.snapshot(self.server.db_path, now)
+        data = self.server.ledger_type.snapshot(self.server.db_path, now)
         age = now - (data.get("heartbeat") or 0)
         if self.path == "/health":
-            body = {"ok": 0 <= age <= 180, "strategy": STRATEGY, "mode": "PAPER_ONLY", "heartbeat_age": age}
+            body = {"ok": 0 <= age <= 180, "strategy": data["strategy"], "mode": "PAPER_ONLY", "heartbeat_age": age}
         else:
             body = data
         payload = json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
@@ -125,10 +125,10 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="TAIL-R1 独立日度模拟盘")
+def run_service(ledger_type, runner_type, feed_type, filename, port, description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--data-dir", type=Path, required=True)
-    parser.add_argument("--port", type=int, default=8795)
+    parser.add_argument("--port", type=int, default=port)
     cfg = parser.parse_args()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     stop = threading.Event()
@@ -136,14 +136,15 @@ def main():
         signal.signal(sig, lambda *_: stop.set())
     with (cfg.data_dir / "worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        path = cfg.data_dir / "tail-r1.sqlite3"
-        ledger = TailLedger(path)
+        path = cfg.data_dir / filename
+        ledger = ledger_type(path)
         server = ThreadingHTTPServer(("127.0.0.1", cfg.port), StatusHandler)
         server.db_path = path
+        server.ledger_type = ledger_type
         ledger.remember("heartbeat", int(time.time()))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        runner = TailRunner(ledger, PublicFeed())
+        runner = runner_type(ledger, feed_type())
         try:
             while not stop.is_set():
                 try:
@@ -156,6 +157,10 @@ def main():
             server.shutdown()
             server.server_close()
             ledger.close()
+
+
+def main():
+    run_service(TailLedger, TailRunner, PublicFeed, "tail-r1.sqlite3", 8795, "TAIL-R1 独立日度模拟盘")
 
 
 if __name__ == "__main__":

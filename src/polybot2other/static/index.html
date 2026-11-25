@@ -6,7 +6,7 @@
     <title>EdgePulse</title>
     <link rel="icon" type="image/svg+xml" href="/static/edgepulse.svg">
     <link rel="stylesheet" href="/static/styles.css?v=20261113-five-live-strategies">
-    <link rel="stylesheet" href="/static/tail-r1.css?v=3">
+    <link rel="stylesheet" href="/static/tail-r1.css?v=4">
     <link rel="stylesheet" href="/static/paper-growth.css?v=20261119-league">
   </head>
   <body>
@@ -734,6 +734,12 @@
         </section>
       </section>
       <section id="tail-page" class="app-page is-hidden" data-page="tail" aria-labelledby="nav-tail" aria-hidden="true">
+        <section class="panel tail-panel" id="tail-month-panel" aria-labelledby="tail-month-title">
+          <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 独立模拟盘</div>
+            <h2 id="tail-month-title">BTC 月度触价</h2></div>
+            <button id="tail-month-refresh" type="button">刷新月度数据</button></div>
+          <div id="tail-month-content"><p role="status">正在读取月度模拟盘…</p></div>
+        </section>
         <section class="panel tail-panel" id="tail-live-panel" aria-labelledby="tail-live-title">
           <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 真实钱包</div><h2 id="tail-live-title">日度看跌实盘</h2></div>
             <strong id="tail-live-status" role="status">正在连接</strong></div>
@@ -814,7 +820,8 @@
     <script src="/static/forecast-observations.js?v=20261119-forward"></script>
     <script src="/static/paper-growth.js?v=20261122-settle"></script>
     <script src="/static/tail-live.js?v=1"></script>
-    <script src="/static/tail-r1.js?v=3"></script>
+    <script src="/static/tail-month.js?v=1"></script>
+    <script src="/static/tail-r1.js?v=4"></script>
     <script src="/static/app.js?v=20261125-tail"></script>
   </body>
 </html>

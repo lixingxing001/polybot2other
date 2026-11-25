@@ -195,7 +195,7 @@ class TailLedger:
             )
         ]
 
-    def observe_prints(self, day, prints, now):
+    def observe_prints(self, day, prints, now, *, paper_book=""):
         with self.db:
             row = self.db.execute("SELECT * FROM rounds WHERE day=?", (day,)).fetchone()
             if row["status"] not in BOOKING:
@@ -216,7 +216,7 @@ class TailLedger:
                 if not isinstance(tx, str) or not tx.strip() or not qty or filled >= row["target"]:
                     continue
                 identity = encode([tx, trade.get("proxy_wallet"), row["token"], ts, row["px"], qty])
-                key = hashlib.sha256(identity.encode()).hexdigest()
+                key = hashlib.sha256((paper_book + identity).encode()).hexdigest()
                 used = min(ahead, qty)
                 fill = min(row["target"] - filled, qty - used)
                 inserted = self.db.execute(
@@ -276,8 +276,8 @@ class TailLedger:
                 (sale["qty"], sale["net"], sale["fee"], encode(sale), day),
             )
 
-    def settle(self, row, result, now):
-        if now < row["end_at"] or row["status"] in BOOKING:
+    def settle(self, row, result, now, *, early_resolution=False):
+        if (now < row["end_at"] and not early_resolution) or row["status"] in BOOKING:
             return
         with self.db:
             self.db.execute(
@@ -290,6 +290,10 @@ class TailLedger:
         rows = db.execute(
             "SELECT px,target,filled,status,recovered_qty,proceeds,exit_fee,settlement,marked_bid,mark_at FROM rounds"
         ).fetchall()
+        return TailLedger.accounts_from_rows(rows, now)
+
+    @staticmethod
+    def accounts_from_rows(rows, now):
         accounts = []
         for key, label in (("hold", "持有到官方结算"), ("recover", "翻倍先收回本金")):
             cash, realized, reserve, open_cost, marks, fees = INITIAL, 0, 0, 0, 0, 0

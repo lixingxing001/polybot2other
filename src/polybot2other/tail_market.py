@@ -335,12 +335,16 @@ class PublicFeed:
             raise ValueError("官方费率无效")
         return rate, int(exponent)
 
-    def resolution(self, m):
+    def resolution(self, m, *, outcome="No"):
         row = public_json(GAMMA + "/markets/slug/" + m["slug"])
+        return self.resolution_record(row, m, outcome)
+
+    @staticmethod
+    def resolution_record(row, m, outcome):
         if (
             row["slug"] != m["slug"]
             or row["conditionId"].lower() != m["condition_id"]
-            or market_tokens(row)["No"] != m["token"]
+            or market_tokens(row)[outcome] != m["token"]
         ):
             raise ValueError("官方结算合约不匹配")
         if not row.get("closed") or row.get("umaResolutionStatus") != "resolved":
@@ -349,7 +353,7 @@ class PublicFeed:
         if sorted(payouts) not in ([0, 1], [Decimal(".5"), Decimal(".5")]):
             raise ValueError("官方结算金额待核对")
         return {
-            "payout": units(payouts[array(row["outcomes"]).index("No")]),
+            "payout": units(payouts[array(row["outcomes"]).index(outcome)]),
             "condition": m["condition_id"],
             "token": m["token"],
             "source": "Gamma",

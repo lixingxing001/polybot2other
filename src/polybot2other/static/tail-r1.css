@@ -32,3 +32,12 @@ body[data-page="tail"] .top-actions { display: none; }
 #tail-live-panel {margin-bottom:1rem}
 #tail-live-panel p {margin:.55rem 0}
 #tail-live-history {overflow-wrap:anywhere}
+#tail-month-panel { margin-bottom: 16px; }
+#tail-month-content { padding: 0 18px 18px; }
+#tail-month-content h3 { font-size: 1rem; margin: 14px 0 8px; }
+#tail-month-content p { margin: 8px 0; }
+#tail-month-content .table-wrap { overflow-x: auto; }
+#tail-month-content th, #tail-month-content td { white-space: nowrap; }
+#tail-month-content details { margin: 14px 0 0; }
+#tail-month-content summary { cursor: pointer; font-weight: 650; }
+#tail-month-content [data-state="error"] { color: var(--amber); }

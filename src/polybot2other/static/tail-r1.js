@@ -209,6 +209,7 @@
   window.TailPaper = {setVisible(value) {
     visible = value;
     window.TailLive?.setVisible(value);
+    window.TailMonthly?.setVisible(value);
     clearInterval(pollTimer);
     clearInterval(clockTimer);
     if (visible) {
