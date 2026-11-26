@@ -39,7 +39,7 @@ from .storage import PAPER_ORDER_STATUS_FILTERS, TradeStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 COMPRESSIBLE_READ_ENDPOINTS = {
-    "/api/kelly-r1", "/api/kelly-r1/view",
+    "/api/kelly-r1", "/api/kelly-r1/view", "/api/kelly-r1/observer",
     "/api/status", "/api/exit-settle-paper", "/api/strategy-league", "/api/paper-growth", "/api/forecast-paper", "/api/forecast-comparison",
     "/api/strategy-experiments", "/api/orders", "/api/equity-curve", "/api/first-strong-paper",
 }
@@ -275,6 +275,23 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
         self._send_json(data, include_body)
 
+    def _kelly_observer_snapshot(self, include_body=True):
+        path = Path(self.server.bot.settings.db_path).parent / "kelly-observer-public" / "status.json"
+        try:
+            with path.open("rb") as stream:
+                body = stream.read(131073)
+            if len(body) > 131072:
+                raise ValueError("oversized observer snapshot")
+            data = json.loads(body)
+            if (data["strategy_id"] != "KELLY_RAW_FIXED_5_PAPER_V1" or data["mode"] != "PAPER_ONLY"
+                    or not isinstance(data["summary"], dict) or not isinstance(data["recent"], list)):
+                raise ValueError("invalid observer snapshot")
+            age = time.time() - data["as_of"]
+            data["stale"] = not 0 <= age <= 15
+        except (OSError, TypeError, ValueError, KeyError):
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "暂时读不到 $5 观察组", include_body)
+        self._send_json(data, include_body)
+
     _public_paper_routes = {
         "/api/kelly-r1": ("KELLY_R1_PAPER_V1", 8799, "/api/status"),
         "/api/kelly-r1/view": ("KELLY_R1_PAPER_V1", 8799, "/fragment"),
@@ -292,6 +309,8 @@ class Handler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         if path in self._public_paper_routes:
             return self._public_paper_snapshot(include_body=False)
+        if path == "/api/kelly-r1/observer":
+            return self._kelly_observer_snapshot(include_body=False)
         if path == "/api/first-strong-paper":
             return self._first_strong_snapshot(include_body=False)
         if path == "/strategy-review.html":
@@ -397,6 +416,8 @@ class Handler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         if path in self._public_paper_routes:
             return self._public_paper_snapshot()
+        if path == "/api/kelly-r1/observer":
+            return self._kelly_observer_snapshot()
         if path == "/api/tail-r1/live":
             try:
                 runner = self._managed_live_runner()

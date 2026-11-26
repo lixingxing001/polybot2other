@@ -10,15 +10,81 @@
   let timer;
   let pending;
   let content;
+  let observer;
+  let previousObserver;
   let lastMarkup;
 
   function initView() {
     const root = host.attachShadow({ mode: "open" });
     const styles = document.createElement("link");
     styles.rel = "stylesheet";
-    styles.href = "/static/kelly-tab.css?v=1";
+    styles.href = "/static/kelly-tab.css?v=2";
     content = document.createElement("div");
-    root.append(styles, content);
+    observer = document.createElement("section");
+    observer.className = "panel observer";
+    observer.setAttribute("aria-label", "$5 信号观察组");
+    observer.innerHTML = `<div class="section-title"><h2>$5 信号观察组</h2>
+      <span class="observer-status" role="status">正在读取观察记录</span></div>
+      <p class="muted">独立模拟资金 $1,000。每个市场首次出现合格原信号就尝试买入，单笔最多 $5（含费），买到后持有至官方结算。</p>
+      <div class="observer-metrics"></div><p class="caption observer-time"></p>
+      <div class="table-scroll" tabindex="0" aria-label="最近信号与成交"><table>
+      <thead><tr><th>信号时间（北京）</th><th>方向</th><th>处理结果</th><th>买入均价</th>
+      <th>实际支出（含费）</th><th>手续费</th><th>扣费后盈亏</th></tr></thead><tbody></tbody></table></div>
+      <p class="caption observer-empty">正在读取最近信号</p>`;
+    root.append(styles, observer, content);
+  }
+
+  const timeFormat = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit",
+    minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  });
+  const bjTime = value => Number.isFinite(value) ? timeFormat.format(value * 1000) : "—";
+  const money = (value, places = 2) => value == null ? "—" :
+    (value < 0 ? "−$" : "$") + Math.abs(value).toFixed(places);
+
+  function showObserver(data) {
+    const s = data.summary;
+    const status = observer.querySelector(".observer-status");
+    status.textContent = data.stale ? "更新中断 · 显示上次记录" :
+      data.error || (s.pending ? "正在模拟买入" : s.positions ? "已持仓 · 等官方结算" : "正在监听新信号");
+    status.className = "observer-status " + (data.stale || data.error ? "warm" : "good");
+    const metrics = observer.querySelector(".observer-metrics");
+    const display = [
+      ["看到信号", s.signals], ["已模拟发单", s.attempts], ["实际买到", s.fills],
+      ["正在持仓", s.positions], ["已结算", s.settled], ["已结算净盈亏", money(s.pnl)],
+    ];
+    metrics.replaceChildren(...display.map(([name, value], i) => {
+      const group = document.createElement("div");
+      const title = document.createElement("span");
+      const number = document.createElement("strong");
+      title.textContent = name;
+      number.textContent = value;
+      if (i === 5 && s.pnl) number.className = s.pnl > 0 ? "positive" : "negative";
+      group.append(title, number);
+      return group;
+    }));
+    observer.querySelector(".observer-time").textContent =
+      "开始 " + bjTime(data.start_at) + " · 最近读取信号账本 " + bjTime(data.source_read_at) +
+      "（北京时间） · 可用 " + money(s.available) + " · 跳过 " + s.skipped +
+      " · 未成交 " + s.unfilled + " · 缺少成交依据 " + s.missing;
+    const rows = data.recent.map(row => {
+      const tr = document.createElement("tr");
+      const result = row.outcome ? (row.side === row.outcome ? "结算赢" : "结算亏") :
+        row.reason || "正在检查盘口";
+      for (const value of [bjTime(row.decision_at), row.side === "Up" ? "涨" : "跌", result,
+        row.price == null ? "—" : (row.price * 100).toFixed(2) + "¢",
+        row.quantity ? money(row.cost) : "—", row.quantity ? money(row.fees, 4) : "—", money(row.pnl)]) {
+        const td = document.createElement("td");
+        td.textContent = value;
+        tr.append(td);
+      }
+      return tr;
+    });
+    observer.querySelector("tbody").replaceChildren(...rows);
+    observer.querySelector(".table-scroll").hidden = !rows.length;
+    observer.querySelector(".observer-empty").textContent = rows.length ?
+      "显示最近 " + rows.length + " 条信号" : "上线后还没有新的合格信号。收到第一条后，这里会显示买入或跳过的原因。";
+    previousObserver = true;
   }
 
   // Keep the runner's exact figures and labels. Never import scripts, handlers,
@@ -62,11 +128,7 @@
     lastMarkup = markup;
   }
 
-  async function refresh() {
-    if (!active || document.hidden || pending) return;
-    const request = new AbortController();
-    pending = request;
-    const timeout = setTimeout(() => request.abort(), 8000);
+  async function refreshKelly(request) {
     try {
       const response = await fetch("/api/kelly-r1/view", { cache: "no-store", signal: request.signal });
       if (!response.ok) throw new Error("service unavailable");
@@ -80,12 +142,33 @@
       if (pending !== request) return;
       connection.textContent = lastMarkup ? "连接中断 · 显示上次快照，正在重试" : "暂时读不到凯利模拟盘，正在重试";
       connection.dataset.stale = "true";
-    } finally {
-      clearTimeout(timeout);
-      if (pending === request) {
-        pending = null;
-        timer = setTimeout(refresh, 5000);
-      }
+    }
+  }
+
+  async function refreshObserver(request) {
+    try {
+      const response = await fetch("/api/kelly-r1/observer", { cache: "no-store", signal: request.signal });
+      if (!response.ok) throw new Error("observer unavailable");
+      const data = await response.json();
+      if (pending === request) showObserver(data);
+    } catch {
+      if (pending !== request) return;
+      const status = observer.querySelector(".observer-status");
+      status.textContent = previousObserver ? "连接中断 · 显示上次记录" : "暂时读不到观察组，正在重试";
+      status.className = "observer-status warm";
+    }
+  }
+
+  async function refresh() {
+    if (!active || document.hidden || pending) return;
+    const request = new AbortController();
+    pending = request;
+    const timeout = setTimeout(() => request.abort(), 8000);
+    await Promise.allSettled([refreshKelly(request), refreshObserver(request)]);
+    clearTimeout(timeout);
+    if (pending === request) {
+      pending = null;
+      timer = setTimeout(refresh, 5000);
     }
   }
 

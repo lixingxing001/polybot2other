@@ -53,3 +53,12 @@ pre { max-height: 440px; overflow: auto; margin: 0; white-space: pre-wrap; overf
   .overview, .validation-grid, .account-grid { grid-template-columns: 1fr; gap: 12px; }
   .top-metrics, .probability-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+.observer { margin-top: 12px; }
+.observer .section-title { margin-bottom: 6px; }
+.observer-status { font-size: 13px; }
+.observer-metrics { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 12px; margin: 16px 0 10px; }
+.observer-metrics span { display: block; color: var(--muted); font-size: 12px; }
+.observer-metrics strong { font-size: 20px; font-variant-numeric: tabular-nums; }
+.observer tbody td:first-child, .observer tbody td:nth-child(3) { text-align: left; }
+.observer .table-scroll[hidden] { display: none; }
+@media (max-width: 700px) { .observer-metrics { grid-template-columns: repeat(3,minmax(0,1fr)); } }
