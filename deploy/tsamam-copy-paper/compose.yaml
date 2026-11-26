@@ -1,0 +1,32 @@
+name: edgepulse-tsamam-copy
+services:
+  copy:
+    image: ${TSAMAM_COPY_IMAGE:-edgepulse:tsamam-copy-paper}
+    build:
+      context: ../..
+      dockerfile: deploy/tsamam-copy-paper/Dockerfile
+    container_name: edgepulse-tsamam-copy-paper
+    network_mode: host
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 160m
+    cpus: 0.35
+    pids_limit: 64
+    volumes:
+      - type: bind
+        source: ${TSAMAM_COPY_DATA_DIR:-/opt/edgepulse/tsamam-copy/data}
+        target: /copy-data
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD","python","-c","import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8798/health',timeout=4)); assert d['ok'] and d['strategy']=='TSAMAM_COPY_PAPER_V1'"]
+      interval: 30s
+      timeout: 6s
+      start_period: 60s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: 3m, max-file: "2"}

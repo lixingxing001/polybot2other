@@ -1,0 +1,28 @@
+body[data-page="copy"] .top-actions { display: none; }
+#copy-page { min-width: 0; }
+#copy-page .panel { margin-bottom: 14px; }
+#copy-page h2 { margin: 0; }
+#copy-page .panel-head > span, .copy-monitor span, .copy-empty, .copy-rules p { color: var(--muted); font-size: 13px; }
+.copy-monitor { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 20px; padding: 15px 20px 4px; }
+#copy-status::before { content: ""; display: inline-block; height: 8px; width: 8px; margin-right: 9px; border-radius: 50%; background: var(--amber); }
+#copy-status[data-ok="true"]::before { background: var(--green); }
+.copy-metrics { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 12px; padding: 16px 20px; }
+.copy-metrics > div { border-left: 2px solid var(--line); padding-left: 12px; min-width: 0; }
+.copy-metrics strong, .copy-metrics small { display: block; }
+.copy-metrics strong { font-size: clamp(17px, 2.1vw, 29px); line-height: 1.45; font-variant-numeric: tabular-nums; }
+.copy-metrics small, .copy-metrics span, .copy-table small { font-size: 12px; color: var(--muted); }
+.copy-rules { padding: 10px 20px 15px; font-size: 13px; border-top: 1px solid var(--line); }
+.copy-rules summary { cursor: pointer; }
+.copy-rules p { line-height: 1.6; margin: 8px 0 0; }
+.copy-scroller { overflow-x: auto; }
+.copy-table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.copy-table th, .copy-table td { padding: 10px 16px; text-align: left; vertical-align: middle; white-space: nowrap; border-bottom: 1px solid var(--line); }
+.copy-table th { color: var(--muted); font-size: 12px; }
+.copy-table td:first-child { min-width: 190px; max-width: 430px; white-space: normal; }
+.copy-table small { display:block; margin-top: 3px; }
+.copy-table tbody tr:last-child td { border-bottom: 0; }
+.copy-table a { color: var(--blue); }
+.copy-empty, .copy-notes { padding: 13px 20px; margin: 0; line-height: 1.5; }
+.copy-notes { color: var(--muted); font-size: 12px; }
+@media(max-width: 790px) { .copy-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+@media(max-width: 520px) { #copy-page .panel-head { align-items: flex-start; } .copy-monitor, .copy-metrics { padding-left: 14px; padding-right: 14px; } }

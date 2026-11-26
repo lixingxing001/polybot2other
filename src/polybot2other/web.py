@@ -240,8 +240,9 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
         self._send_json(payload, include_body)
 
-    def _tail_snapshot(self, include_body=True):
-        expected, port, path = self._tail_routes[urllib.parse.urlparse(self.path).path]
+    def _public_paper_snapshot(self, include_body=True):
+        route = urllib.parse.urlparse(self.path).path
+        expected, port, path = self._public_paper_routes[route]
         conn = HTTPConnection("127.0.0.1", port, timeout=2)
         try:
             conn.request("GET", path)
@@ -252,13 +253,15 @@ class Handler(BaseHTTPRequestHandler):
             if data.get("strategy") != expected or data.get("mode") != "PAPER_ONLY":
                 raise ValueError("unexpected Paper account")
         except (OSError, HTTPException, ValueError, AttributeError):
-            self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "尾部策略模拟服务暂不可用", include_body)
+            label = "跟单" if route == "/api/tsamam-copy" else "尾部策略"
+            self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, label + "模拟服务暂不可用", include_body)
             return
         finally:
             conn.close()
         self._send_json(data, include_body)
 
-    _tail_routes = {
+    _public_paper_routes = {
+        "/api/tsamam-copy": ("TSAMAM_COPY_PAPER_V1", 8798, "/api/status"),
         "/api/tail-r1": ("TAIL_R1_DAILY_PAPER_V1", 8795, "/api/status"),
         "/api/tail-r1/quotes": ("TAIL_R1_DAILY_PAPER_V1", 8795, "/api/quotes"),
         "/api/tail-r1/monthly": ("TAIL_R1_MONTHLY_TOUCH_PAPER_V1", 8796, "/api/status"),
@@ -270,8 +273,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
-        if path in self._tail_routes:
-            return self._tail_snapshot(include_body=False)
+        if path in self._public_paper_routes:
+            return self._public_paper_snapshot(include_body=False)
         if path == "/api/first-strong-paper":
             return self._first_strong_snapshot(include_body=False)
         if path == "/strategy-review.html":
@@ -375,8 +378,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
-        if path in self._tail_routes:
-            return self._tail_snapshot()
+        if path in self._public_paper_routes:
+            return self._public_paper_snapshot()
         if path == "/api/tail-r1/live":
             try:
                 runner = self._managed_live_runner()

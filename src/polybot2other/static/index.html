@@ -6,6 +6,7 @@
     <title>EdgePulse</title>
     <link rel="icon" type="image/svg+xml" href="/static/edgepulse.svg">
     <link rel="stylesheet" href="/static/styles.css?v=20261113-five-live-strategies">
+    <link rel="stylesheet" href="/static/tsamam-copy.css?v=1">
     <link rel="stylesheet" href="/static/tail-r1.css?v=6">
     <link rel="stylesheet" href="/static/paper-growth.css?v=20261119-league">
   </head>
@@ -24,6 +25,7 @@
           <button id="nav-market" class="app-nav-item retired-feature" type="button" data-nav-page="market">市场</button>
           <button id="nav-samples" class="app-nav-item retired-feature" type="button" data-nav-page="samples">样本</button>
           <button id="nav-tail" class="app-nav-item" type="button" data-nav-page="tail">尾部策略</button>
+          <button id="nav-copy" class="app-nav-item" type="button" data-nav-page="copy">跟单</button>
           <button id="nav-status" class="app-nav-item" type="button" data-nav-page="status">状态</button>
         </nav>
         <div class="top-actions" role="group" aria-label="运行状态与操作">
@@ -775,6 +777,25 @@
           <div id="tail-content"><p role="status">正在读取独立模拟账本…</p></div>
         </section>
       </section>
+      <section id="copy-page" class="app-page is-hidden" data-page="copy" aria-labelledby="nav-copy" aria-hidden="true">
+        <section class="panel copy-overview">
+          <div class="panel-head"><div><div class="eyebrow">独立模拟盘 · 起始 $100</div><h2>Tsamam 跟单</h2></div>
+            <a class="report-link" href="https://polymarket.com/@tsamam" target="_blank" rel="noopener noreferrer">查看对方账户 ↗</a></div>
+          <div class="copy-monitor"><strong id="copy-status" role="status">正在读取跟单状态</strong><span id="copy-clock"></span></div>
+          <div id="copy-metrics" class="copy-metrics"></div>
+          <details class="copy-rules"><summary>这 $100 怎么分配</summary>
+            <p>保留 $20 现金。每笔按「对方买入金额 × $80 ÷ 对方总资产」计算，同一市场最多 $10，同一风险组最多 $25。同批买单按比例分配剩余额度，手续费和待买金额都占用额度。</p>
+            <p>同一合约的小单最多累计 24 小时。只有对方在最近 90 秒内有同方向新成交才尝试撮合。用当时盘口最优价、可用份额和该市场费率计算，最多接受比对方差 5% 且不超过 0.5 美分。对方卖出时按其减仓比例卖出模拟持仓。</p>
+            <p>跟踪公开买卖成交。启动前的持仓、尚未成交的挂单，以及拆分、合并或转账都不会产生模拟买单。剩余持仓按官方结果兑付。</p>
+          </details>
+        </section>
+        <section class="panel copy-panel"><div class="panel-head"><h2>新成交与跟单结果</h2><span id="copy-counts"></span></div><div id="copy-decisions"></div></section>
+        <section class="panel copy-panel"><div class="panel-head"><h2>我的模拟持仓</h2><span id="copy-exposure"></span></div><div id="copy-holdings"></div></section>
+        <section class="panel copy-panel"><div class="panel-head"><h2>我的成交与结算</h2></div><div id="copy-fills"></div></section>
+        <section class="panel copy-panel"><div class="panel-head"><h2>对方当前持仓</h2><span id="copy-source-time"></span></div><div id="copy-source"></div></section>
+        <section class="panel copy-panel"><div class="panel-head"><h2>启动前的公开成交</h2><span>仅供参考</span></div><div id="copy-history"></div></section>
+      </section>
+
       <section id="status-page" class="app-page is-hidden" data-page="status" aria-labelledby="nav-status" aria-hidden="true">
         <section class="panel polymarket-status-panel">
           <div class="panel-head status-page-head">
@@ -830,6 +851,7 @@
     <script src="/static/tail-month.js?v=1"></script>
     <script src="/static/tail-intraday.js?v=1"></script>
     <script src="/static/tail-r1.js?v=5"></script>
-    <script src="/static/app.js?v=20261125-tail"></script>
+    <script src="/static/tsamam-copy.js?v=1"></script>
+    <script src="/static/app.js?v=20261126-copy"></script>
   </body>
 </html>
