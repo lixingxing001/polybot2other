@@ -1,0 +1,55 @@
+/* Scoped to the Kelly read-only view's shadow root. */
+:host { display: block; min-width: 0; color: var(--text); font-size: 14px; line-height: 1.6; }
+* { box-sizing: border-box; }
+h2, h3, p, dl, dd { margin: 0; }
+h2 { font-size: 18px; line-height: 1.4; }
+h3 { font-size: 15px; }
+.overview, .validation-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.overview { align-items: center; padding: 18px 0; }
+.overview h2 { font-size: 23px; }
+.overview .muted { margin-top: 5px; }
+.status-note, .panel, .account-card, .top-metrics .metric {
+  min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel);
+}
+.status-note { display: flex; align-items: baseline; gap: 10px; }
+.signal-light { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--amber); }
+.signal-light.green { background: var(--green); }
+.status-note p, .muted, .caption, small, dt, .metric > span, .balance > span,
+.mini-label, .eyebrow { color: var(--muted); }
+.caption, .status-note p, small, dt, .eyebrow, .mini-label, .overview .muted { font-size: 12px; }
+.caption, .account-reason { margin-top: 10px; }
+.top-metrics, .probability-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.metric { min-width: 0; }
+.metric strong, .metric small, .balance strong { display: block; }
+.metric strong, .balance strong { font-size: 24px; font-variant-numeric: tabular-nums; }
+.account-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.account-grid, .panel { margin-top: 16px; }
+.account-card { border-top: 2px solid var(--blue); }
+.account-card:nth-child(2) { border-top-color: var(--green); }
+.account-card:nth-child(3) { border-top-color: var(--amber); }
+.account-head h3 { font-size: 18px; margin-bottom: 12px; }
+.balance { padding-bottom: 10px; border-bottom: 1px solid var(--line); margin-bottom: 10px; }
+dl > div, .section-title { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+dl > div { padding-block: 3px; }
+dd { text-align: right; font-variant-numeric: tabular-nums; }
+dd, dt, code, .account-reason, .issues { overflow-wrap: anywhere; }
+.section-title { flex-wrap: wrap; margin-bottom: 14px; }
+.pill { border: 1px solid var(--line); border-radius: 20px; padding: 2px 9px; font-size: 12px; }
+.good, .positive { color: var(--green); }
+.negative, .issues { color: var(--red); }
+.warm, .formula > span { color: var(--amber); }
+.formula, pre { background: var(--bg); border-radius: 6px; padding: 10px 12px; }
+.formula { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-block: 12px; }
+.validation-grid { padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--line); }
+.table-scroll { max-width: 100%; overflow: auto; margin-top: 10px; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: 9px 12px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th:first-child { text-align: left; }
+thead th { color: var(--muted); font-weight: 500; }
+summary { cursor: pointer; color: var(--blue); padding-block: 8px; }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+pre { max-height: 440px; overflow: auto; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .overview, .validation-grid, .account-grid { grid-template-columns: 1fr; gap: 12px; }
+  .top-metrics, .probability-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

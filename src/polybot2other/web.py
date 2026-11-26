@@ -39,6 +39,7 @@ from .storage import PAPER_ORDER_STATUS_FILTERS, TradeStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 COMPRESSIBLE_READ_ENDPOINTS = {
+    "/api/kelly-r1", "/api/kelly-r1/view",
     "/api/status", "/api/exit-settle-paper", "/api/strategy-league", "/api/paper-growth", "/api/forecast-paper", "/api/forecast-comparison",
     "/api/strategy-experiments", "/api/orders", "/api/equity-curve", "/api/first-strong-paper",
 }
@@ -249,11 +250,25 @@ class Handler(BaseHTTPRequestHandler):
             response = conn.getresponse()
             if response.status != 200:
                 raise ValueError("runner unavailable")
-            data = json.load(response)
-            if data.get("strategy") != expected or data.get("mode") != "PAPER_ONLY":
-                raise ValueError("unexpected Paper account")
+            if route == "/api/kelly-r1/view":
+                # The isolated runner owns the presentation of its frozen experiment.
+                # Deliver inert markup as JSON. The tab accepts only display elements.
+                if response.headers.get_content_type() != "text/html":
+                    raise ValueError("unexpected Kelly view")
+                limit = 2 * 1024 * 1024
+                body = response.read(limit + 1)
+                if not body or len(body) > limit:
+                    raise ValueError("invalid Kelly view")
+                data = {"html": body.decode("utf-8")}
+            else:
+                data = json.load(response)
+                key = "strategy_id" if route == "/api/kelly-r1" else "strategy"
+                if data.get(key) != expected or data.get("mode") != "PAPER_ONLY":
+                    raise ValueError("unexpected Paper account")
         except (OSError, HTTPException, ValueError, AttributeError):
-            label = "跟单" if route == "/api/tsamam-copy" else "尾部策略"
+            label = "凯利" if route.startswith("/api/kelly-r1") else (
+                "跟单" if route == "/api/tsamam-copy" else "尾部策略"
+            )
             self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, label + "模拟服务暂不可用", include_body)
             return
         finally:
@@ -261,6 +276,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(data, include_body)
 
     _public_paper_routes = {
+        "/api/kelly-r1": ("KELLY_R1_PAPER_V1", 8799, "/api/status"),
+        "/api/kelly-r1/view": ("KELLY_R1_PAPER_V1", 8799, "/fragment"),
         "/api/tsamam-copy": ("TSAMAM_COPY_PAPER_V1", 8798, "/api/status"),
         "/api/tail-r1": ("TAIL_R1_DAILY_PAPER_V1", 8795, "/api/status"),
         "/api/tail-r1/quotes": ("TAIL_R1_DAILY_PAPER_V1", 8795, "/api/quotes"),

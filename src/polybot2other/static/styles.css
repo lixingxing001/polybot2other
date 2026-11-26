@@ -301,6 +301,10 @@ h2 {
   justify-content: flex-end;
 }
 
+body[data-page="kelly"] .top-actions { display: none; }
+.kelly-heading .panel-head { flex-wrap: wrap; gap: 8px; margin: 0; }
+#kelly-connection[data-stale="true"] { color: var(--amber); }
+
 /* Compact header: passive health indicators are distinct from action buttons. */
 .topbar .top-actions { gap: 8px; row-gap: 10px; font-variant-numeric: tabular-nums; }
 .header-health { display: inline-flex; align-items: center; gap: 0; min-height: 34px; padding: 0 11px; border: 1px solid #2b343c; border-radius: 8px; background: #151b20; }
@@ -3916,6 +3920,8 @@ tbody tr:hover {
 
   .app-nav-item {
     flex: 1 1 0;
+    min-width: 0;
+    padding-inline: 3px;
   }
 
   .brand-mark {

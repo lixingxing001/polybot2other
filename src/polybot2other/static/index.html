@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>EdgePulse</title>
     <link rel="icon" type="image/svg+xml" href="/static/edgepulse.svg">
-    <link rel="stylesheet" href="/static/styles.css?v=20261113-five-live-strategies">
+    <link rel="stylesheet" href="/static/styles.css?v=20261126-kelly">
     <link rel="stylesheet" href="/static/tsamam-copy.css?v=1">
     <link rel="stylesheet" href="/static/tail-r1.css?v=6">
     <link rel="stylesheet" href="/static/paper-growth.css?v=20261119-league">
@@ -26,6 +26,7 @@
           <button id="nav-samples" class="app-nav-item retired-feature" type="button" data-nav-page="samples">样本</button>
           <button id="nav-tail" class="app-nav-item" type="button" data-nav-page="tail">尾部策略</button>
           <button id="nav-copy" class="app-nav-item" type="button" data-nav-page="copy">跟单</button>
+          <button id="nav-kelly" class="app-nav-item" type="button" data-nav-page="kelly">凯利策略</button>
           <button id="nav-status" class="app-nav-item" type="button" data-nav-page="status">状态</button>
         </nav>
         <div class="top-actions" role="group" aria-label="运行状态与操作">
@@ -796,6 +797,14 @@
         <section class="panel copy-panel"><div class="panel-head"><h2>启动前的公开成交</h2><span>仅供参考</span></div><div id="copy-history"></div></section>
       </section>
 
+      <section id="kelly-page" class="app-page is-hidden" data-page="kelly" aria-labelledby="nav-kelly" aria-hidden="true">
+        <div class="panel kelly-heading">
+          <div class="panel-head"><div><div class="eyebrow">独立模拟盘</div><h2>KELLY-R1 · 凯利稳健版</h2></div>
+            <span id="kelly-connection" role="status">正在读取凯利模拟盘</span></div>
+        </div>
+        <div id="kelly-content"></div>
+      </section>
+
       <section id="status-page" class="app-page is-hidden" data-page="status" aria-labelledby="nav-status" aria-hidden="true">
         <section class="panel polymarket-status-panel">
           <div class="panel-head status-page-head">
@@ -852,6 +861,7 @@
     <script src="/static/tail-intraday.js?v=1"></script>
     <script src="/static/tail-r1.js?v=5"></script>
     <script src="/static/tsamam-copy.js?v=1"></script>
-    <script src="/static/app.js?v=20261126-copy"></script>
+    <script src="/static/kelly-tab.js?v=1"></script>
+    <script src="/static/app.js?v=20261126-kelly"></script>
   </body>
 </html>
