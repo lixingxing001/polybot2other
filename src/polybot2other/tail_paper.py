@@ -127,8 +127,11 @@ class StatusHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
+        self.send_json(body, 200 if self.path != "/health" or body["ok"] else 503)
+
+    def send_json(self, body, status=200):
         payload = json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
-        self.send_response(200 if self.path != "/health" or body["ok"] else 503)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
@@ -136,7 +139,8 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def run_service(ledger_type, runner_type, feed_type, filename, port, description, *, quote_period=None, daily_history=False):
+def run_service(ledger_type, runner_type, feed_type, filename, port, description, *, quote_period=None,
+                daily_history=False, handler=StatusHandler):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--port", type=int, default=port)
@@ -149,7 +153,7 @@ def run_service(ledger_type, runner_type, feed_type, filename, port, description
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         path = cfg.data_dir / filename
         ledger = ledger_type(path)
-        server = ThreadingHTTPServer(("127.0.0.1", cfg.port), StatusHandler)
+        server = ThreadingHTTPServer(("127.0.0.1", cfg.port), handler)
         server.db_path = path
         server.ledger_type = ledger_type
         ledger.remember("heartbeat", int(time.time()))

@@ -18,6 +18,7 @@ from .tail_market import (
     SCALE,
     STAKE,
     cost,
+    entry_quantity,
     units,
 )
 
@@ -144,7 +145,7 @@ class TailLedger:
                 or not -2000 <= placed_ms - book["source_ms"] <= BOOK_MAX_AGE_MS
             ):
                 raise ValueError("入场复核盘口已变化，等待整组重新读取")
-            target = (STAKE * SCALE // px) // 10000 * 10000
+            target = entry_quantity(px)
             if target < book["minimum"]:
                 reason = "预算不足以满足官方最小份额"
             accounts = self._accounts(self.db, placed_ms // 1000)

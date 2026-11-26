@@ -320,3 +320,134 @@ def test_batch_book_ignores_stale_tokens_and_rejects_an_unrequested_token(monkey
     values[1]["asset_id"] = "unknown"
     with pytest.raises(ValueError, match="不匹配"):
         market_books([M, market2])
+
+
+def ladder_books(specs):
+    markets, books = [], {}
+    for strike, bid, ask in specs:
+        token = str(strike)
+        markets.append({**M, "strike": strike, "token": token, "slug": "test-"+token})
+        if bid is not None:
+            books[token] = {**signal(CUT)[1], "bids": [[bid, 21 * SCALE]],
+                            "asks": [[ask, 250 * SCALE]], "tick": 100}
+    return markets, books
+
+
+def test_all_strikes_pass_then_rank_independently_from_daily_reference():
+    from polybot2other.tail_intraday_market import select_intraday
+    from polybot2other.tail_quotes import rank_books
+
+    markets, books = ladder_books([(96, 64000, 66000), (92, 49000, 51000), (94, 59000, 61000),
+                                   (98, 74000, 76000), (90, None, None)])
+    returns = [.90]*4 + [.93]*9 + [.95]*10 + [1.05]*77
+    _, classic, why = rank_books(markets, books, returns, 100)
+    assert classic["strike"] == 92 and why
+    rows, winner, reason = select_intraday(markets, books, returns, 100)
+    checks = {r["strike"]:r for r in rows}
+    assert not reason and winner["strike"] == 96 and winner["rank"] == 1
+    assert winner["mid_edge_pp"] == pytest.approx(16.5)
+    assert winner["bid_edge_pp"] == pytest.approx(16.6) and winner["ahead"] == 21*SCALE
+    assert checks[94]["rank"] == 2 and "3 个百分点" in checks[92]["screen_reason"]
+    assert "参考价" in checks[98]["screen_reason"] and "双边报价" in checks[90]["screen_reason"]
+
+
+def test_exact_threshold_and_ties_are_reproducible():
+    from polybot2other.tail_intraday_market import select_intraday
+
+    markets, books = ladder_books([(96,59000,61000),(94,49000,51000),(92,49000,51000)])
+    returns = [.90]*8 + [.95] + [1.1]*91
+    rows, winner, reason = select_intraday(markets, books, returns, 100)
+    assert not reason and winner["strike"] == 92
+    assert [r["rank"] for r in rows] == [1,2,3]
+    assert all(r["mid_edge_pp"] == 3 for r in rows)
+    rows, winner, reason = select_intraday(markets, books, [.90]*7+[1.1]*93, 100)
+    assert winner is None and len(rows)==3 and "价带内 3 档" in reason
+    assert all("3 个百分点" in r["screen_reason"] for r in rows)
+
+
+def test_only_executable_orders_compete_and_price_band_is_inclusive():
+    from polybot2other.tail_intraday_market import select_intraday
+
+    markets, books = ladder_books([(91,20000,40000),(92,30000,30500),(93,40050,49950),
+                                   (94,60000,62000),(95,69000,71000),(96,69000,71100)])
+    books["94"]["minimum"]=1000*SCALE
+    rows, winner, _ = select_intraday(markets, books, [.9]*50+[1.1]*50, 100)
+    by = {r["strike"]:r for r in rows}
+    assert winner["strike"] == 92 and by[95]["rank"] == 2
+    assert "挂买价" in by[91]["screen_reason"]
+    assert "价格单位" in by[93]["screen_reason"] and "最少份额" in by[94]["screen_reason"]
+    assert "参考价" in by[96]["screen_reason"]
+
+
+def test_formal_scan_persists_each_strike_and_old_rows_keep_original_evidence(tmp_path, monkeypatch):
+    from polybot2other import tail_intraday_market as im
+    from polybot2other.tail_ledger import encode
+
+    markets, books = ladder_books([(92,49000,51000),(94,59000,61000),(90,None,None)])
+    monkeypatch.setattr(im, "horizon_history", lambda *args: (100,[.90]*12+[.93]*25+[1.05]*328))
+    monkeypatch.setattr(im, "public_json", lambda *args: {})
+    monkeypatch.setattr(im, "ladder", lambda *_: markets)
+    monkeypatch.setattr(im, "market_books", lambda *_: books)
+    feed = im.IntradayFeed()
+    at=CUT*1000+600
+    with closing(IntradayLedger(tmp_path/"db")) as ledger:
+        # The previous version stored only the chosen point in historical decisions.
+        old,_ = signal(CUT-300)
+        ledger.db.execute("INSERT INTO rounds(day,event,cut,end_at,status,reason,decision) VALUES(?,?,?,?,?,?,?)",
+                          ("legacy",old["event"],CUT-300,END,"SKIPPED","旧规则",
+                           encode({k:v for k,v in old.items() if k!="strikes"})))
+        ledger.db.commit()
+        v,b = feed.scan_slot(ledger.db, upcoming(CUT))
+        assert b is books["94"]
+        assert ledger.record_slot(v,b,at)
+        assert ledger.record_slot(v,b,at+10)
+        row=ledger.decision_detail(ledger.path,CUT)
+        assert row["selection_policy"] == im.SELECTION and row["placed_ms"] == at
+        assert row["chosen"]["strike"] == 94 and row["previous_cut"] == CUT-300
+        assert len(row["strikes"])==3 and row["strikes"][0]["screen_reason"]
+        assert row["status"]=="QUEUED" and not row["filled"]
+        for x in books.values():
+            x["source_ms"]+=300000
+            x["received_ms"]+=300000
+        v,b = feed.scan_slot(ledger.db, upcoming(CUT+300))
+        ledger.record_slot(v,b,at+300000)
+        blocked=ledger.decision_detail(ledger.path,CUT+300)
+        assert "排队" in blocked["reason"] and blocked["placed_ms"] is None and len(blocked["strikes"])==3
+        oldrow=ledger.decision_detail(ledger.path,CUT-300)
+        assert oldrow["strikes"] is None and oldrow["chosen"]["mid"] == .05 and oldrow["next_cut"]==CUT
+        assert ledger.decision_detail(ledger.path,END+300) is None
+    snap=IntradayLedger.snapshot(tmp_path/"db",CUT+301)
+    assert snap["coverage"]["orders"]==1 and snap["all_strikes_since"]==CUT
+    assert "strikes" not in snap["decisions"][0]
+
+
+def test_proxy_reads_fixed_intraday_history_path_and_checks_returned_slot():
+    import io
+    import json
+    from email.message import Message
+    from http import HTTPStatus
+    from unittest.mock import Mock, patch
+    from polybot2other.web import Handler
+
+    handler=object.__new__(Handler)
+    handler._send_json=Mock(); handler._send_error_json=Mock()
+    path="/api/tail-r1/intraday/decision"
+    with patch("polybot2other.web.HTTPConnection") as connect:
+        for query in ("","?cut=-300",f"?cut={CUT+1}",f"?cut={CUT}&cut={CUT+300}","?cut=/api/status"):
+            handler.path=path+query
+            handler._public_paper_snapshot()
+            assert handler._send_error_json.call_args.args[0]==HTTPStatus.BAD_REQUEST
+        connect.assert_not_called()
+        handler.path=f"{path}?cut={CUT}"
+        conn=connect.return_value
+        for returned in (CUT+300,CUT):
+            payload={"cut":returned,"mode":"PAPER_ONLY","strategy":"TAIL_R1_DAILY_5M_PAPER_V1"}
+            response=io.BytesIO(json.dumps(payload).encode())
+            response.headers=Message();response.status=200
+            conn.getresponse.return_value=response
+            handler._public_paper_snapshot()
+            conn.request.assert_called_with("GET",f"/api/decision/{CUT}")
+            if returned==CUT:
+                handler._send_json.assert_called_once_with(payload,True)
+            else:
+                assert handler._send_error_json.call_args.args[0]==HTTPStatus.SERVICE_UNAVAILABLE

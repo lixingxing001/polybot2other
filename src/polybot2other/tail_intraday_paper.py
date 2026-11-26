@@ -14,7 +14,7 @@ from .tail_intraday_market import (
     horizon_history,
     upcoming,
 )
-from .tail_paper import TailRunner, problem, run_service
+from .tail_paper import StatusHandler, TailRunner, problem, run_service
 
 
 def read_baseline(now):
@@ -120,6 +120,20 @@ class IntradayRunner(TailRunner):
                 )
 
 
+class IntradayHandler(StatusHandler):
+    def do_GET(self):
+        if not self.path.startswith("/api/decision/"):
+            return super().do_GET()
+        slot = self.path.removeprefix("/api/decision/")
+        if not (0 < len(slot) <= 11 and slot.isascii() and slot.isdigit() and int(slot) > 0
+                and int(slot) % INTERVAL == 0):
+            return self.send_json({"error": "判断时间无效"}, 400)
+        row = IntradayLedger.decision_detail(self.server.db_path, int(slot))
+        if row is None:
+            return self.send_json({"error": "没有该轮判断记录"}, 404)
+        self.send_json(row)
+
+
 def main():
     run_service(
         IntradayLedger,
@@ -129,6 +143,7 @@ def main():
         8797,
         "BTC 日度五分钟模拟盘",
         quote_period=upcoming,
+        handler=IntradayHandler,
     )
 
 

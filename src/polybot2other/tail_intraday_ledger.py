@@ -7,7 +7,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 
-from .tail_intraday_market import ENTRY_GRACE, INTERVAL, upcoming
+from .tail_intraday_market import ENTRY_GRACE, INTERVAL, SELECTION, upcoming
 from .tail_ledger import BOOKING, TailLedger, encode
 from .tail_market import NY, SCALE, STAKE, period
 
@@ -140,8 +140,9 @@ class IntradayLedger(TailLedger):
                     else "上一笔挂单还在排队或核对成交"
                 )
                 view = {**view, "reason": reason}
-            compact = {k: v for k, v in view.items() if k != "strikes"}
-            self._write_decision(compact, book, placed_ms, str(slot))
+            self._write_decision(view, book, placed_ms, str(slot))
+            if view.get("selection_policy") == SELECTION:
+                self.db.execute("INSERT OR IGNORE INTO runtime VALUES ('all_strikes_since',?)", (encode(slot),))
             action = self.db.execute(
                 "SELECT status,reason FROM rounds WHERE cut=?", (slot,)
             ).fetchone()
@@ -157,6 +158,24 @@ class IntradayLedger(TailLedger):
         return True
 
     @classmethod
+    def decision_detail(cls, path, cut):
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("""
+                SELECT cut,end_at,status,reason,placed_ms,filled,decision,
+                       (SELECT max(cut) FROM rounds WHERE cut<r.cut) AS previous_cut,
+                       (SELECT min(cut) FROM rounds WHERE cut>r.cut) AS next_cut
+                FROM rounds r WHERE cut=?""", (cut,)).fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        observation = json.loads(data.pop("decision"))
+        return {**data, "strategy": STRATEGY, "mode": "PAPER_ONLY", "samples": observation.get("samples"),
+                "spot": observation.get("spot"), "chosen": observation.get("chosen"),
+                "selection_policy": observation.get("selection_policy"),
+                "strikes": observation.get("strikes") if observation.get("selection_policy") == SELECTION else None}
+
+    @classmethod
     def snapshot(cls, path, now):
         with closing(
             sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
@@ -170,7 +189,7 @@ class IntradayLedger(TailLedger):
             base = run.pop("baseline", {})
             recent = [
                 dict(r)
-                for r in db.execute("""SELECT cut,end_at,status,reason,strike,
+                for r in db.execute("""SELECT cut,end_at,status,reason,strike,placed_ms,
                    json_extract(decision,'$.at') AS at,json_extract(decision,'$.chosen.mid') AS mid,
                    json_extract(decision,'$.chosen.hits') AS hits,json_extract(decision,'$.samples') AS samples
                    FROM rounds ORDER BY cut DESC LIMIT 96""")

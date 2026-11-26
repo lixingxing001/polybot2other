@@ -20,7 +20,8 @@ from .tail_market import (
     ladder,
     parse_book,
     public_json,
-    select_candidate,
+    closest_to_five_cents,
+    strike_rows,
 )
 
 QUOTE_SECONDS = 3
@@ -58,7 +59,7 @@ def market_books(markets):
     return books
 
 
-def rank_books(markets, books, history, spot):
+def quoted_strikes(markets, books, history, spot):
     quotes = {
         t: {
             "price": (b["bids"][0][0] + b["asks"][0][0]) / (2 * SCALE),
@@ -67,12 +68,16 @@ def rank_books(markets, books, history, spot):
         }
         for t, b in books.items()
     }
-    rows, chosen, reason = select_candidate(markets, quotes, history, spot)
+    rows = strike_rows(markets, quotes, history, spot)
     for r in rows:
         b = books.get(r["token"])
         if b:
             r.update(bid=b["bids"][0][0] / SCALE, ask=b["asks"][0][0] / SCALE)
-    return rows, chosen, reason
+    return rows
+
+
+def rank_books(markets, books, history, spot):
+    return closest_to_five_cents(quoted_strikes(markets, books, history, spot))
 
 
 def latest_spot():

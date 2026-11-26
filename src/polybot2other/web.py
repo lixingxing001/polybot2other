@@ -39,6 +39,7 @@ from .storage import PAPER_ORDER_STATUS_FILTERS, TradeStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 COMPRESSIBLE_READ_ENDPOINTS = {
+    "/api/tail-r1/intraday", "/api/tail-r1/intraday/decision",
     "/api/kelly-r1", "/api/kelly-r1/view", "/api/kelly-r1/observer",
     "/api/status", "/api/exit-settle-paper", "/api/strategy-league", "/api/paper-growth", "/api/forecast-paper", "/api/forecast-comparison",
     "/api/strategy-experiments", "/api/orders", "/api/equity-curve", "/api/first-strong-paper",
@@ -242,12 +243,23 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(payload, include_body)
 
     def _public_paper_snapshot(self, include_body=True):
-        route = urllib.parse.urlparse(self.path).path
+        parsed = urllib.parse.urlparse(self.path)
+        route = parsed.path
         expected, port, path = self._public_paper_routes[route]
+        is_decision = route == "/api/tail-r1/intraday/decision"
+        if is_decision:
+            values = urllib.parse.parse_qs(parsed.query, keep_blank_values=True).get("cut", [])
+            slot = values[0] if len(values) == 1 else ""
+            if not (0 < len(slot) <= 11 and slot.isascii() and slot.isdigit() and int(slot) > 0
+                    and int(slot) % 300 == 0):
+                return self._send_error_json(HTTPStatus.BAD_REQUEST, "判断时间无效", include_body)
+            path += "/" + str(int(slot))
         conn = HTTPConnection("127.0.0.1", port, timeout=2)
         try:
             conn.request("GET", path)
             response = conn.getresponse()
+            if is_decision and response.status == 404:
+                return self._send_error_json(HTTPStatus.NOT_FOUND, "没有该轮判断记录", include_body)
             if response.status != 200:
                 raise ValueError("runner unavailable")
             if route == "/api/kelly-r1/view":
@@ -265,6 +277,8 @@ class Handler(BaseHTTPRequestHandler):
                 key = "strategy_id" if route == "/api/kelly-r1" else "strategy"
                 if data.get(key) != expected or data.get("mode") != "PAPER_ONLY":
                     raise ValueError("unexpected Paper account")
+                if is_decision and data.get("cut") != int(slot):
+                    raise ValueError("unexpected decision time")
         except (OSError, HTTPException, ValueError, AttributeError):
             label = "凯利" if route.startswith("/api/kelly-r1") else (
                 "跟单" if route == "/api/tsamam-copy" else "尾部策略"
@@ -300,6 +314,7 @@ class Handler(BaseHTTPRequestHandler):
         "/api/tail-r1/quotes": ("TAIL_R1_DAILY_PAPER_V1", 8795, "/api/quotes"),
         "/api/tail-r1/monthly": ("TAIL_R1_MONTHLY_TOUCH_PAPER_V1", 8796, "/api/status"),
         "/api/tail-r1/intraday": ("TAIL_R1_DAILY_5M_PAPER_V1", 8797, "/api/status"),
+        "/api/tail-r1/intraday/decision": ("TAIL_R1_DAILY_5M_PAPER_V1", 8797, "/api/decision"),
         "/api/tail-r1/intraday/quotes": ("TAIL_R1_DAILY_5M_PAPER_V1", 8797, "/api/quotes"),
     }
 

@@ -48,3 +48,6 @@ body[data-page="tail"] .top-actions { display: none; }
 #tail-intraday-content .table-wrap, .tail-quotes .table-wrap { overflow-x: auto; }
 #tail-intraday-content th, #tail-intraday-content td, .tail-quotes td { white-space: nowrap; }
 .tail-quotes p[data-state="error"] { color: var(--amber); }
+.tail-screen-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+.tail-screen-controls strong { margin-right: 6px; font-variant-numeric: tabular-nums; }
+.tail-screen-controls button:disabled { opacity: .45; }

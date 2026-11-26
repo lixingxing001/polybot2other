@@ -42,6 +42,11 @@ def cost(price, quantity):
     return (price * quantity + SCALE - 1) // SCALE
 
 
+def entry_quantity(price):
+    """Shares in micro-units after rounding the $5 maker order down to 0.01 share."""
+    return (STAKE * SCALE // price) // 10_000 * 10_000
+
+
 def timestamp(value):
     return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
 
@@ -183,8 +188,8 @@ def reference_price(token, at):
     return None
 
 
-def select_candidate(ladder_rows, prices, history, spot):
-    ranked, candidates = [], []
+def strike_rows(ladder_rows, prices, history, spot):
+    ranked = []
     for m in ladder_rows:
         quote = prices.get(m["token"])
         hits = sum(change <= m["strike"] / spot for change in history)
@@ -196,17 +201,24 @@ def select_candidate(ladder_rows, prices, history, spot):
             "probability": hits / len(history),
         }
         ranked.append(row)
-        if quote and 0.03 <= quote["price"] <= 0.07:
-            candidates.append(row)
     ranked.sort(key=lambda r: r["strike"])
     if not any(r["sample"] for r in ranked):
         raise ValueError("暂无有效公开价格")
+    return ranked
+
+
+def closest_to_five_cents(ranked):
+    candidates = [r for r in ranked if r["mid"] is not None and 0.03 <= r["mid"] <= 0.07]
     if not candidates:
         return ranked, None, "有参考价的目标中，没有 3～7 美分的合约"
     chosen = min(candidates, key=lambda r: (abs(Decimal(str(r["mid"])) - Decimal(".05")), r["strike"]))
     if chosen["probability"] < chosen["mid"] + 0.03:
         return ranked, chosen, "历史下跌频率领先参考价不足 3 个百分点"
     return ranked, chosen, ""
+
+
+def select_candidate(ladder_rows, prices, history, spot):
+    return closest_to_five_cents(strike_rows(ladder_rows, prices, history, spot))
 
 
 class PublicFeed:
