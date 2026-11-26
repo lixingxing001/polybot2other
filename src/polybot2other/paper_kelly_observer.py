@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 import json
 import logging
@@ -16,6 +17,7 @@ import time
 import httpx
 
 from . import main_r1_paper as r1
+from .kelly_observer_quotes import ObserverQuotes
 from .main_r1_execution import _fee_safe_ceiling
 from .managed_live_book import fresh_book
 from .models import MarketRound
@@ -29,11 +31,17 @@ STAKE = 5
 MICRO = 1_000_000
 POLICY = ExecutionPolicy()
 MAX_SIGNAL_AGE = 3.0
+RECHECK_INTERVAL = .20
+EXECUTION_VERSION = "bounded-recheck-v2"
 EXPECTED_ERRORS = (ValueError, TypeError, KeyError, OSError, httpx.HTTPError)
 
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def cents(price):
+    return f"{price * 100:.2f}".rstrip("0").rstrip(".") + "¢"
 
 
 def source_connection(path):
@@ -68,6 +76,15 @@ class Observer:
                 fees INTEGER NOT NULL DEFAULT 0, quantity INTEGER NOT NULL DEFAULT 0,
                 outcome TEXT, settled REAL, payout INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS observations_state ON observations(state,decision_at);
+            CREATE TABLE IF NOT EXISTS quote_watch (
+                round_id TEXT PRIMARY KEY, detected_at REAL NOT NULL, checked_at REAL,
+                checks INTEGER NOT NULL DEFAULT 0, first_ask REAL, last_ask REAL,
+                source_ms REAL, received_ms REAL, origin TEXT, price_cap REAL, issue TEXT);
+            CREATE TABLE IF NOT EXISTS observer_orders (
+                round_id TEXT NOT NULL, number INTEGER NOT NULL CHECK(number IN (1,2)),
+                submitted REAL NOT NULL, due REAL NOT NULL, deadline REAL NOT NULL,
+                terms TEXT NOT NULL, submission_book TEXT NOT NULL, arrival_book TEXT, fill TEXT,
+                PRIMARY KEY(round_id,number));
         """)
         with db:
             db.execute("INSERT OR IGNORE INTO run VALUES(1,?,?,?,?,0)",
@@ -91,10 +108,13 @@ class Observer:
         with self.db:
             for row in rows:
                 if row["decision_at"] >= self.start and row["signal_family"] == "MAIN":
-                    self.db.execute("""INSERT OR IGNORE INTO observations
+                    inserted = self.db.execute("""INSERT OR IGNORE INTO observations
                         (round_id,decision_at,ends_at,side,snapshot_id,raw) VALUES(?,?,?,?,?,?)""",
                         tuple(row[k] for k in ("round_id", "decision_at", "ends_at", "side",
                                                "snapshot_id", "provenance_json")))
+                    if inserted.rowcount:
+                        self.db.execute("INSERT INTO quote_watch(round_id,detected_at) VALUES(?,?)",
+                                        (row["round_id"], self.source_read_at))
             self.db.execute("UPDATE run SET cursor=? WHERE id=1", (rows[-1]["seq"],))
 
     def summary(self):
@@ -110,6 +130,12 @@ class Observer:
                    coalesce(sum(fees),0) fees
             FROM observations""").fetchone()
         data = dict(sums)
+        repeats = self.db.execute("SELECT count(*) FROM observer_orders WHERE number=2").fetchone()[0]
+        # First attempts that definitely bought zero can also be waiting for a fresh retry.
+        retrying = self.db.execute("SELECT count(*) FROM observations WHERE state='RECHECK'").fetchone()[0]
+        data["attempts"] += repeats
+        data["reorders"] = repeats
+        data["unfilled"] += repeats + retrying
         for name in ("pnl", "fees", "open_cost"):
             data[name] /= MICRO
         data["available"] = round(INITIAL + data["pnl"] - data["open_cost"] - STAKE * data["pending"], 6)
@@ -122,56 +148,112 @@ class Observer:
 
     @staticmethod
     def book_evidence(book):
-        return {k: book[k] for k in ("token_id", "source_ms", "received_ms", "tick_size",
-                                      "best_bid", "best_ask", "asks")}
+        return {**{k: book[k] for k in ("token_id", "source_ms", "received_ms", "tick_size",
+                                        "best_bid", "best_ask", "asks")},
+                "source": book.get("source", "clob-rest")}
+
+    def watch(self, row):
+        return self.db.execute("SELECT * FROM quote_watch WHERE round_id=?", (row["round_id"],)).fetchone()
+
+    def end_watch(self, row, reason, state="SKIPPED"):
+        if row["state"] == "RECHECK":
+            arrival = json.loads(row["arrival_book"])
+            limit = json.loads(row["terms"])["limit"]
+            first = f"首单到达卖一 {cents(arrival['best_ask'])}，限价 {cents(limit)}"
+            return self.finish(row, "UNFILLED", f"{first} · {reason}")
+        return self.finish(row, state, reason)
+
+    def expire(self, row, watch, now):
+        detail = watch["issue"] if watch else None
+        if watch and watch["checks"]:
+            detail = (f"{detail or '等待新报价'} · 原限价 {cents(watch['price_cap'])}，"
+                      f"末次卖一 {cents(watch['last_ask'])}，已查 {watch['checks']} 次")
+        age = max(0., now - row["decision_at"])
+        if not detail:
+            detail = "取得盘口时信号已过期" if watch and watch["checked_at"] is not None else "发现时信号已过期"
+        state = "NO_EVIDENCE" if watch and watch["issue"] and not watch["checks"] else "SKIPPED"
+        self.end_watch(row, f"{detail} · 窗口已结束（信号发出后 {age:.2f} 秒）", state)
+
+    def wait_for_quote(self, row, issue):
+        # A valid previous price is better evidence than a subsequent transport error.
+        with self.db:
+            self.db.execute("""UPDATE quote_watch SET issue=CASE WHEN checks=0 THEN ? ELSE issue END
+                WHERE round_id=?""", (issue, row["round_id"]))
+        self.finish(row, row["state"], issue + "，在原窗口内复查")
 
     def submit(self, row):
         now = self.clock()
         decision = row["decision_at"]
-        if not 0 <= now - decision <= MAX_SIGNAL_AGE or now >= row["ends_at"]:
-            return self.finish(row, "SKIPPED", "发现时信号已过期")
+        watch = self.watch(row)
+        if not 0 <= now - decision <= MAX_SIGNAL_AGE or now + POLICY.arrival_floor_seconds >= row["ends_at"]:
+            return self.expire(row, watch, now)
+        if watch and watch["checked_at"] is not None and now - watch["checked_at"] < RECHECK_INTERVAL:
+            return
         if self.summary()["available"] < STAKE:
-            return self.finish(row, "SKIPPED", "模拟账户可用资金不足 $5")
+            return self.end_watch(row, "模拟账户可用资金不足 $5")
+        with self.db:
+            self.db.execute("UPDATE quote_watch SET checked_at=? WHERE round_id=?", (now, row["round_id"]))
         try:
             raw = json.loads(row["raw"])
             market, sig = MarketRound(**raw["market"]), raw["signal"]
             if (raw["config_id"] != self.campaign or row["side"] not in ("Up", "Down")
                     or market.round_id != row["round_id"] or market.ends_at != row["ends_at"]
                     or sig["side"] != row["side"] or not row["snapshot_id"]):
-                return self.finish(row, "NO_EVIDENCE", "原信号与市场或实验不匹配")
+                return self.end_watch(row, "原信号与市场或实验不匹配", "NO_EVIDENCE")
             token = market.up_token if row["side"] == "Up" else market.down_token
-            info = checked_info(self.exchange.market_info(market))
+            info, book = self.exchange.entry(market, row["side"], token)
+            info = checked_info(info)
             if any(float(info[k]) != float(raw[k]) for k in ("fee_rate", "fee_exponent")):
-                return self.finish(row, "NO_EVIDENCE", "信号与官方费率不一致")
+                return self.end_watch(row, "信号与官方费率不一致", "NO_EVIDENCE")
             main = self.config["base_main"]
             score, edge = sig["confidence"], main["min_edge"]
             ceiling = round(min(main["max_entry_price"], max(sig["entry_price"], score - edge)), 4)
             limit = _fee_safe_ceiling(score, edge, ceiling, info)
             if limit is None:
-                return self.finish(row, "SKIPPED", "当前价格精度下没有合适限价")
-            book = self.exchange.rest_book(token)
-            submitted = self.clock()
-            if not fresh_book(book, token, submitted):
-                return self.finish(row, "NO_EVIDENCE", "提交时没有新鲜的官方盘口")
-            if submitted - decision > MAX_SIGNAL_AGE or submitted + POLICY.arrival_floor_seconds >= market.ends_at:
-                return self.finish(row, "SKIPPED", "取得盘口时信号已过期")
+                return self.end_watch(row, "当前价格精度下没有合适限价")
+            if watch and watch["price_cap"] is not None:
+                limit = min(limit, watch["price_cap"])
+            checked = self.clock()
+            if checked - decision > MAX_SIGNAL_AGE or checked + POLICY.arrival_floor_seconds >= market.ends_at:
+                return self.expire(row, self.watch(row), checked)
+            if not fresh_book(book, token, checked):
+                return self.wait_for_quote(row, "提交时没有新鲜的官方盘口")
+            if watch and watch["received_ms"] is not None and (
+                    book["received_ms"] <= watch["received_ms"] or book["source_ms"] < watch["source_ms"]):
+                return
+            issue = None
             try:
                 terms = buy_terms(STAKE, limit, info, book)
+                quote = sweep_book(book, "BUY", terms["limit"], info, notional_budget=terms["notional_budget"])
+                if not quote["full"] or not quote["shares"] or score - quote["cash"] / quote["shares"] + 1e-12 < edge:
+                    issue = "当前卖盘无法按原信号的含费限价买足"
             except ValueError as exc:
-                return self.finish(row, "SKIPPED", str(exc))
-            quote = sweep_book(book, "BUY", terms["limit"], info, notional_budget=terms["notional_budget"])
-            if not quote["full"] or not quote["shares"] or score - quote["cash"] / quote["shares"] + 1e-12 < edge:
-                return self.finish(row, "SKIPPED", "当前卖盘无法按原信号的含费限价买足")
-            due = submitted + POLICY.arrival_floor_seconds
-            deadline = min(due + POLICY.max_poll_lateness_seconds, market.ends_at)
+                issue = str(exc)
+            with self.db:
+                self.db.execute("""UPDATE quote_watch SET checks=checks+1,first_ask=coalesce(first_ask,?),
+                    last_ask=?,source_ms=?,received_ms=?,origin=?,price_cap=?,issue=? WHERE round_id=?""",
+                    (book["best_ask"], book["best_ask"], book["source_ms"], book["received_ms"],
+                     book.get("source", "clob-rest"), limit, issue, row["round_id"]))
+            if issue:
+                return self.finish(row, row["state"], f"{issue} · 限价 {cents(limit)}，卖一 {cents(book['best_ask'])}，等待复查")
             evidence = encode(self.book_evidence(book))
         except EXPECTED_ERRORS:
-            return self.finish(row, "NO_EVIDENCE", "提交时未取得可验证的市场或盘口数据")
+            return self.wait_for_quote(row, "提交时未取得可验证的市场或盘口数据")
+        submitted = self.clock()
+        due = submitted + POLICY.arrival_floor_seconds
+        if submitted - decision > MAX_SIGNAL_AGE or due >= market.ends_at:
+            return self.expire(row, self.watch(row), submitted)
+        deadline = min(due + POLICY.max_poll_lateness_seconds, market.ends_at)
+        number = 2 if row["state"] == "RECHECK" else 1
         with self.db:
-            self.db.execute("""UPDATE observations SET state='PENDING', reason='等待到达盘口',
-                submitted=?,due=?,deadline=?,token=?,terms=?,submission_book=?
-                WHERE round_id=? AND state='SEEN'""",
-                (submitted, due, deadline, token, encode(terms), evidence, row["round_id"]))
+            order = self.db.execute("""UPDATE observations SET state='PENDING', reason=?,
+                submitted=?,due=?,deadline=?,token=?,terms=?,submission_book=?,arrival_book=NULL,fill=NULL
+                WHERE round_id=? AND state=?""",
+                (f"第 {number} 笔模拟委托，等待到达盘口", submitted, due, deadline, token, encode(terms),
+                 evidence, row["round_id"], row["state"]))
+            if order.rowcount:
+                self.db.execute("INSERT INTO observer_orders VALUES(?,?,?,?,?,?,?,NULL,NULL)",
+                    (row["round_id"], number, submitted, due, deadline, encode(terms), evidence))
 
     def match(self, row):
         now = self.clock()
@@ -185,6 +267,7 @@ class Observer:
             terms = json.loads(row["terms"])
             if (not fresh_book(book, row["token"], self.clock())
                     or not row["due"] <= received <= row["deadline"] or received >= row["ends_at"]
+                    or book["source_ms"] < json.loads(row["submission_book"])["source_ms"]
                     or str(book["tick_size"]) != str(terms["info"]["tick_size"])):
                 return  # Retry only inside the original arrival window.
             fill = sweep_book(book, "BUY", terms["limit"], terms["info"],
@@ -195,14 +278,31 @@ class Observer:
             evidence = encode(self.book_evidence(book))
         except EXPECTED_ERRORS:
             return
+        order = self.db.execute("SELECT max(number) FROM observer_orders WHERE round_id=?",
+                                (row["round_id"],)).fetchone()[0]
+        now = self.clock()
         if qty:
             state, reason = "OPEN", "已买入，等官方结算" if fill["full"] else "部分买入，等官方结算"
         else:
-            state, reason = "UNFILLED", "订单到达时限价内没有可成交份额"
+            may_retry = (order == 1 and self.watch(row) is not None
+                         and now < row["decision_at"] + MAX_SIGNAL_AGE
+                         and now + POLICY.arrival_floor_seconds < row["ends_at"])
+            state = "RECHECK" if may_retry else "UNFILLED"
+            reason = (f"第 {order or 1} 单到达时限价内无份额 · 限价 {cents(terms['limit'])}，"
+                      f"卖一 {cents(book['best_ask'])}，用时 {received - row['submitted']:.2f} 秒")
+            if may_retry:
+                reason += "，等待原限价内的新报价"
         with self.db:
             self.db.execute("""UPDATE observations SET state=?,reason=?,cost=?,fees=?,quantity=?,
                 arrival_book=?,fill=? WHERE round_id=? AND state='PENDING'""",
                 (state, reason, cost, fees, qty, evidence, encode(fill), row["round_id"]))
+            if order is not None:
+                self.db.execute("UPDATE observer_orders SET arrival_book=?,fill=? WHERE round_id=? AND number=?",
+                                (evidence, encode(fill), row["round_id"], order))
+            if state == "RECHECK":
+                self.db.execute("""UPDATE quote_watch SET received_ms=?,source_ms=?,checked_at=?,
+                    issue='首单未成交，等待原限价内的新报价' WHERE round_id=?""",
+                    (book["received_ms"], book["source_ms"], now, row["round_id"]))
 
     def settle(self):
         now = self.clock()
@@ -224,23 +324,34 @@ class Observer:
         for row in self.db.execute("SELECT * FROM observations WHERE state='PENDING' ORDER BY due").fetchall():
             self.match(row)
         self.capture()
-        self.settle()
-        for row in self.db.execute("SELECT * FROM observations WHERE state='SEEN' ORDER BY decision_at").fetchall():
+        for row in self.db.execute("""SELECT * FROM observations WHERE state IN ('SEEN','RECHECK')
+                                      ORDER BY decision_at""").fetchall():
             self.submit(row)
+        self.settle()
 
     def snapshot(self, error=None):
         latest = []
-        for row in self.db.execute("""SELECT round_id,side,decision_at,state,reason,cost,fees,quantity,
-            payout,settled,outcome FROM observations ORDER BY decision_at DESC, round_id DESC LIMIT 30"""):
+        for row in self.db.execute("""SELECT o.round_id,side,decision_at,state,reason,cost,fees,quantity,
+            payout,settled,outcome,detected_at,checks,first_ask,last_ask,
+            coalesce(price_cap,json_extract(terms,'$.limit')) price_cap,origin,submitted,
+            json_extract(arrival_book,'$.best_ask') arrival_ask,
+            json_extract(arrival_book,'$.received_ms') / 1000.0 - submitted arrival_seconds
+            FROM observations o LEFT JOIN quote_watch USING(round_id)
+            ORDER BY decision_at DESC,o.round_id DESC LIMIT 30"""):
             details = dict(row)
             for k in ("cost", "fees", "quantity", "payout"):
                 details[k] /= MICRO
             details["price"] = (row["cost"] - row["fees"]) / row["quantity"] if row["quantity"] else None
             details["pnl"] = (row["payout"] - row["cost"]) / MICRO if row["settled"] is not None else None
+            if (row["detected_at"] is None and row["state"] == "UNFILLED"
+                    and all(row[k] is not None for k in ("price_cap", "arrival_ask", "arrival_seconds"))):
+                details["reason"] += (f" · 限价 {cents(row['price_cap'])}，到达卖一 {cents(row['arrival_ask'])}，"
+                                      f"用时 {row['arrival_seconds']:.2f} 秒")
             latest.append(details)
         return {"strategy_id": STRATEGY, "mode": "PAPER_ONLY", "source_id": self.campaign,
                 "start_at": self.start, "as_of": self.clock(), "source_read_at": self.source_read_at,
-                "initial": INITIAL, "stake": STAKE, "error": error, "summary": self.summary(), "recent": latest}
+                "initial": INITIAL, "stake": STAKE, "error": error, "summary": self.summary(), "recent": latest,
+                "execution_version": EXECUTION_VERSION}
 
 
 def publish(folder, snapshot):
@@ -257,6 +368,7 @@ def publish(folder, snapshot):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path("/source"))
+    parser.add_argument("--market", type=Path, default=Path("/market"))
     parser.add_argument("--data", type=Path, default=Path("/observer"))
     parser.add_argument("--public", type=Path, default=Path("/public"))
     args = parser.parse_args()
@@ -271,19 +383,25 @@ def main():
         settings = r1.build_settings({**campaign["config"], "strategy_id": r1.KEY}, args.data)
         exchange = r1.PublicExchange(settings)
         stack.callback(exchange.close)
-        observer = Observer(db, source, campaign, exchange)
+        feed = r1.r1_trial_feed(args.market, exchange)
+        stack.callback(feed.close)
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=2, thread_name_prefix="observer-quotes"))
+        quotes = ObserverQuotes(exchange, feed, pool)
+        feed.start()
+        observer = Observer(db, source, campaign, quotes)
         next_export = 0
         while not stop.is_set():
             error = None
             try:
+                quotes.maintain()
                 observer.step()
             except sqlite3.OperationalError:
                 logging.exception("Observer database unavailable")
                 error = "信号或观察账本暂不可读，正在重试"
             if time.monotonic() >= next_export:
-                publish(args.public, observer.snapshot(error))
+                publish(args.public, {**observer.snapshot(error), "quote_feed": quotes.status()})
                 next_export = time.monotonic() + 2
-            stop.wait(1 if error else .25)
+            stop.wait(1 if error else .12)
 
 
 if __name__ == "__main__":

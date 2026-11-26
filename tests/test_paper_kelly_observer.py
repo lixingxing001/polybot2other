@@ -1,11 +1,17 @@
 import json
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from http import HTTPStatus
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from polybot2other.kelly_observer_quotes import ObserverQuotes
+from polybot2other.models import MarketRound
 from polybot2other.paper_kelly_observer import IDENTITY, SOURCE, Observer, encode, publish, source_connection
 from polybot2other.web import Handler
 
@@ -24,6 +30,9 @@ class PublicBooks:
 
     def market_info(self, market):
         return {"fee_rate": self.rate, "fee_exponent": 1., "tick_size": "0.01"}
+
+    def entry(self, market, side, token):
+        return self.market_info(market), self.rest_book(token)
 
     def rest_book(self, token):
         self.calls.append((self.clock[0], token))
@@ -138,12 +147,188 @@ def test_pre_submission_skip_and_invalid_campaign(case):
     add(writer, "expensive", clock[0])
     ex.ask = .92
     observer.step()
+    assert observer.summary()["skipped"] == 1
+    clock[0] += 3.1
+    observer.step()
     assert observer.summary()["skipped"] == 2 and observer.summary()["missing"] == 1
     assert observer.summary()["attempts"] == 0
     with pytest.raises(ValueError):
         Observer(observer.db, observer.source, {**RUN, "config_id":"different"}, ex)
     with pytest.raises(sqlite3.OperationalError):
         observer.source.execute("DELETE FROM kelly_probability_observations")
+
+
+def test_entry_rechecks_at_original_cap_and_only_before_expiry(case):
+    observer, writer, clock, ex = case
+    add(writer)
+    ex.ask = .90
+    observer.step()
+    clock[0] += .1
+    observer.step()
+    assert len(ex.calls) == 1
+    # A newly received adverse price is recorded, without submitting.
+    clock[0] += .3
+    ex.ask = .83
+    observer.step()
+    row = observer.snapshot()["recent"][0]
+    assert (row["state"], row["checks"], row["first_ask"], row["last_ask"]) == ("SEEN", 2, .90, .83)
+    cap = row["price_cap"]
+    clock[0] = START + 2.95
+    ex.ask = cap
+    observer.step()
+    assert observer.summary()["pending"] == 1
+    clock[0] += 1.1
+    observer.step()
+    assert observer.summary()["fills"] == observer.summary()["attempts"] == 1
+    assert observer.snapshot()["recent"][0]["price"] == pytest.approx(cap, abs=1e-6)
+
+    add(writer, "too-late", at=clock[0])
+    ex.ask = .90
+    observer.step()
+    clock[0] += 3.01
+    ex.ask = .50
+    observer.step()
+    last = observer.snapshot()["recent"][0]
+    assert last["state"] == "SKIPPED" and "90¢" in last["reason"] and last["submitted"] is None
+    assert observer.summary()["attempts"] == 1
+
+
+def test_zero_fill_retry_requires_new_quote_own_arrival_and_budget(case):
+    observer, writer, clock, ex = case
+    add(writer)
+    observer.step()
+    clock[0] += 1.1
+    ex.ask = .90
+    observer.step()
+    assert observer.summary()["pending"] == 0 and observer.summary()["unfilled"] == 1
+    assert observer.snapshot()["recent"][0]["state"] == "RECHECK"
+    recovered = Observer(observer.db, observer.source, RUN, ex, lambda:clock[0])
+    clock[0] += .3
+    ex.ask, ex.receipt_lag = .62, .4
+    recovered.step()
+    assert recovered.summary()["attempts"] == 1
+    ex.receipt_lag = 0
+    clock[0] += .3
+    recovered.step()
+    assert recovered.summary()["pending"] == recovered.summary()["reorders"] == 1
+    assert recovered.summary()["available"] == 995
+    clock[0] += .9
+    recovered.step()
+    assert recovered.summary()["fills"] == 0
+    ex.size = 3
+    clock[0] += .2
+    recovered.step()
+    recovered.step()
+    s = recovered.summary()
+    assert (s["signals"], s["attempts"], s["unfilled"], s["fills"]) == (1, 2, 1, 1)
+    assert s["available"] == pytest.approx(1000 - s["open_cost"])
+    a, b = recovered.db.execute("SELECT * FROM observer_orders ORDER BY number").fetchall()
+    assert json.loads(a["fill"])["shares"] == 0 and json.loads(b["fill"])["shares"] == 1.5
+    assert json.loads(b["terms"])["limit"] == json.loads(a["terms"])["limit"]
+    assert b["submitted"] > json.loads(a["arrival_book"])["received_ms"]/1000
+    assert json.loads(b["arrival_book"])["received_ms"]/1000 >= b["due"] == b["submitted"] + 1
+
+
+def test_delayed_fetch_cannot_submit_or_reuse_old_signal(case):
+    observer, writer, clock, ex = case
+    add(writer)
+    entry = ex.entry
+
+    def slow(*args):
+        info, book = entry(*args)
+        clock[0] += 3.1
+        return info, book
+
+    ex.entry = slow
+    observer.step()
+    row = observer.snapshot()["recent"][0]
+    assert row["state"] == "SKIPPED" and "3.10 秒" in row["reason"]
+    assert observer.summary()["available"] == 1000
+
+
+def test_two_confirmed_empty_orders_end_the_market_even_if_price_recovers(case):
+    observer, writer, clock, ex = case
+    add(writer)
+    for elapsed, ask in ((0, .61), (1.01, .93), (1.24, .62), (2.25, .93), (2.6, .61)):
+        clock[0], ex.ask = START + elapsed, ask
+        observer.step()
+    assert observer.snapshot()["recent"][0]["state"] == "UNFILLED"
+    s = observer.summary()
+    assert (s["attempts"], s["unfilled"], s["fills"], s["available"]) == (2, 2, 0, 1000)
+    assert observer.db.execute("SELECT count(arrival_book) FROM observer_orders").fetchone()[0] == 2
+
+
+def test_recovery_without_verified_depth_or_fee_never_creates_a_fill(case):
+    observer, writer, clock, ex = case
+    add(writer)
+    ex.age = 4
+    observer.step()
+    clock[0] += 3.01
+    observer.step()
+    assert observer.snapshot()["recent"][0]["state"] == "NO_EVIDENCE"
+    add(writer, "changed-fee", clock[0])
+    ex.age, ex.rate = 0, .05
+    observer.step()
+    assert observer.summary()["missing"] == 2 and observer.summary()["attempts"] == 0
+
+
+def test_historical_zero_keeps_original_ledger_and_displays_known_prices(case):
+    observer, writer, clock, ex = case
+    add(writer)
+    observer.step()
+    # Schema after upgrade of a pre-existing V1 pending order: no V2 watch or attempts.
+    with observer.db:
+        observer.db.execute("DELETE FROM quote_watch")
+        observer.db.execute("DELETE FROM observer_orders")
+    clock[0] += 1.29
+    ex.ask = .90
+    observer.step()
+    before = tuple(observer.db.execute("SELECT * FROM observations").fetchone())
+    clock[0] += .3
+    ex.ask = .55
+    reopened = Observer(observer.db, observer.source, RUN, ex, lambda:clock[0])
+    reopened.step()
+    row = reopened.snapshot()["recent"][0]
+    assert row["checks"] is None and row["state"] == "UNFILLED" and "1.29 秒" in row["reason"]
+    assert "90¢" in row["reason"] and reopened.summary()["attempts"] == 1
+    assert before == tuple(observer.db.execute("SELECT * FROM observations").fetchone())
+
+
+def test_prepared_quotes_identity_freshness_parallel_fallback_and_independent_arrival(case):
+    _, _, clock, ex = case
+    market = MarketRound("r", "BTC", START-30, START+270, 60000,
+                         condition_id="C", up_token="U", down_token="D")
+    book = {**ex.rest_book("U"), "source": "clob-ws-live"}
+    feed = SimpleNamespace(market=market, rules_checked_at=START, current=lambda: market,
+                           lock=threading.Lock(), quotes={"Up": book}, rules={"Up": {
+                               "token_id": "U", "tick_size": "0.01", "min_order_size": 5}})
+    exchange = Mock(wraps=ex)
+    exchange.market_info.side_effect = lambda m, force=False: ex.market_info(m)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        quotes = ObserverQuotes(exchange, feed, pool, lambda:clock[0])
+        quotes.maintain()
+        quotes.warming.result(timeout=2)
+        _, hot = quotes.entry(market, "Up", "U")
+        assert hot["source"] == "clob-ws-live" and quotes.status()["terms_ready"]
+        assert exchange.rest_book.call_count == 0 and exchange.market_info.call_count == 1
+        assert quotes.cached_book(replace(market, condition_id="other"), "Up", "U") is None
+        clock[0] += 1
+        assert quotes.cached_book(market, "Up", "U") is None
+        ex.ask = .91
+        assert quotes.rest_book("U")["best_ask"] == .91
+        clock[0] += 5
+        assert not quotes.status()["terms_ready"]
+        # Both cold lookups must be in flight together; a serial implementation times out.
+        together = threading.Barrier(2)
+        def metadata(market):
+            together.wait(timeout=2)
+            return ex.market_info(market)
+        def depth(token):
+            together.wait(timeout=2)
+            return ex.rest_book(token)
+        exchange.market_info.side_effect, exchange.rest_book.side_effect = metadata, depth
+        _, cold = quotes.entry(market, "Up", "U")
+        assert cold["best_ask"] == .91
 
 
 def test_public_status_route_reads_atomic_ledger_and_flags_staleness(case, tmp_path, monkeypatch):

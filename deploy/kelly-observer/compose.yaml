@@ -23,6 +23,11 @@ services:
       POLYBOT2OTHER_MANAGED_LIVE_ENABLED: "false"
     volumes:
       - type: bind
+        source: ${KELLY_MARKET_SOURCE:-/opt/edgepulse/first-strong-paper/projected-market}
+        target: /market
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
         source: ${KELLY_CAMPAIGN_DIR:?set the frozen Kelly run directory}
         target: /source
         read_only: true
