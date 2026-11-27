@@ -5,6 +5,14 @@
   const valid = (x) => x !== null && x !== undefined && Number.isFinite(Number(x));
   const number = (n, decimals = 2) => valid(n) ? Number(n).toLocaleString("zh-CN", { maximumFractionDigits: decimals }) : "—";
   const money = (n) => valid(n) ? (n < 0 ? "−$" : "$") + number(Math.abs(n) / scale, n && Math.abs(n) < 10000 ? 6 : 2) : "—";
+  function profit(n) {
+    if (!Number.isSafeInteger(n)) return "—";
+    const amount = (Math.abs(n) / scale).toLocaleString("zh-CN", {
+      minimumFractionDigits: 2, maximumFractionDigits: Math.abs(n) < 10000 ? 6 : 2
+    });
+    return (n > 0 ? "+$" : n < 0 ? "−$" : "$") + amount;
+  }
+  const profitColor = (n) => n > 0 ? "positive" : n < 0 ? "negative" : "";
   const price = (p) => valid(p) ? number(p / 10000, 3) + "¢" : "—";
   const qty = (q) => valid(q) ? number(q / scale, 4) : "—";
   const fmtTime = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
@@ -25,6 +33,23 @@
     const div = node("div", main);
     if (extra) div.append(node("small", extra));
     return div;
+  }
+  function profitCell(amount, detail) {
+    const div = node("div");
+    const figure = node("strong", profit(amount));
+    figure.className = profitColor(amount);
+    div.append(figure);
+    if (detail) div.append(node("small", detail));
+    return div;
+  }
+  function holdingView(row, now) {
+    const priced = Number.isSafeInteger(row.mark) && row.mark >= 0 && row.mark <= scale;
+    // Match the ledger's integer valuation for each holding before summing the account.
+    const value = priced && Number.isSafeInteger(row.shares) && row.shares >= 0
+      ? Number(BigInt(row.shares) * BigInt(row.mark) / BigInt(scale)) : null;
+    const floating = value === null || !Number.isSafeInteger(row.basis) ? null : value - row.basis;
+    const stale = priced && (!row.mark_at || now - row.mark_at / 1000 > 120);
+    return { ...row, value, floating, stale };
   }
   function market(r, includeTx = false) {
     const div = cell(r.title, r.outcome);
@@ -87,9 +112,14 @@
     byId("clock").textContent = sync.join(" · ");
     const a = d.account, c = d.counts;
     const total = d.source ? d.source.cash + d.source.marked : 0;
+    const totalPnl = Number.isSafeInteger(a.equity) ? a.equity - d.rules.initial : null;
+    const floating = totalPnl === null || !Number.isSafeInteger(a.realized) ? null : totalPnl - a.realized;
+    const markNote = a.equity == null ? "部分持仓缺少买价，等待估值" : a.mark_stale ? "含过期盘口估值" : "";
     const metrics = [
-      ["我的模拟总资产", money(a.equity), "初始 $100" + (a.mark_stale ? " · 持仓报价待更新" : "")],
-      ["已实现盈亏", money(a.realized), "已扣模拟成交费"],
+      ["我的模拟总资产", money(a.equity), "初始 " + money(d.rules.initial) + (markNote ? " · " + markNote : "")],
+      ["总盈亏", profit(totalPnl), markNote || "已实现盈亏 ＋ 持仓浮动盈亏", totalPnl],
+      ["持仓浮动盈亏", profit(floating), markNote || "按买一估值，未扣未来卖出费", floating],
+      ["已实现盈亏", profit(a.realized), "卖出或结算后入账，已扣成交费", a.realized],
       ["还能用于跟单", money(a.available), "现金 " + money(a.cash) + " · 保留 $20"],
       ["已买入成本", money(a.basis), "待买预留 " + money(a.reserved)],
       ["当前跟随比例", total ? number(100 * d.rules.deploy / total, 4) + "%" : "—", "对方总资产 " + money(total || null)],
@@ -97,9 +127,11 @@
     const key = JSON.stringify(metrics);
     if (cache.get("metrics") !== key) {
       cache.set("metrics", key);
-      byId("metrics").replaceChildren(...metrics.map(([label, figure, detail]) => {
+      byId("metrics").replaceChildren(...metrics.map(([label, figure, detail, pnl]) => {
         const box = node("div");
-        box.append(node("span", label), node("strong", figure), node("small", detail));
+        const amount = node("strong", figure);
+        amount.className = profitColor(pnl);
+        box.append(node("span", label), amount, node("small", detail));
         return box;
       }));
     }
@@ -113,12 +145,20 @@
         cell(price(avg), r.filled ? qty(r.filled) + " 份 · " + (delta > 0 ? (r.side === "BUY" ? "买贵 " : "少卖 ") : delta < 0 ? "改善 " : "同价 ") + number(Math.abs(delta), 3) + "¢" : ""),
         cell(r.reason, r.fill_ms ? "成交于 " + when(r.fill_ms / 1000) : "")];
     }, d.start ? "从北京时间 " + when(d.start) + " 开始监听，暂未发现新的公开成交。" : "正在读取账户起点。");
-    byId("exposure").textContent = d.groups.map((g) => g.grp + " " + money(g.cost + g.pending)).join(" · ");
-    table("holdings", ["市场 / 方向","份额","含费成本","盘口买价","盘口时间"], d.holdings,
-      (r) => [market(r), qty(r.shares), money(r.basis), price(r.mark), when(r.mark_at / 1000)], "模拟账户目前空仓。");
-    table("fills", ["市场 / 方向","动作","模拟时间","成交价 / 兑付价","份额","成交额","手续费","已实现盈亏"], d.fills,
+    byId("exposure").textContent = d.groups.length ? "持仓与待买占用 · " +
+      d.groups.map((g) => g.grp + " " + money(g.cost + g.pending)).join(" · ") : "";
+    table("holdings", ["市场 / 方向","浮动盈亏","持仓估值","含费成本","份额","盘口买价","盘口时间"],
+      d.holdings.map((row) => holdingView(row, now)), (r) => {
+        const rate = r.floating !== null && r.basis > 0 ? 100 * r.floating / r.basis : null;
+        const detail = rate === null ? "" : (rate > 0 ? "+" : "") + number(rate, 2) + "%";
+        const quoteNote = r.value === null ? "暂无买价" : r.stale ? "报价已过期" : "";
+        const pnlNote = [detail, quoteNote].filter(Boolean).join(" · ");
+        return [market(r), profitCell(r.floating, pnlNote), money(r.value), money(r.basis),
+          qty(r.shares), price(r.mark), when(r.mark_at / 1000)];
+      }, "模拟账户目前空仓。");
+    table("fills", ["市场 / 方向","动作","模拟时间","成交价 / 兑付价","份额","成交额","手续费","本次已实现盈亏"], d.fills,
       (r) => [market(r), nameSide(r.side), when(r.ms / 1000), price(r.price), qty(r.qty), money(r.gross),
-        money(r.fee), r.side === "BUY" ? "—" : money(r.pnl)], "还没有模拟成交。");
+        money(r.fee), profitCell(r.pnl, r.side === "BUY" ? "买入时尚未实现" : "")], "还没有模拟成交。");
     const positions = (d.source?.positions || []).filter((r) => r.status === "OPEN");
     byId("source-time").textContent = "公开在持 " + positions.length + " 项 · 更新 " + when(d.source?.at);
     table("source", ["市场 / 方向","对方份额","对方持仓估值"], positions, (r) => [market(r), qty(r.qty), money(r.value)],
