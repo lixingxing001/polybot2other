@@ -90,6 +90,10 @@ def checked_info(info):
     return dict(info)
 
 
+class QuotedOrderUnavailable(ValueError):
+    """A verified book and market rules cannot execute the proposed budget/limit."""
+
+
 def buy_terms(amount, ceiling, info, book):
     """Same fee reserve, tick rounding and minimum-size gate as managed live."""
     info = checked_info(info)
@@ -101,17 +105,17 @@ def buy_terms(amount, ceiling, info, book):
         raise ValueError("缺少官方最小下单量，等待盘口补齐")
     limit = round(math.floor(min(ceiling, 1-tick)/tick+1e-9)*tick, 6)
     if limit <= 0 or float(book["best_ask"]) > limit+1e-8:
-        raise ValueError("提交前盘口已超过策略限价")
+        raise QuotedOrderUnavailable("提交前盘口已超过策略限价")
     ratio = maximum_fee_ratio(info["fee_rate"], info["fee_exponent"], tick, limit)
     budget = amount/(1+ratio)
     if budget/limit+1e-8 < minimum:
-        raise ValueError(f"预算 ${amount:g} 按限价最多约 {budget/limit:.2f} 份，低于最小 {minimum:g} 份")
+        raise QuotedOrderUnavailable(f"预算 ${amount:g} 按限价最多约 {budget/limit:.2f} 份，低于最小 {minimum:g} 份")
     depth = sum(float(x["price"])*float(x["size"]) for x in book["asks"] if float(x["price"]) <= limit+1e-8)
     if depth+1e-8 < budget:
-        raise ValueError("提交前真实卖盘深度不足本笔预算")
+        raise QuotedOrderUnavailable("提交前真实卖盘深度不足本笔预算")
     notional = floor_to(budget, 2)  # V2 SDK BUY amount precision.
     if notional < 1:
-        raise ValueError("扣除费用预留后不足 $1 最小市价买单金额")
+        raise QuotedOrderUnavailable("扣除费用预留后不足 $1 最小市价买单金额")
     return {"limit": limit, "notional_budget": notional, "minimum_shares": minimum,
             "amount": amount, "info": info}
 

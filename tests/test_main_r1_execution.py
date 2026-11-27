@@ -526,6 +526,28 @@ class MainR1ExecutionTests(TestCase):
             self.engine.enqueue_sell(trade, self.market)
         self.assertEqual(self.store.paper_order_count(), 1)
 
+    def test_v3_better_arrival_price_after_eligible_quote_records_cost_and_keeps_learning(self):
+        self.engine.arrival_model = "r1-receipt-window-v3"
+        self.assertIsNotNone(self.queue())
+        self.asks = [{"price": .56, "size": 1000.}]
+        self.bids = [{"price": .55, "size": 1000.}]
+        self.confirm()
+        trade, = self.store.open_trades()
+        self.assertAlmostEqual(trade["entry_price"], .56, places=6)
+        self.assertNotIn("floor_drift", self.engine.guard.snapshot()["persistent_halts"])
+        matched = self.store.conn.execute("SELECT detail_json FROM main_r1_decisions WHERE code='MATCHED'").fetchone()
+        self.assertTrue(json.loads(matched[0])["price_improved_below_entry_floor"])
+
+    def test_v3_inconsistent_reserve_is_never_released_as_a_missing_receipt(self):
+        self.engine.arrival_model = "r1-receipt-window-v3"
+        ident = self.queue()
+        with self.store.conn:
+            self.store.conn.execute("UPDATE paper_orders SET remaining_cash=4 WHERE id=?", (ident,))
+        self.advance(4.)
+        self.assertEqual(self.store.recent_paper_orders(1)[0]["status"], "PENDING")
+        self.assertEqual(self.store.account()["cash_balance"], 995.)
+        self.assertEqual(self.store.conn.execute("SELECT phase FROM paper_sim_orders").fetchone()[0], "UNKNOWN")
+
     def test_saved_partial_match_recovers_without_duplicate_fill(self):
         self.assertIsNotNone(self.queue())
         self.asks = [{"price": .61, "size": 4.}]

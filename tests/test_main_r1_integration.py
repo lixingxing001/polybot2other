@@ -226,7 +226,7 @@ def test_engine_caught_metadata_failure_excludes_common_cohort_instead_of_fake_z
     assert all(engine.store.paper_order_count() == 0 for engine in instance.shadows.values())
 
 
-def test_initial_unavailable_regime_is_visible_exclusion_and_does_not_crash_later_cycles(forward_case):
+def test_first_frame_with_missing_history_waits_for_a_causal_classification(forward_case):
     case = forward_case
     instance = case.build()
     references = instance.feed.references.conn
@@ -235,14 +235,18 @@ def test_initial_unavailable_regime_is_visible_exclusion_and_does_not_crash_late
     references.commit()
     case.clock.now = case.base+17.
     instance._drive_once()
-    assert instance.selector.status()["last_decision"]["reason"] == "features_unavailable"
+    assert instance.selector.status()["last_decision"] is None
+    assert instance.snapshot()["learning"]["waiting_features"]["reason"]
+    assert all(engine.store.paper_order_count() == 0 for engine in instance.engines.values())
     references.executemany("INSERT INTO reference_ticks VALUES(?,?,?,?,?)", ticks)
     references.commit()
-    # Restored history cannot retroactively rewrite the observed unavailable regime.
-    case.cover(instance)
+    case.cover(instance, start_offset=19)
+    decision = instance.selector.status()["last_decision"]
+    assert decision["decision_at"] == case.base+19.
+    assert decision["features"]["feature_time"] > case.base+17.
     case.resolve(instance)
-    assert instance.selector.status()["cohorts"] == 0
-    assert instance.cohorts.snapshot()["counts"].get("EXCLUDED") == 1
+    assert instance.selector.status()["cohorts"] == 1
+    assert instance.cohorts.snapshot()["counts"].get("LEARNED") == 1
 
 
 def test_entry_window_and_unready_feed_wait_without_freezing_the_round_choice(forward_case):
@@ -264,9 +268,11 @@ def test_entry_window_and_unready_feed_wait_without_freezing_the_round_choice(fo
     assert instance.selector.status()["last_decision"]["regime"] is not None
 
 
-def test_real_unknown_orders_surface_learning_halt_and_status_reads_leave_ledgers_unchanged(forward_case):
+def test_legacy_in_flight_contract_keeps_unknown_halt_and_status_reads_are_read_only(forward_case):
     case = forward_case
     instance = case.build(traded=True)
+    for engine in instance.shadows.values():
+        engine.arrival_model = "r1-local-observation-v2"
     case.clock.now = case.base+17.
     instance._drive_once()
     assert all(engine.store.paper_order_count() == 1 for engine in instance.shadows.values())
@@ -315,6 +321,91 @@ def test_long_feed_readiness_gap_excludes_the_missed_common_window(forward_case)
     assert instance.selector.status()["decisions"] == 1
     assert instance.selector.status()["cohorts"] == 0
     assert instance.cohorts.snapshot()["counts"].get("EXCLUDED") == 1
+
+
+def test_missing_receipt_releases_only_a_local_reserve_and_next_market_can_enter(forward_case):
+    case = forward_case
+    instance = case.build(traded=True)
+    case.clock.now = case.base+17.
+    instance._drive_once()
+    for engine in instance.shadows.values():
+        assert engine.store.reserved_cash() == 5.
+    case.clock.now += 3.1
+    for engine in instance.shadows.values():
+        engine.recover()
+        engine.poll()
+        engine.poll()
+        assert engine.store.reserved_cash() == 0
+        assert engine.store.account()["cash_balance"] == 1000.
+        assert engine.store.recent_paper_orders(1)[0]["status"] == "UNOBSERVED"
+        assert engine.store.open_trade_count() == 0
+    case.clock.now += 1
+    instance._drive_once()
+    assert all(engine.store.paper_order_count() == 1 for engine in instance.shadows.values())
+    case.resolve(instance)
+    assert instance.cohorts.snapshot()["counts"] == {"EXCLUDED": 1}
+    assert "缺少到达盘口" in instance.cohorts.snapshot()["recent"][0]["reason"]
+    assert instance.selector.status()["cohorts"] == 0
+    assert instance.snapshot()["blocking"]["blocked_shadow_count"] == 0
+    case.clock.now = case.base+317
+    instance._drive_once()
+    assert all(engine.store.paper_order_count() == 2 for engine in instance.shadows.values())
+    case.clock.now += 1.2
+    for engine in instance.shadows.values():
+        engine.poll()
+        assert engine.pending()[0]["phase"] == "CONFIRMING"
+
+
+def test_evidence_for_all_four_fills_removes_need_for_later_entry_quotes(forward_case):
+    case = forward_case
+    instance = case.build(traded=True)
+    case.clock.now = case.base+17
+    instance._drive_once()
+    case.clock.now += 1.2
+    for engine in instance.shadows.values():
+        engine.poll()
+    case.clock.now += 1.
+    instance._drive_once()
+    assert instance.cohorts.snapshot()["counts"] == {"ALL_FILLED": 1}
+    case.clock.now += 14.
+    for engine in instance.shadows.values():
+        engine.poll()
+    case.resolve(instance)
+    assert instance.selector.status()["cohorts"] == 1
+    assert instance.portfolio.store.paper_order_count() == 0
+
+
+def test_full_production_gates_lead_to_a_portfolio_fill_on_a_prospective_round(forward_case):
+    case = forward_case
+    instance = case.build(traded=True)
+    references = instance.feed.references.conn
+    with references:
+        references.executemany("INSERT INTO reference_ticks VALUES(?,?,?,?,?)", (
+            (SPOT, (case.base+i)*1000, (case.base+i)*1000, 100+i*.00001, 0)
+            for i in range(7201, 26001)))
+    # Entirely synthetic settled opportunities, made available after each round.
+    # Only MAIN has a positive return after costs. Exercise the unmodified gates.
+    for index in range(84):
+        start = case.base+index*300
+        case.clock.now = start+17
+        frame = instance.feed.capture()
+        decision = instance.selector.choose_for_entry(frame, start+280)
+        assert decision["candidate_key"] is None
+        arms = {k: {"status": "NO_TRADE", "requested_budget": 0., "cost": 0., "shares": 0., "pnl": 0.}
+                for k in CANDIDATES}
+        arms["MAIN"] = {"status": "SETTLED", "requested_budget": 5., "cost": 5., "shares": 8., "pnl": 3.}
+        case.clock.now = start+301
+        instance.selector.observe({"round_id": frame.market.round_id, "started_at": start, "ends_at": start+300,
+            "regime": decision["regime"], "feature_time": frame.observed_at, "coverage_complete": True, "arms": arms})
+    case.clock.now = case.base+84*300+17
+    instance._drive_once()
+    assert instance.selector.status()["last_decision"]["candidate_key"] == "MAIN"
+    assert instance.portfolio.store.paper_order_count() == 1
+    case.clock.now += 1.2
+    instance.portfolio.poll()
+    case.clock.now += 13.
+    instance.portfolio.poll()
+    assert instance.portfolio.store.open_trade_count() == 1
 
 
 def test_result_first_available_after_restart_is_never_backdated_to_market_end(forward_case):

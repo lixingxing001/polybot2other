@@ -17,13 +17,14 @@ import time
 from .main_r1_risk import MainR1Risk
 from .managed_live_client import fee_amount
 from .models import Signal
-from .paper_execution import PaperExecution, VERSION, buy_terms, checked_info, sweep_book
+from .paper_execution import PaperExecution, QuotedOrderUnavailable, VERSION, buy_terms, checked_info, sweep_book
 from .shared_market_inputs import quote_error
 
 
 KEY = "MAIN_R1_ADAPTIVE_PAPER_V1"
 LABEL = "MAIN-R1"
 ARRIVAL_MODEL = "r1-local-observation-v2"
+OBSERVED_MODEL = "r1-receipt-window-v3"
 EXECUTION_BASIS = "local_observation"
 LEGACY_ARRIVAL_MODEL = "legacy-dual-clock-v1"
 FLOOR = .60
@@ -59,6 +60,10 @@ def _finite_time(value):
         return value if math.isfinite(value) else None
     except OverflowError:
         return None
+
+
+class AwaitingOfficialSettlement(ValueError):
+    """The previous market has ended and the policy forbids new exposure."""
 
 
 def fixed_plan(candidate, frame):
@@ -97,6 +102,8 @@ def _fee_safe_ceiling(confidence, min_edge, ceiling, info):
 
 
 class MainR1Execution(PaperExecution):
+    arrival_model = ARRIVAL_MODEL
+
     def __init__(self, bot, strategy_id, base_settings, *, frame_reader, info_reader,
                  book_reader, config_reader, feed, policy=None, clock=time.time,
                  entry_plan_reader=None):
@@ -112,6 +119,7 @@ class MainR1Execution(PaperExecution):
         self._last_poll_risk_at = None
         self._last_poll_account = None
         self.frozen_config = deepcopy(config_reader())
+        self.arrival_model = self.frozen_config.get("execution_model", {}).get("arrival_model", ARRIVAL_MODEL)
         self.config_hash = _digest(self.frozen_config)
         self._assert_private_store(bot.store, strategy_id)
         super().__init__(bot, strategy_id, base_settings, frame_reader=frame_reader,
@@ -199,7 +207,7 @@ class MainR1Execution(PaperExecution):
                            "source_ms", "received_ms", "ask_size", "bid_size", "tick_size", "min_order_size")}
                                   for s, q in frame.quotes.items()}}
         with self.store._lock, self.store.conn:
-            model, basis = ARRIVAL_MODEL, EXECUTION_BASIS
+            model, basis = self.arrival_model, EXECUTION_BASIS
             if order_id is not None:
                 saved = self.store.conn.execute("SELECT payload FROM paper_sim_orders WHERE order_id=?", (order_id,)).fetchone()
                 if saved:
@@ -245,7 +253,8 @@ class MainR1Execution(PaperExecution):
             # and JSON-hash the entire growing ledger on each risk heartbeat.
             pending = [dict(r) for r in db.execute("SELECT * FROM paper_orders WHERE status='PENDING'")]
             phases = {r["order_id"]: dict(r) for r in db.execute("SELECT * FROM paper_sim_orders WHERE phase IN ('IN_FLIGHT','CONFIRMING','UNKNOWN')")}
-            opened = [dict(r) for r in db.execute("SELECT * FROM trades WHERE status='OPEN'")]
+            opened = [dict(r) for r in db.execute("""SELECT t.*,m.ends_at AS market_end FROM trades t
+                LEFT JOIN market_rounds m USING(round_id) WHERE t.status='OPEN'""")]
             confirmed_cost = db.execute("SELECT coalesce(sum(cash_spent),0) FROM paper_orders WHERE status IN ('FILLED','PARTIAL')").fetchone()[0]
             total_stake, closed_pnl = db.execute("SELECT coalesce(sum(stake),0),coalesce(sum(CASE WHEN status='SETTLED' THEN pnl ELSE 0 END),0) FROM trades").fetchone()
             bad_order = db.execute("SELECT 1 FROM paper_orders WHERE order_type!='FAK' LIMIT 1").fetchone()
@@ -287,6 +296,8 @@ class MainR1Execution(PaperExecution):
             raise ValueError("已实现损益账本未闭环")
         marks = []
         for trade in opened:
+            if self.arrival_model == OBSERVED_MODEL and trade["market_end"] is not None and now >= trade["market_end"]:
+                raise AwaitingOfficialSettlement("上期持仓等待官方结算，期间暂停新开仓")
             if (frame is None or frame.error or frame.market is None
                     or frame.market.round_id != trade["round_id"] or now >= frame.market.ends_at or not info):
                 raise ValueError("未决仓位缺少当前可执行估值，等待盘口或官方结算")
@@ -326,6 +337,9 @@ class MainR1Execution(PaperExecution):
                 decision = self.guard.evaluate(nav=state["nav"], available_cash=state["available_cash"],
                     exposure=state["exposure"], unresolved_rounds=state["unresolved_rounds"], now=self.clock())
                 self.last_risk = {**state, **decision, "nav": state["nav"], "valuation_status": "verified"}
+            except AwaitingOfficialSettlement as exc:
+                self.last_risk = {"allowed": False, "budget": 0., "nav": None, "valuation_status": "awaiting_settlement",
+                                  "reason": str(exc), "as_of": self.clock()}
             except (ValueError, TypeError, KeyError) as exc:
                 self.last_risk = {"allowed": False, "budget": 0., "nav": None,
                                   "valuation_status": "unavailable", "reason": str(exc), "as_of": self.clock()}
@@ -356,7 +370,7 @@ class MainR1Execution(PaperExecution):
                         raise ValueError(frame.error or "市场已切换，重新读取参数")
                     self.info_cache[expected_round] = info
                     self._decide_frame(frame, info, config)
-                    self.last_observation_valid = self.last_risk.get("valuation_status") == "verified"
+                    self.last_observation_valid = self.last_risk.get("valuation_status") in ("verified", "awaiting_settlement")
                     if not self.last_observation_valid:
                         # A known positive fill or in-flight intent already blocks
                         # every further entry in this round; awaiting confirmation
@@ -369,8 +383,11 @@ class MainR1Execution(PaperExecution):
                             and row["phase"] in ("IN_FLIGHT", "CONFIRMING", "FILLED", "PARTIAL"))
             except (ValueError, TypeError, KeyError) as exc:
                 with self.lock:
-                    self._audit(frame, "REJECTED", reason=str(exc))
-                    self.event("EXECUTION_WAIT", str(exc)[:240])
+                    self.last_observation_valid = (self.arrival_model == OBSERVED_MODEL
+                        and isinstance(exc, QuotedOrderUnavailable) and self.last_risk.get("valuation_status") == "verified")
+                    code = "BOOK_LIMIT_WAIT" if self.last_observation_valid else "REJECTED"
+                    self._audit(frame, code, reason=str(exc))
+                    self.event("BOOK_LIMIT_WAIT" if self.last_observation_valid else "EXECUTION_WAIT", str(exc)[:240])
             return frame
 
     def enqueue_buy(self, market, signal, ceiling, rule, revision, info, *, evidence=None):
@@ -443,7 +460,7 @@ class MainR1Execution(PaperExecution):
         terms = buy_terms(risk["budget"], ceiling, info, book)
         quote = sweep_book(book, "BUY", terms["limit"], info, notional_budget=terms["notional_budget"])
         if quote["shares"] <= 0 or not quote["full"]:
-            raise ValueError("最终盘口不足以报价本笔预算")
+            raise QuotedOrderUnavailable("最终盘口不足以报价本笔预算")
         if now >= frame.market.ends_at-self.base_settings.min_time_left_seconds:
             raise ValueError("提交前复查已离开 MAIN 入场时窗")
         details = {"signal": asdict(signal), "plan": plan, "risk": risk, "quote": quote,
@@ -486,7 +503,7 @@ class MainR1Execution(PaperExecution):
                    "token": market.up_token if signal.side == "Up" else market.down_token,
                    "side": signal.side, "signal": asdict(signal), "submitted_at": now,
                    "arrival_delay": delay, "revision": revision, "position_id": None,
-                   "arrival_model": ARRIVAL_MODEL, "execution_basis": EXECUTION_BASIS,
+                   "arrival_model": self.arrival_model, "execution_basis": EXECUTION_BASIS,
                    "arrival_at": now+delay,
                    "arrival_deadline": now+delay+self.policy.max_poll_lateness_seconds,
                    "exit_reason": None, "version": VERSION, "strategy_key": self.strategy_id,
@@ -528,7 +545,8 @@ class MainR1Execution(PaperExecution):
                 (order["round_id"], order["order_id"], self.clock(), "任意正成交永久消耗整轮"))
         plan = order.get("r1_plan", {})
         floor = plan.get("price_floor")
-        if floor is not None and fill["cash"] < round(floor*fill["shares"], 6):
+        if (_arrival_contract(order)[0] != OBSERVED_MODEL and floor is not None
+                and fill["cash"] < round(floor*fill["shares"], 6)):
             self.guard.halt("floor_drift", now=self.clock())
         net_edge = order.get("r1_decision", {}).get("net_edge")
         if net_edge is not None:
@@ -554,7 +572,7 @@ class MainR1Execution(PaperExecution):
             self._finish_empty(order, "处理已超过固定到达窗口，保持未知订单占位")
             return
         model, basis = _arrival_contract(order)
-        if (model, basis) not in ((ARRIVAL_MODEL, EXECUTION_BASIS), (LEGACY_ARRIVAL_MODEL, "dual_clock")):
+        if (model, basis) not in ((ARRIVAL_MODEL, EXECUTION_BASIS), (OBSERVED_MODEL, EXECUTION_BASIS), (LEGACY_ARRIVAL_MODEL, "dual_clock")):
             self._finish_empty(order, "到达观察模型无法核实，保持未知订单占位",
                                failure_code="ARRIVAL_MODEL_UNSUPPORTED")
             return
@@ -576,6 +594,17 @@ class MainR1Execution(PaperExecution):
                                failure_code="ARRIVAL_CAPTURE_LATE", arrival_evidence=evidence)
             return
         market = frame.market
+        if model == OBSERVED_MODEL and market and market.round_id == order["round_id"] and now < market.ends_at:
+            book = frame.quotes.get(order["side"], {})
+            received = _finite_time(book.get("received_ms"))
+            if (frame.error or frame.quote_error(order["side"], now) or received is None
+                    or received < arrival_at*1000 or str(book.get("tick_size")) != str(order["info"]["tick_size"])):
+                request = getattr(self.feed, "request_arrival_book", None)
+                if request:
+                    request(market, order["side"], deadline_at)
+                self._audit(frame, "ARRIVAL_WAIT", order_id=order["order_id"], arrival=evidence,
+                            required_clock="received", reason="等待窗口内本方向的新鲜完整盘口")
+                return
         if frame.error or not market or market.round_id != order["round_id"] or now >= market.ends_at:
             self._finish_empty(order, "缺少本轮到达时盘口，保持未知订单占位",
                                failure_code="ARRIVAL_MARKET_UNAVAILABLE", arrival_evidence=evidence)
@@ -661,8 +690,11 @@ class MainR1Execution(PaperExecution):
 
     def _observe_buy_arrival(self, order, now, book, consumed, fill):
         self._consume(order, fill)
+        floor = order.get("r1_plan", {}).get("price_floor")
+        below_floor = floor is not None and fill["shares"] > 0 and fill["cash"] < round(floor*fill["shares"], 6)
         self._audit(None, "MATCHED" if fill["shares"] > 0 else "ZERO_FILL", order_id=order["order_id"],
                     round_id=order["round_id"], fill=fill, book=book, consumed_before=consumed,
+                    price_improved_below_entry_floor=below_floor,
                     arrival=self._arrival_evidence(order, now=now, book=book),
                     plan=order.get("r1_plan"), signal_snapshot_id=order.get("r1_frame"))
 
@@ -703,6 +735,11 @@ class MainR1Execution(PaperExecution):
                           "首次到达处理已超过固定观察窗口，保持未知订单占位")
             failure_code = failure_code or "ARRIVAL_UNVERIFIED"
             arrival_evidence = arrival_evidence or last_wait
+            if (_arrival_contract(order) == (OBSERVED_MODEL, EXECUTION_BASIS)
+                    and failure_code in {"ARRIVAL_WINDOW_EXHAUSTED", "ARRIVAL_POLL_LATE", "ARRIVAL_CAPTURE_LATE",
+                                         "ARRIVAL_MARKET_UNAVAILABLE", "ARRIVAL_BOOK_INVALID", "ARRIVAL_BOOK_STALE_OR_MISMATCH"}
+                    and self._close_unobserved(order, failure_code, arrival_evidence)):
+                return
             with self.store._lock, self.store.conn:
                 cursor = self.store.conn.execute(
                     "UPDATE paper_sim_orders SET phase='UNKNOWN' WHERE order_id=? AND phase='IN_FLIGHT'",
@@ -732,6 +769,41 @@ class MainR1Execution(PaperExecution):
                     (self.clock(), "确定终态零成交，允许新帧重试", order["round_id"], order["order_id"]))
         self._audit(None, "ZERO_FILL", order_id=order["order_id"], round_id=order["round_id"], reason=reason)
 
+    def _close_unobserved(self, order, failure_code, evidence):
+        """A paper attempt can only fill via our atomic IN_FLIGHT -> CONFIRMING write."""
+        now, ident = self.clock(), order["order_id"]
+        reason = "未取得到达盘口，本轮不再尝试，排除本轮训练样本"
+        with self.store._lock, self.store.conn as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT o.*,s.phase,s.payload,l.state AS lock_state,l.order_id AS lock_order
+                FROM paper_orders o JOIN paper_sim_orders s ON s.order_id=o.id
+                JOIN main_r1_round_locks l ON l.round_id=o.round_id WHERE o.id=?""", (ident,)).fetchone()
+            if (not row or row["phase"] != "IN_FLIGHT" or row["status"] != "PENDING"
+                    or row["lock_state"] != "PENDING" or row["lock_order"] != ident
+                    or row["round_id"] != order["round_id"] or row["execution_mode"] != "PAPER"
+                    or row["external_order_id"] or row["trade_id"] is not None
+                    or any(row[k] != 0 for k in ("filled_shares","notional","fee","cash_spent"))
+                    or not 0 < row["remaining_cash"] == row["reserved_cash"] == row["requested_cash"] == order["amount"] <= 5
+                    or db.execute("SELECT 1 FROM trades WHERE round_id=?", (row["round_id"],)).fetchone()):
+                return False
+            saved = json.loads(row["payload"])
+            if (_arrival_contract(saved) != (OBSERVED_MODEL, EXECUTION_BASIS) or "fill" in saved
+                    or saved.get("round_id") != row["round_id"] or saved.get("amount") != row["reserved_cash"]
+                    or saved.get("strategy_key") != self.strategy_id or saved.get("r1_config_hash") != self.config_hash):
+                return False
+            saved["missing_receipt"] = {"reason": failure_code, "at": now, "arrival": evidence}
+            db.execute("UPDATE paper_sim_orders SET phase='UNOBSERVED',payload=? WHERE order_id=?", (_json(saved),ident))
+            db.execute("""UPDATE paper_orders SET status='UNOBSERVED',external_status='SIM_MISSING_RECEIPT',
+                          remaining_cash=0,reason=reason||?,updated_at=? WHERE id=?""", (" | "+reason, now, ident))
+            db.execute("UPDATE account SET cash_balance=cash_balance+?,updated_at=? WHERE id=1", (row["remaining_cash"], now))
+            db.execute("UPDATE main_r1_round_locks SET state='UNOBSERVED',updated_at=?,reason=? WHERE order_id=?",
+                       (now, reason, ident))
+        self._audit(None, "UNOBSERVED", order_id=ident, round_id=order["round_id"], reason=reason,
+                    failure_code=failure_code, arrival=evidence)
+        self.store.record_equity()
+        self.event("UNOBSERVED", reason)
+        return True
+
     def recover(self):
         with self.store._lock:
             rows = [dict(r) for r in self.store.conn.execute("SELECT * FROM paper_sim_orders")]
@@ -743,6 +815,10 @@ class MainR1Execution(PaperExecution):
                 if row["phase"] in ("CONFIRMING", "FILLED", "PARTIAL"):
                     continue
             if row["phase"] in ("IN_FLIGHT", "UNKNOWN", "CONFIRMING"):
+                if (self.arrival_model == OBSERVED_MODEL and row["phase"] == "IN_FLIGHT" and "fill" not in order
+                        and _arrival_contract(order) == (OBSERVED_MODEL, EXECUTION_BASIS)):
+                    # The persisted original deadline still applies when poll resumes.
+                    continue
                 with self.store._lock, self.store.conn:
                     self.store.conn.execute("UPDATE paper_sim_orders SET phase='UNKNOWN' WHERE order_id=?", (row["order_id"],))
                     self.store.conn.execute("INSERT INTO main_r1_round_locks VALUES(?,'UNKNOWN',?,?,?) ON CONFLICT(round_id) DO UPDATE SET state=CASE WHEN state='CONSUMED' THEN state ELSE 'UNKNOWN' END,updated_at=excluded.updated_at,reason=excluded.reason",
@@ -817,7 +893,7 @@ class MainR1Execution(PaperExecution):
                     "receipt_age_ms": _finite_time(observed*1000-received) if observed is not None and received is not None else None,
                     "transport_lag_ms": _finite_time(received-source) if source is not None and received is not None else None})
             return {"strategy_id": self.strategy_id, "name": LABEL, "mode": "PAPER_ONLY", "live_enabled": False,
-                    "arrival_model": ARRIVAL_MODEL, "execution_basis": EXECUTION_BASIS,
+                    "arrival_model": self.arrival_model, "execution_basis": EXECUTION_BASIS,
                     "unknown_order_count": counts.get("UNKNOWN", 0), "unknown_orders": unknown,
                     "config_hash": self.config_hash, "policy": asdict(self.policy), "account": self.store.account(),
                     "risk": deepcopy(self.last_risk), "risk_state": self.guard.snapshot(),

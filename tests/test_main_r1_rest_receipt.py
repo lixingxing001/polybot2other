@@ -1,5 +1,6 @@
 """R1 REST receipt provenance, using buffered fake responses and private ledgers."""
 from copy import deepcopy
+from threading import Event, RLock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,6 +8,7 @@ import pytest
 
 import test_main_r1_execution as execution_helpers
 from polybot2other import managed_live_client
+from polybot2other.main_r1_feed import R1TrialFeed, fresh_empty_side
 from polybot2other.main_r1_paper import PublicExchange
 from polybot2other.managed_live_client import ManagedExchange
 
@@ -48,6 +50,43 @@ def test_slow_parsing_does_not_relax_source_freshness(monkeypatch):
     exchange = reader(payload(99_900.), lambda: clock.__setitem__(0, 103.))
     with pytest.raises(ValueError, match="盘口过期"):
         exchange.rest_book("up", strict_received_time=True)
+
+
+def test_explicit_empty_public_depth_is_an_observation_only_for_its_token_and_time(monkeypatch):
+    monkeypatch.setattr(managed_live_client.time, "time", lambda: 100.)
+    raw = payload(99_950.)
+    raw["asks"] = []
+    exchange = reader(raw, lambda: None)
+    book = exchange.observation_book("up")
+    book["source"] = "r1-public-book"
+    market = SimpleNamespace(up_token="up", down_token="down")
+    assert fresh_empty_side(market, "Up", book, 100.)
+    assert not fresh_empty_side(market, "Down", book, 100.)
+    assert not fresh_empty_side(market, "Up", book, 104.)
+    assert not fresh_empty_side(market, "Up", dict(book, received_ms=None), 100.)
+    with pytest.raises(ValueError):
+        exchange.rest_book("up", strict_received_time=True)
+    del raw["asks"]
+    with pytest.raises(ValueError):
+        exchange.observation_book("up")
+
+
+def test_arrival_refresh_has_priority_over_coverage_retry_and_shares_inflight(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr(managed_live_client.time, "time", lambda: now[0])
+    market = SimpleNamespace(up_token="up", down_token="down")
+    feed = object.__new__(R1TrialFeed)
+    feed.market, feed.lock, feed.stop = market, RLock(), Event()
+    feed._last_read, feed._reading, feed._public_pool = {}, set(), Mock()
+    feed.request_arrival_book(market, "Up", 103., interval=2.)
+    now[0] += .5
+    feed.request_arrival_book(market, "Up", 102.)
+    assert feed._public_pool.submit.call_count == 1
+    feed._reading.clear()
+    feed.request_arrival_book(market, "Up", 102., interval=2.)
+    assert feed._public_pool.submit.call_count == 1
+    feed.request_arrival_book(market, "Up", 102.)
+    assert feed._public_pool.submit.call_count == 2
 
 
 def test_pre_arrival_rest_receipt_cannot_be_relabelled_by_slow_parsing():

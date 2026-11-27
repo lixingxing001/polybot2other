@@ -28,6 +28,7 @@ import time
 
 from .config import Settings
 from .managed_live_client import ManagedExchange
+from .main_r1_feed import R1TrialFeed, fresh_empty_side
 from .optimized_main import StrictTwapMarketClient
 from .paper_execution import ExecutionPolicy
 from .storage import TradeStore
@@ -167,13 +168,13 @@ def build_settings(config, data_dir):
 
 def campaign(data_dir, config, *, now=None, selector_config=None):
     """Create once under the caller's writer lock; restarts cannot change the run."""
-    from .main_r1_execution import ARRIVAL_MODEL, EXECUTION_BASIS
+    from .main_r1_execution import OBSERVED_MODEL, EXECUTION_BASIS
 
     config = validate_config(config)
     root = Path(data_dir)
     path = root / "campaign.json"
     frozen = {"config": config, "policy": POLICY, "risk_template": RISK_TEMPLATE,
-              "execution_model": {"arrival_model": ARRIVAL_MODEL, "execution_basis": EXECUTION_BASIS},
+              "execution_model": {"arrival_model": OBSERVED_MODEL, "execution_basis": EXECUTION_BASIS},
               "runtime": runtime_fingerprint(),
               "selector_config": json.loads(json.dumps(selector_config or {}, allow_nan=False)),
               "candidates": {k: {"signal_family": v[0], "price_floor": v[1]} for k, v in CANDIDATES.items()}}
@@ -274,6 +275,9 @@ class PublicExchange:
 
     def rest_book(self, token_id):
         return self._reader.rest_book(token_id, strict_received_time=True)
+
+    def observation_book(self, token_id):
+        return self._reader.observation_book(token_id)
 
     def close(self):
         self._reader.http.close()
@@ -376,7 +380,7 @@ def r1_trial_feed(source, exchange):
 class MainR1Runner:
     """One prospective portfolio and four independent, comparable shadow wallets."""
     def __init__(self, source, data_dir, config, *, clock=time.time,
-                 feed_factory=r1_trial_feed, exchange_factory=PublicExchange,
+                 feed_factory=R1TrialFeed, exchange_factory=PublicExchange,
                  engine_factory=None, selector_factory=None, cohort_factory=None):
         from .main_r1_execution import MainR1Execution
         from .main_r1_selector import MainR1Selector, SELECTOR_CONFIG
@@ -389,6 +393,7 @@ class MainR1Runner:
         self.feed = self.exchange = self.writer_lock = None
         self._started = self._closed = False
         self.last_step = None
+        self.feature_wait = None
         self.errors = {}
         self.retry = {}
         self.source, self.root = validate_paths(source, data_dir)
@@ -409,6 +414,7 @@ class MainR1Runner:
             self.selector = (selector_factory or MainR1Selector)(self.wallets["portfolio"].store,
                 history_reader=make_history_reader(self.feed.references), clock=clock,
                 config=self.run["selector_config"])
+            self.choose_for_entry = getattr(self.selector, "choose_for_entry", lambda frame, deadline: self.selector.choose(frame))
             engine_factory = engine_factory or MainR1Execution
             # Construct all shadows before the portfolio; never use a default plan for it.
             for name in (*CANDIDATES, "portfolio"):
@@ -445,17 +451,28 @@ class MainR1Runner:
         frame = self.feed.capture()
         market = frame.market
         now = self.clock()
-        if (now < self.run["start_at"] or (market and market.started_at < self.run["start_at"])
-                or not common_inputs_ready(frame, now)
-                or now < market.ends_at-self.settings.max_time_left_seconds):
+        if (market is None or now < self.run["start_at"] or market.started_at < self.run["start_at"]
+                or not market.started_at <= now < market.ends_at or now < market.ends_at-self.settings.max_time_left_seconds):
             # Poll and settlement run independently. No temporary opening-data gap
             # is converted into a permanent selector abstention or a zero-PnL row.
             self.last_step = now
             return
+        if not common_inputs_ready(frame, now):
+            if hasattr(self.feed, "refresh_missing"):
+                self.feed.refresh_missing(frame, now)
+            if (not frame.error and frame.reference.get("ready") and frame.reference.get("protocol_verified")
+                    and any(fresh_empty_side(market, side, frame.quotes.get(side, {}), now) for side in ("Up","Down"))):
+                self.cohorts.observe_empty_book(frame)
+            self.last_step = now
+            return
         # Freeze one regime/choice before observing this cycle's shadow executions.
         # The selector itself handles invalid or insufficient input without hindsight.
-        if market is not None:
-            self.selector.choose(frame)
+        decision = self.choose_for_entry(frame, market.ends_at-self.settings.min_time_left_seconds)
+        if decision.get("locked") is False:
+            self.feature_wait = {"round_id": market.round_id, "reason": decision["reason"], "at": now}
+            self.last_step = now
+            return
+        self.feature_wait = None
         success = {}
         for name in (*CANDIDATES, "portfolio"):
             if self.stop.is_set():
@@ -597,6 +614,14 @@ class MainR1Runner:
         execution_halted, learning_blocked = bool(portfolio_blocker), bool(shadow_blockers)
         router = self.selector.status()
         cohorts = self.cohorts.snapshot()
+        decision = router.get("last_decision") or {}
+        scores = decision.get("scores") or {}
+        config = router.get("config") or {}
+        best = max(scores.values(), key=lambda value: value["active_entries"], default={})
+        progress = {"regime": decision.get("regime"), "cohorts": best.get("cohorts", 0),
+                    "blocks": best.get("time_blocks", 0), "entries": best.get("active_entries", 0),
+                    "need_cohorts": config.get("min_regime_cohorts"), "need_blocks": config.get("min_time_blocks"),
+                    "need_entries": config.get("min_active_entries")}
         state = "stopped" if self._closed else "waiting_start" if now < self.run["start_at"] else (
             "degraded" if self.errors or (self._started and (self.last_step is None or now-self.last_step > 20))
             else "execution_halted" if execution_halted else "learning_blocked" if learning_blocked
@@ -613,6 +638,10 @@ class MainR1Runner:
             learning_state, learning_reason = "candidate_selected", "本轮已选出候选；完整共同机会仍需确认与官方结算。"
         else:
             learning_state, learning_reason = "collecting", "冷启动或选择条件尚未满足；影子账户继续积累并检验合格共同样本。"
+            if scores and progress["need_cohorts"]:
+                learning_reason = (f"本行情已进入评分的共同样本 {progress['cohorts']}/{progress['need_cohorts']}，"
+                                   f"时间块 {progress['blocks']}/{progress['need_blocks']}，"
+                                   f"入场最多的候选已结算 {progress['entries']}/{progress['need_entries']} 笔。")
         return {"strategy_id": KEY, "name": LABEL, "mode": "PAPER_ONLY", "live_enabled": False,
                 "state": state, "as_of": now, "start_at": self.run["start_at"], "last_step": self.last_step,
                 "config_id": self.run["config_id"], "provenance": self.run["config"]["provenance"],
@@ -621,7 +650,8 @@ class MainR1Runner:
                 "blocking": {"portfolio": portfolio_blocker, "shadows": shadow_blockers,
                              "blocked_shadow_count": len(shadow_blockers),
                              "unknown_order_count": sum(item["unknown_order_count"] for item in blockers)},
-                "learning": {"state": learning_state, "reason": learning_reason,
+                "learning": {"state": learning_state, "reason": learning_reason, "progress": progress,
+                             "waiting_features": self.feature_wait if self.feature_wait and feed["round_id"] == self.feature_wait["round_id"] else None,
                              "learned_cohorts": router.get("cohorts", 0),
                              "selector_reason": (router.get("last_decision") or {}).get("reason")},
                 "feed": feed, "errors": dict(self.errors), "portfolio": accounts[0], "shadows": accounts[1:],

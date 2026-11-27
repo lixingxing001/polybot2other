@@ -43,7 +43,9 @@ def _milliseconds(value):
 
 def _execution_card(account):
     execution = account.get("execution") or {}
-    phases = " · ".join(f"{key} {count}" for key, count in sorted((execution.get("counts") or {}).items())) or "无模拟订单"
+    phase_labels = {"UNOBSERVED": "缺到达盘口，已跳过", "IN_FLIGHT": "在途", "CONFIRMING": "模拟成交待确认",
+                    "CANCELED": "已确认零成交", "FILLED": "已成交", "PARTIAL": "部分成交"}
+    phases = " · ".join(f"{phase_labels.get(key, key)} {count}" for key, count in sorted((execution.get("counts") or {}).items())) or "无模拟订单"
     event = execution.get("last_event") or {}
     halts = ((account.get("risk") or {}).get("state") or {}).get("persistent_halts") or []
     model = execution.get("arrival_model", "未标记")

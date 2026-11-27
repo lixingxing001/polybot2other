@@ -91,7 +91,7 @@ def test_campaign_is_frozen_private_and_restart_does_not_reset_start(config, tmp
         assert first["start_at"] == 600
         assert first["risk_template"]["initial_balance"] == 1000
         assert first["policy"]["depth_fraction"] == .5
-        assert first["execution_model"] == {"arrival_model": "r1-local-observation-v2", "execution_basis": "local_observation"}
+        assert first["execution_model"] == {"arrival_model": "r1-receipt-window-v3", "execution_basis": "local_observation"}
         assert set(first["candidates"]) == {"MAIN", "MAIN_FLOOR_060", "FAST", "PLUS"}
         assert (root / "campaign.json").stat().st_mode & 0o777 == 0o600
         assert runner.campaign(root, copy.deepcopy(config), now=99999) == first

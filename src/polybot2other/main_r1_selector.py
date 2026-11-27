@@ -24,7 +24,7 @@ from types import MappingProxyType
 CANDIDATES = ("MAIN", "MAIN_FLOOR_060", "FAST", "PLUS")
 REGIMES = ("trend", "range", "high_vol", "neutral")
 SELECTOR_CONFIG = {
-    "version": "main-r1-selector-v1",
+    "version": "main-r1-selector-v2",
     "history_window_ms": 300_000,
     "history_min_points": 30,
     "history_min_coverage_ms": 270_000,
@@ -454,7 +454,33 @@ class MainR1Selector:
             return best, "selected_after_block_confirmation"
         return (incumbent if current_ok else None), "waiting_switch_confirmation" if not confirmed else "minimum_hold_hysteresis"
 
-    def choose(self, frame):
+    def _select_regime(self, state, scores, rewards, blocks, regime, start):
+        # A quiet/uncalibrated market in another regime cannot erase this
+        # regime's block confirmations. A change of incumbent invalidates all comparisons.
+        pending = state.setdefault("confirmations_by_regime", {})
+        incumbent = state["incumbent"]
+        self._clear_pending(state)
+        saved = pending.get(regime)
+        if saved and (start - saved["since"]) <= self.config["lookback_seconds"]:
+            state.update(saved["confirmation"])
+        else:
+            saved = None
+        best, reason = self._select(state, scores, rewards, blocks, regime, start)
+        if incumbent != state["incumbent"]:
+            pending.clear()
+        elif state["pending_candidate"]:
+            fields = ("pending_candidate","pending_regime","pending_confirmations","last_confirmation_block")
+            same = saved and saved["confirmation"]["pending_candidate"] == state["pending_candidate"]
+            pending[regime] = {"since": saved["since"] if same else start,
+                               "confirmation": {key: state[key] for key in fields}}
+        else:
+            pending.pop(regime, None)
+        return best, reason
+
+    def choose_for_entry(self, frame, deadline):
+        return self.choose(frame, wait_for_features=True, entry_deadline=deadline)
+
+    def choose(self, frame, *, wait_for_features=False, entry_deadline=None):
         """Choose once per round; even an unavailable/cold/negative-edge round stays flat."""
         market, round_id, start, end = self._market(frame)
         with self._transaction():
@@ -468,11 +494,16 @@ class MainR1Selector:
                 if now < existing["decision_at"]:
                     raise ValueError("MAIN-R1 selector clock moved backwards")
                 return json.loads(existing["payload_json"])
+            if entry_deadline is not None and now >= entry_deadline:
+                return {"locked": False, "reason": "本轮入场窗口已结束", "round_id": round_id}
             state = json.loads(meta["state_json"])
             candidate, scores, regime = None, {}, None
             try:
                 features = self._features(frame, market, start, end, now)
             except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as exc:
+                if wait_for_features:
+                    # No shadow may act until a valid regime has been recorded prospectively.
+                    return {"locked": False, "reason": str(exc), "round_id": round_id}
                 observed = _field(frame, "observed_at")
                 observed = float(observed) if isinstance(observed, Real) and not isinstance(observed, bool) and math.isfinite(observed) else None
                 features = {"feature_time": observed, "unavailable_reason": str(exc)}
@@ -482,7 +513,7 @@ class MainR1Selector:
                 regime = features["regime"]
                 rows = self._training(regime, now, round_id)
                 scores, rewards, blocks = self._scores(rows)
-                candidate, reason = self._select(state, scores, rewards, blocks, regime, start)
+                candidate, reason = self._select_regime(state, scores, rewards, blocks, regime, start)
                 features["training_latest_available_at"] = max((r["available_at"] for r in rows), default=None)
                 features["training_latest_round_end"] = max((r["ends_at"] for r in rows), default=None)
             decision = {"candidate_key": candidate, "selection_id": "r1sel_"+hashlib.sha256(

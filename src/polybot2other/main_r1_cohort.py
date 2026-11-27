@@ -55,14 +55,14 @@ class CohortCollector:
 
     def observe_cycle(self, frame, per_arm_success):
         market = frame.market
-        now = self.clock()
-        if market is None or market.started_at < self.start_at or not market.started_at <= now < market.ends_at:
+        now = frame.observed_at
+        if (market is None or market.started_at < self.start_at or not market.started_at <= now < market.ends_at
+                or not 0 <= self.clock()-now <= self.max_gap):
             return
         choice = self.selector.choose(frame)
         if choice.get("round_id") != market.round_id:
             raise ValueError("Selector decision does not belong to the observed round")
         complete = set(per_arm_success) == set(CANDIDATES) and all(per_arm_success.values())
-        complete = complete and 0 <= now-frame.observed_at <= self.max_gap
         open_at, close_at = market.ends_at-self.max_left, market.ends_at-self.min_left
         in_window = open_at <= now <= close_at
         with self.store._lock, self.store.conn:
@@ -75,7 +75,7 @@ class CohortCollector:
                      (choice.get("features") or {}).get("feature_time", frame.observed_at), now, now, 0., 1,
                      int(in_window and not complete), None, None, "OBSERVING", "记录共同机会", None))
                 return
-            if saved["status"] in ("LEARNED", "EXCLUDED"):
+            if saved["status"] in ("LEARNED", "EXCLUDED", "ALL_FILLED"):
                 return
             if now < saved["last_seen"]:
                 raise ValueError("Cohort observation clock moved backwards")
@@ -83,6 +83,30 @@ class CohortCollector:
             db.execute("""UPDATE main_r1_cohort_coverage SET last_seen=?,max_gap=?,samples=samples+1,
                 failed_cycles=failed_cycles+? WHERE round_id=?""",
                 (now, max(saved["max_gap"], gap), int(in_window and not complete), market.round_id))
+        # After all four have irreversibly consumed their single entry, future
+        # quote outages cannot change any arm. Still require full coverage up to here.
+        if complete and all(self._filled(engine, market.round_id) for engine in self.shadows.values()):
+            with self.store._lock, self.store.conn:
+                self.store.conn.execute("""UPDATE main_r1_cohort_coverage SET status='ALL_FILLED',reason=?
+                    WHERE round_id=? AND status='OBSERVING'""", ("四个候选已取得成交凭据，等待官方结算", market.round_id))
+
+    @staticmethod
+    def _filled(engine, round_id):
+        with engine.store._lock:
+            return engine.store.conn.execute("""SELECT 1 FROM paper_orders o JOIN paper_sim_orders s
+                ON s.order_id=o.id WHERE o.round_id=? AND
+                ((s.phase='CONFIRMING' AND json_extract(s.payload,'$.fill.shares')>0)
+                 OR (s.phase IN ('FILLED','PARTIAL') AND o.filled_shares>0 AND o.trade_id IS NOT NULL))""",
+                (round_id,)).fetchone() is not None
+
+    def observe_empty_book(self, frame):
+        # The runner verified an explicit fresh empty side. All four strategies
+        # require a two-sided book, so this scheduled check conclusively vetoed entry.
+        with self.store._lock:
+            row = self.store.conn.execute("""SELECT 1 FROM main_r1_cohort_coverage
+                WHERE round_id=? AND status='OBSERVING' AND regime IS NOT NULL""", (frame.market.round_id,)).fetchone()
+        if row:
+            self.observe_cycle(frame, dict.fromkeys(CANDIDATES, True))
 
     def due_rounds(self, now=None):
         at = self.clock() if now is None else now
@@ -113,7 +137,7 @@ class CohortCollector:
             return "候选观测存在失败，不能当作完整共同机会"
         if row["first_seen"] > row["ends_at"]-self.max_left+self.grace:
             return "未覆盖完整入场窗口起点"
-        if row["last_seen"] < row["ends_at"]-self.min_left-self.grace:
+        if row["status"] != "ALL_FILLED" and row["last_seen"] < row["ends_at"]-self.min_left-self.grace:
             return "未覆盖完整入场窗口终点"
         if row["max_gap"] > self.max_gap:
             return "共同机会观测存在过长中断"
@@ -154,13 +178,23 @@ class CohortCollector:
             rows = [dict(r) for r in self.store.conn.execute("SELECT * FROM main_r1_cohort_coverage WHERE ends_at<? AND outcome IS NOT NULL AND status NOT IN ('LEARNED','EXCLUDED') ORDER BY ends_at", (self.clock(),))]
         learned = 0
         for row in rows:
+            missing = []
+            for key, engine in self.shadows.items():
+                with engine.store._lock:
+                    if engine.store.conn.execute("SELECT 1 FROM paper_orders WHERE round_id=? AND status='UNOBSERVED'",
+                                                 (row["round_id"],)).fetchone():
+                        missing.append(key)
+            if missing:
+                self._status(row["round_id"], "EXCLUDED", "缺少到达盘口，排除本轮样本 · " + "、".join(missing))
+                continue
             error = self._coverage_error(row)
             if error:
                 self._status(row["round_id"], "EXCLUDED", error)
                 continue
             arms = {key: self._arm(engine, row) for key, engine in self.shadows.items()}
             if any(value is None for value in arms.values()):
-                self._status(row["round_id"], "WAITING_ORDERS", "等待四个候选全部确认并完成官方结算")
+                if row["status"] != "ALL_FILLED":
+                    self._status(row["round_id"], "WAITING_ORDERS", "等待四个候选全部确认并完成官方结算")
                 continue
             cohort = {"round_id": row["round_id"], "started_at": row["started_at"], "ends_at": row["ends_at"],
                       "regime": row["regime"], "feature_time": row["feature_time"],

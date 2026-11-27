@@ -231,6 +231,21 @@ class MainR1SelectorTests(TestCase):
         self.assertEqual(third["candidate_key"], "MAIN")
         self.assertEqual(third["reason"], "selected_after_block_confirmation")
 
+    def test_other_regime_does_not_erase_a_confirmation_or_count_as_a_new_one(self):
+        self.seed(extra_starts=(BASE-600,))
+        self.now += 1
+        self.assertEqual(self.selector.choose(self.frame())["selection_state"]["pending_confirmations"], 1)
+        self.now += 300
+        self.mode = "range"
+        self.assertIsNone(self.selector.choose(self.frame())["candidate_key"])
+        self.mode = "trend"
+        self.now += 300
+        self.assertEqual(self.selector.choose(self.frame())["selection_state"]["pending_confirmations"], 1)
+        self.selector.observe(self.cohort(BASE-600))
+        self.now += 300
+        result = self.build(self.open_store()).choose(self.frame())
+        self.assertEqual(result["candidate_key"], "MAIN")
+
     def test_pending_block_is_not_used_as_finished_confirmation(self):
         self.seed(extra_starts=(BASE-300,))
         self.selector.observe(self.cohort(BASE-300))

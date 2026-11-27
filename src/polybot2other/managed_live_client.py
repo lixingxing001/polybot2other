@@ -230,7 +230,11 @@ class ManagedExchange:
         """Read-only display refresh. This result must never be used to place orders."""
         return self._read_book(token_id,display_only=True)
 
-    def _read_book(self, token_id, *, display_only, strict_received_time=False):
+    def observation_book(self, token_id):
+        """Preserve explicit empty sides for observational Paper coverage."""
+        return self._read_book(token_id, display_only=False, strict_received_time=True, allow_empty_sides=True)
+
+    def _read_book(self, token_id, *, display_only, strict_received_time=False, allow_empty_sides=False):
         response = self.http.get(self.settings.clob_url.rstrip("/")+"/book", params={"token_id": token_id})
         # HTTPX's non-streaming get has received the response body at return.
         # R1 opts in: parsing a buffered response must not make an old receipt
@@ -243,6 +247,11 @@ class ManagedExchange:
             raise ValueError("该市场使用新的交易协议，当前 SDK 暂不提交订单")
         if str(raw.get("asset_id")) != str(token_id):
             raise ValueError("官方盘口标识不匹配")
+        if allow_empty_sides and any(not isinstance(raw.get(k), list) for k in ("bids", "asks")):
+            raise ValueError("官方盘口缺少档位字段")
+        if allow_empty_sides and any(not (0 < number(level["price"]) < 1 and number(level["size"]) >= 0)
+                                     for level in raw["bids"] + raw["asks"]):
+            raise ValueError("官方盘口档位无效")
         bids = sorted([{"price":number(x["price"]),"size":number(x["size"])} for x in raw.get("bids",[]) if number(x["size"])>0],key=lambda x:-x["price"])
         asks = sorted([{"price":number(x["price"]),"size":number(x["size"])} for x in raw.get("asks",[]) if number(x["size"])>0],key=lambda x:x["price"])
         stamp = number(raw.get("timestamp",0))
@@ -251,9 +260,10 @@ class ManagedExchange:
             raise ValueError("官方盘口过期，等待新盘口")
         if any(not 0<level["price"]<1 for level in bids+asks):
             raise ValueError("官方盘口价格无效")
-        if not bids or (not asks and not display_only) or (asks and bids[0]["price"] >= asks[0]["price"]):
+        if ((not allow_empty_sides and (not bids or (not asks and not display_only)))
+                or (asks and bids and bids[0]["price"] >= asks[0]["price"])):
             raise ValueError("官方盘口缺失或交叉")
-        return {"token_id":str(token_id),"bids":bids,"asks":asks,"best_bid":bids[0]["price"],
+        return {"token_id":str(token_id),"bids":bids,"asks":asks,"best_bid":bids[0]["price"] if bids else None,
                 "best_ask":asks[0]["price"] if asks else None,"source_ms":stamp,
                 "received_ms":(received_at if strict_received_time else now)*1000,
                 "updated_at_ms":stamp,"min_order_size":number(raw.get("min_order_size",0)),
