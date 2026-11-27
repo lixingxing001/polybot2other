@@ -11,8 +11,8 @@ from polybot2other.web import Handler
 
 @pytest.mark.parametrize("head", [False, True])
 @pytest.mark.parametrize(("route", "folder", "strategy", "arms"), [
-    ("/api/split-r1", "split-paper-public", "ARCSINE_SPLIT_PAPER_V1", ["copy", "split"]),
-    ("/api/james-paper", "james-paper-public", "JAMES_EVENT_PAPER_V1", ["exit", "hold"]),
+    ("/api/split-r1", "split-paper-public", "ARCSINE_SPLIT_PAPER_V2", ["direction", "split"]),
+    ("/api/james-paper", "event-value-public", "EVENT_VALUE_PAPER_V2", ["event"]),
 ])
 def test_paper_route_only_reads_identified_snapshot(tmp_path, head, route, folder, strategy, arms):
     h = object.__new__(Handler)

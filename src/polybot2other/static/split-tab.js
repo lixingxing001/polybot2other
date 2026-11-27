@@ -1,7 +1,7 @@
 (() => {
   const arms = {
     split: {name: "双边拆分挂卖", rule: "开盘前按本场额度拆出等量涨、跌份额，各挂 80¢ 卖出。排在前面的卖单消化后才计成交，剩余份额等官方结算。"},
-    copy: {name: "钱包卖出跟随", rule: "arcsine-barrister 公开卖出涨，就尝试买跌；卖出跌，就尝试买涨。每个市场最多买一次，含费支出受本场额度限制。"},
+    direction: {name: "BTC 自主方向", rule: "比较本场官方开盘价与 BTC 最新参考价，按同等剩余时间的历史波动估算涨跌概率。保守概率比含费买价高出至少 3 个百分点才考虑买入，每场最多一次。"},
   };
   const actionNames = {
     SPLIT: "拆分", POST: "挂出卖单", SIGNAL: "收到公开卖出", BUY: "模拟买入",
@@ -20,7 +20,7 @@
   const price = value => Number.isFinite(value) ? number(value * 100, 3) + "¢" : "—";
   const time = millis => Number.isFinite(millis) && millis > 0 ? beijing.format(millis) : "—";
   const direction = side => ({Up: "涨", Down: "跌"}[side] || "—");
-  const armName = arm => arms[arm]?.name || "—";
+  const armName = arm => arms[arm]?.name || (arm === "copy" ? "旧跟单组" : "—");
   const snapshotTables = new Map();
 
   let selected = false;
@@ -68,7 +68,7 @@
     const h = data?.health || {};
     const limit = Math.max(15000, (Number.isFinite(h.poll_seconds) ? h.poll_seconds : 5) * 3000);
     const fresh = ms => Number.isFinite(ms) && ms > 0 && Date.now() - ms <= limit;
-    const ready = h.ok === true && [h.heartbeat_ms, h.books_ms, h.tape_ms, h.leader_ms].every(fresh);
+    const ready = h.ok === true && [h.heartbeat_ms, h.books_ms, h.tape_ms, h.reference_ms].every(fresh);
     const status = byId("status");
     status.dataset.ok = String(!disconnected && ready && h.quotes_fresh !== false);
     if (disconnected) {
@@ -82,7 +82,7 @@
     }
     if (!data) {
       byId("market").textContent = "暂时无法读取市场行情。";
-      for (const id of ["research", "settlements", "positions", "fills", "copy-costs", "decisions"]) {
+      for (const id of ["research", "settlements", "positions", "fills", "direction-last", "directions", "decisions", "archive-positions", "archive-recent", "archive-settlements"]) {
         byId(id).replaceChildren(el("p", "尚未取得模拟账本。", "split-empty"));
       }
       return;
@@ -96,7 +96,7 @@
     }
     byId("feed").replaceChildren(
       metric("最近后台心跳", age(h.heartbeat_ms)), metric("最近读取盘口", age(h.books_ms)),
-      metric("最近读取公开成交", age(h.tape_ms)), metric("最近读取对方钱包", age(h.leader_ms)),
+      metric("最近读取公开成交", age(h.tape_ms)), metric("BTC 参考价源时间", age(h.reference_ms)),
     );
     const errors = Array.isArray(h.errors) ? h.errors : [];
     const detail = byId("health-detail");
@@ -165,37 +165,63 @@
 
   function research(data) {
     table("research", ["模拟账户", "已结算场次", "逐场结算净盈亏", "按逐场结算计算的最大回撤", "累计手续费", "假设返佣", "信号与跳过"],
-      data.accounts, a => [
+      data.accounts.filter(a => arms[a.id]), a => [
         armName(a.id), number(a.settled_events), pnl(a.settled_pnl),
         a.settled_events === 0 ? "暂无结算样本" : money(a.settled_drawdown),
         money(a.fees, false, 4), money(a.rebates),
         a.id === "split" ? "跳过拆分 " + number(a.skipped) + " 场 · 拆后整场未卖出 " + number(a.unfilled_events) + " 场"
-          : "纳入 " + number(a.signals) + " 笔卖出信号 · 跳过 " + number(a.skipped) + " 笔",
+          : "最近判断为跳过 " + number(a.skipped) + " 场",
       ], "等待读取两个账户的结算统计。");
-    table("settlements", ["结算时间（北京）", "模拟账户", "市场（北京）", "本场额度", "模拟成交笔数", "手续费", "整场净盈亏"],
-      data.settlements || [], r => [time(r.settled_ms), armName(r.arm), market(r.slug), money(r.budget_usd), number(r.fills),
-        money(r.fees, false, 4), pnl(r.pnl)], Array.isArray(data.settlements) ? "尚无整场结算记录。" : "等待读取逐场结算明细。");
+    settlements("settlements", (data.settlements || []).filter(r => arms[r.arm]),
+      Array.isArray(data.settlements) ? "尚无整场结算记录。" : "等待读取逐场结算明细。");
   }
 
-  function copyCosts(rows) {
-    const duration = value => Number.isFinite(value) ? number(value / 1000, 3) + " 秒" : "—";
-    table("copy-costs", ["模拟买入时间（北京）", "市场（北京）", "我们买入", "对方卖价", "对边等价买价", "模拟买入均价", "每份含费成本", "含费价差", "发现延迟", "执行延迟"],
-      rows, r => [time(r.at_ms), market(r.slug), direction(r.side), price(r.leader_price),
-        price(r.expected_price), price(r.price), price(r.effective_price),
-        Number.isFinite(r.price_gap) ? (r.price_gap > 0 ? "+" : "") + price(r.price_gap) : "—",
-        duration(r.observation_delay_ms), duration(r.delay_ms)],
-      "最近记录中暂无跟随买入。模拟买到后，这里会显示价差与延迟。");
+  function settlements(id, rows, empty) {
+    table(id, ["结算时间（北京）", "模拟账户", "市场（北京）", "本场额度", "模拟成交笔数", "手续费", "整场净盈亏"],
+      rows, r => [time(r.settled_ms), armName(r.arm), market(r.slug), money(r.budget_usd), number(r.fills),
+        money(r.fees, false, 4), pnl(r.pnl)], empty);
+  }
+
+  function positions(id, rows, empty) {
+    table(id, ["模拟账户", "市场（北京）", "本场额度", "方向", "份额", "持仓成本", "买一", "持仓估值", "浮动盈亏"],
+      rows, r => [armName(r.arm), market(r.slug), money(r.budget_usd), direction(r.outcome), number(r.shares),
+        money(r.basis), price(r.bid), money(r.value), pnl(r.unrealized)], empty);
+  }
+
+  function directions(rows) {
+    const pct = p => Number.isFinite(p) ? number(100 * p) + "%" : "—";
+    const gap = p => Number.isFinite(p) ? (p > 0 ? "+" : "") + number(100 * p) + " 个百分点" : "—";
+    const label = r => r.action === "BUY" ? "模拟买" + direction(r.side) : r.action === "SKIP" ? "跳过" : "等待";
+    const first = rows[0], note = byId("direction-last");
+    if (first) note.replaceChildren(market(first.slug), " · ", el("strong", label(first)), " · " + (first.reason || "等待决策依据"));
+    else note.textContent = "尚无自主方向判断。等待本场开盘价、最新参考价及盘口。";
+    table("directions", ["判断时间（北京）", "市场（北京）", "结果", "评估方向", "原因", "开盘目标价", "BTC 参考价",
+      "参考时间（北京）", "剩余秒数", "历史样本", "估计胜率", "保守下限", "卖一", "含费可成交价", "优势", "本场额度"],
+      rows, r => [time(r.at_ms), market(r.slug), label(r), direction(r.side), el("span", r.reason || "—", "split-evidence"),
+        money(r.target_price), money(r.reference_price), time(r.reference_ms), number(r.seconds_left), number(r.samples),
+        pct(r.probability), pct(r.lower_bound), price(r.ask), price(r.all_in_price), gap(r.edge), money(r.budget_usd)], "暂无各场判断明细。");
+  }
+
+  function archive(data) {
+    const a = data?.account, stats = byId("archive-account");
+    if (a) stats.replaceChildren(metric("可用现金", money(a.cash)), metric("已实现盈亏", pnl(a.realized)),
+      metric("浮动盈亏", pnl(a.unrealized)), metric("剩余持仓成本", money(a.exposure)));
+    else stats.replaceChildren(metric("归档账本", "暂无旧组账户数据"));
+    positions("archive-positions", data?.positions || [], a ? "旧组当前没有持仓。" : "未取得归档持仓记录。");
+    table("archive-recent", ["时间（北京）", "市场（北京）", "动作", "方向", "价格", "份额", "含费金额", "依据"],
+      data?.recent || [], r => [time(r.at_ms), market(r.slug), actionNames[r.action] || r.action || "—",
+        direction(r.side), price(r.price), number(r.shares), money(r.amount), detail(r)], "暂无归档成交与判断记录。");
+    settlements("archive-settlements", data?.settlements || [], "暂无归档结算记录。");
   }
 
   function render(data) {
     health(data);
     accountCards(data.accounts);
     research(data);
-    table("positions", ["模拟账户", "市场（北京）", "本场额度", "方向", "份额", "持仓成本", "买一", "持仓估值", "浮动盈亏"],
-      data.positions, r => [armName(r.arm), market(r.slug), money(r.budget_usd), direction(r.outcome), number(r.shares),
-        money(r.basis), price(r.bid), money(r.value), pnl(r.unrealized)], "两个模拟账户当前都没有持仓。");
-    const recent = [...data.recent].sort((a, b) => b.at_ms - a.at_ms);
-    copyCosts(data.copy_entries || recent.filter(r => r.arm === "copy" && r.action === "BUY"));
+    positions("positions", data.positions.filter(r => arms[r.arm]), "两个模拟账户当前都没有持仓。");
+    directions([...(data.direction_decisions || [])].sort((a, b) => b.at_ms - a.at_ms));
+    archive(data.archive);
+    const recent = data.recent.filter(r => arms[r.arm]).sort((a, b) => b.at_ms - a.at_ms);
     table("fills", ["记录时间（北京）", "模拟账户", "市场（北京）", "动作", "方向", "成交或兑付价", "份额", "含费金额", "手续费", "成交或结算依据"],
       recent.filter(r => fills.has(r.action)), r => [
         time(r.at_ms), armName(r.arm), market(r.slug), actionNames[r.action], direction(r.side), price(r.price),
@@ -217,7 +243,7 @@
       const response = await fetch("/api/split-r1", {cache: "no-store", signal: request.signal});
       if (!response.ok) throw new Error("offline");
       const data = await response.json();
-      if (data.mode !== "PAPER_ONLY" || data.strategy_id !== "ARCSINE_SPLIT_PAPER_V1" ||
+      if (data.mode !== "PAPER_ONLY" || data.strategy_id !== "ARCSINE_SPLIT_PAPER_V2" ||
           ![data.accounts, data.positions, data.recent].every(Array.isArray)) throw new Error("invalid ledger");
       if (pending !== request) return;
       render(data);

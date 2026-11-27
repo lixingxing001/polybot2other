@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import json
 import os
+import sqlite3
 import signal
 import threading
 import time
@@ -14,11 +15,12 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 
+from .split_direction import estimate
 from .split_feed import SplitFeed, clock_ms
 from .split_ledger import BOOK_AGE_MS, SplitLedger
 from .split_settings import read_paper_limit
 
-STRATEGY = "ARCSINE_SPLIT_PAPER_V1"
+STRATEGY = "ARCSINE_SPLIT_PAPER_V2"
 POLL_SECONDS = 3
 FEED_ERRORS = (OSError, HTTPException, ValueError, KeyError, TypeError, ArithmeticError)
 
@@ -39,20 +41,19 @@ def publish(path, data):
 
 
 class SplitWorker:
-    def __init__(self, ledger, feed, *, started_ms=None, settings_path=None):
+    def __init__(self, ledger, feed, *, started_ms=None, settings_path=None, reference_dir=Path("/market-source")):
         self.ledger = ledger
         self.feed = feed
         self.started_ms = clock_ms() if started_ms is None else started_ms
         self.settings_path = settings_path
+        self.reference_dir = reference_dir
         self.catalog = {}
         self.source_health = {}
         self.next_settlement = {}
-        self.tapes = ThreadPoolExecutor(max_workers=4)
         self.scans = ThreadPoolExecutor(max_workers=4)
 
     def close(self):
         self.scans.shutdown(wait=True, cancel_futures=True)
-        self.tapes.shutdown(wait=True, cancel_futures=True)
 
     def scan_market(self, start, now_ms):
         cached = self.catalog.get(start)
@@ -67,21 +68,20 @@ class SplitWorker:
         # Conservative restart: do not use a print from the second we started
         # or replay any fills potentially missed while the worker was offline.
         since = max(self.started_ms // 1000 + 1, market["start"] - 300, end - 30)
-        jobs = {self.tapes.submit(self.feed.trades, market, since, end, leader=leader): label
-                for leader, label in ((False, "tape"), (True, "leader")) if since <= end}
-        for job in as_completed(jobs):
-            label = jobs[job]
+        if since <= end:
             try:
-                records = job.result()
-                observed = clock_ms()
-                evidence[label] = ([{**row, "observed_ms": observed} for row in records]
-                                   if label == "leader" else records)
-                source_times[label + "_ms"] = observed
+                evidence["tape"] = self.feed.trades(market, since, end)
+                source_times["tape_ms"] = clock_ms()
             except FEED_ERRORS as exc:
-                text = "盘口主动买入成交" if label == "tape" else "参考钱包卖出"
-                errors.append(f"{text} · {message(exc)}")
-        # Read prices AFTER the SELL feed: a following sale must face the bid
-        # available when the signal was discoverable, not its historical price.
+                errors.append(f"盘口主动买入成交 · {message(exc)}")
+        if market["start"] <= clock_ms() // 1000 < market["end"]:
+            try:
+                signal = estimate(self.reference_dir, market, clock_ms())
+            except (*FEED_ERRORS, sqlite3.Error) as exc:
+                signal = {"reason": f"BTC 参考行情暂不可用 · {message(exc)}"}
+            evidence["direction"] = signal
+            if signal.get("reference_ms"):
+                source_times["reference_ms"] = signal["reference_ms"]
         try:
             books = self.feed.books(market, rate)
             source_times["books_ms"] = min(b["received_ms"] for b in books.values())
@@ -128,7 +128,7 @@ class SplitWorker:
                 errors.append(f"btc-updown-5m-{key} 市场 · {message(exc)}")
                 continue
             self.ledger.process(market, books, evidence.get("tape"),
-                                evidence.get("leader", []), clock_ms())
+                                evidence.get("direction"), clock_ms())
             state = self.source_health.setdefault(key, {})
             state.update(times)
             if books:
@@ -142,7 +142,7 @@ class SplitWorker:
         stamp = clock_ms()
         active_slot = stamp // 300_000 * 300
         state = self.source_health.get(active_slot, {})
-        active_timestamps = (state.get(k, 0) for k in ("books_ms", "tape_ms", "leader_ms"))
+        active_timestamps = (state.get(k, 0) for k in ("books_ms", "tape_ms"))
         quotes = state.get("quotes", {})
         quotes_fresh = len(quotes) == 2 and all(
             q["bid"] is not None and q["ask"] is not None

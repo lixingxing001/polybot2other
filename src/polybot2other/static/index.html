@@ -7,8 +7,8 @@
     <link rel="icon" type="image/svg+xml" href="/static/edgepulse.svg">
     <link rel="stylesheet" href="/static/styles.css?v=20261126-kelly">
     <link rel="stylesheet" href="/static/tsamam-copy.css?v=2">
-    <link rel="stylesheet" href="/static/split-tab.css?v=3">
-    <link rel="stylesheet" href="/static/james-tab.css?v=1">
+    <link rel="stylesheet" href="/static/split-tab.css?v=4">
+    <link rel="stylesheet" href="/static/james-tab.css?v=2">
     <link rel="stylesheet" href="/static/paper-limit.css?v=1">
     <link rel="stylesheet" href="/static/tail-r1.css?v=7">
     <link rel="stylesheet" href="/static/paper-growth.css?v=20261119-league">
@@ -834,6 +834,11 @@
         </section>
         <div id="split-accounts" class="split-accounts" aria-label="模拟账户对照"></div>
         <section class="panel">
+          <div class="panel-head"><h2>自主方向 · 各场最近一次判断</h2></div>
+          <div id="split-direction-last" class="split-note" role="status">正在读取方向判断。</div>
+          <div id="split-directions" class="split-scroll"></div>
+        </section>
+        <section class="panel">
           <div class="panel-head"><h2>逐场结算对照</h2></div>
           <div id="split-research" class="split-scroll"><p class="split-empty">正在读取累计结果。</p></div>
           <details class="split-history"><summary>最近各场结算明细</summary>
@@ -849,43 +854,41 @@
           <div id="split-fills" class="split-scroll"><p class="split-empty">正在读取成交依据。</p></div>
         </section>
         <section class="panel">
-          <div class="panel-head"><h2>钱包跟随买价与延迟</h2></div>
-          <p class="split-note">对边等价买价 = $1 − 对方卖价。含费价差为正，表示我们买得更贵。两个延迟都从对方成交时算起。</p>
-          <div id="split-copy-costs" class="split-scroll"><p class="split-empty">正在读取跟随买入。</p></div>
-        </section>
-        <section class="panel">
           <div class="panel-head"><h2>最近判断与挂单</h2></div>
           <div id="split-decisions" class="split-scroll"><p class="split-empty">正在读取判断记录。</p></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>旧跟单组归档</h2></div>
+          <p class="split-note">旧跟单组已停止新增模拟买入，剩余持仓继续按官方结果结算。</p>
+          <dl id="split-archive-account" class="split-feed"></dl>
+          <details class="split-history"><summary>查看旧组的持仓、成交与结算</summary>
+            <h3 class="split-subhead">归档持仓</h3><div id="split-archive-positions" class="split-scroll"></div>
+            <h3 class="split-subhead">归档成交与判断</h3><div id="split-archive-recent" class="split-scroll"></div>
+            <h3 class="split-subhead">归档逐场结算</h3><div id="split-archive-settlements" class="split-scroll"></div>
+          </details>
         </section>
       </section>
 
       <section id="james-page" class="app-page is-hidden" data-page="james" aria-labelledby="nav-james" aria-hidden="true">
         <section class="panel james-overview">
-          <div class="panel-head"><div><div class="eyebrow">JamesBonder007 · 两组各 $100 模拟资金</div><h2>高概率事件</h2></div>
+          <div class="panel-head"><div><div class="eyebrow">公开事件市场 · $100 独立模拟盘</div><h2>高概率事件</h2></div>
             <strong id="james-status" role="status">正在读取模拟盘</strong></div>
-          <p class="james-note">跟踪对方在 80¢（含）至 $1（不含）的公开买入。两组用相同盘口模拟入场。每组单笔含费最多 $10，同一事件最多占用 $20，全部持仓成本合计最多 $80。</p>
+          <p class="james-note">扫描 80¢ 至不足 $1 的公开事件合约。用历史胜率的保守下限对比含费可成交价，优势超过 0.2 个百分点才考虑模拟买入，成交后持有至官方结算。</p>
           <dl id="james-health" class="james-health"></dl>
-          <p id="james-observation" class="james-observation">等待读取最近判断。</p>
           <p id="james-errors" class="james-note james-warn" hidden></p>
         </section>
-        <div id="james-accounts" class="james-accounts" aria-label="模拟账户对照"></div>
+        <section class="panel"><div class="panel-head"><h2>最近一次判断</h2><span id="james-counts" class="subtle"></span></div>
+          <div id="james-observation" class="james-observation">正在读取判断记录。</div></section>
+        <div id="james-accounts" class="james-accounts" aria-label="独立模拟账户"></div>
+        <section class="panel"><div class="panel-head"><h2>市场判断与历史依据</h2></div>
+          <p class="james-note">历史样本来自同类别、同 Yes/No 方向、同价格档和同剩余期限档的其他已结算事件。每个父事件只计一次，至少覆盖 20 个事件和 3 个 UTC 自然周，再计算单侧 95% Wilson 胜率下限。</p>
+          <div class="james-scroll" id="james-recent"><p class="james-note">正在读取判断与取价依据。</p></div></section>
         <section class="panel"><div class="panel-head"><h2>当前模拟持仓</h2></div>
-          <div class="james-scroll" id="james-positions"><p class="james-note">正在读取持仓。</p></div>
-          <details class="james-details"><summary>按所属事件查看持仓成本</summary><div id="james-concentration" class="james-scroll"></div></details></section>
-        <section class="panel"><div class="panel-head"><h2>按对方买价比较</h2></div>
-          <div class="james-scroll" id="james-bands"><p class="james-note">正在读取价格分组。</p></div></section>
-        <section class="panel"><div class="panel-head"><h2>同一笔入场，两种退出结果</h2></div>
-          <div class="james-scroll" id="james-comparisons"><p class="james-note">正在读取配对入场记录。</p></div>
-          <details class="james-details"><summary>各账户的退出方式与持有时长</summary><div id="james-settlements" class="james-scroll"></div></details></section>
-        <section class="panel"><div class="panel-head"><h2>信号、成交与跳过原因</h2></div>
-          <div class="james-scroll" id="james-recent"><p class="james-note">正在读取判断与成交依据。</p></div></section>
-        <section class="panel"><div class="panel-head"><h2>对方钱包的公开成交</h2>
-          <a class="report-link" href="https://polymarket.com/@JamesBonder007" target="_blank" rel="noopener noreferrer">查看 JamesBonder007 ↗</a></div>
-          <p class="james-note" id="james-source-summary">等待读取公开成交样本。</p>
-          <p class="james-note james-warn" id="james-reference-errors" hidden></p>
-          <h3 class="james-subhead">对方已平仓结果 · 按官方持仓均价分组</h3>
-          <div class="james-scroll" id="james-closed"></div>
-          <h3 class="james-subhead">最近公开成交</h3><div class="james-scroll" id="james-history"></div></section>
+          <div class="james-scroll" id="james-positions"><p class="james-note">正在读取持仓。</p></div></section>
+        <section class="panel"><div class="panel-head"><h2>模拟买入记录</h2></div>
+          <div class="james-scroll" id="james-fills"><p class="james-note">正在读取买入成交。</p></div></section>
+        <section class="panel"><div class="panel-head"><h2>官方结算与盈亏</h2></div>
+          <div class="james-scroll" id="james-settlements"><p class="james-note">正在读取结算。</p></div></section>
       </section>
 
       <section id="status-page" class="app-page is-hidden" data-page="status" aria-labelledby="nav-status" aria-hidden="true">
@@ -946,8 +949,8 @@
     <script src="/static/tsamam-copy.js?v=2"></script>
     <script src="/static/paper-limit.js?v=1"></script>
     <script src="/static/kelly-tab.js?v=3"></script>
-    <script src="/static/split-tab.js?v=3"></script>
-    <script src="/static/james-tab.js?v=1"></script>
+    <script src="/static/split-tab.js?v=4"></script>
+    <script src="/static/james-tab.js?v=2"></script>
     <script src="/static/app.js?v=20261128-james"></script>
   </body>
 </html>

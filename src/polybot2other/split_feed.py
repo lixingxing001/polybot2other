@@ -11,7 +11,6 @@ from urllib.request import Request, urlopen
 
 from .tail_market import CLOB, GAMMA, SCALE, TAPE, array, parse_book, public_json, timestamp
 
-WALLET = "0x56f609c609975454bf851f0d91079fbc4a5fe251"
 HASH = re.compile(r"0x[0-9a-f]{64}")
 ADDRESS = re.compile(r"0x[0-9a-f]{40}")
 
@@ -78,13 +77,13 @@ def book_rows(rows, market, rate, received_ms):
     return books
 
 
-def print_row(row, market, leader):
+def print_row(row, market):
     token, wallet = str(row["token_id"]), str(row["proxy_wallet"]).lower()
     tx, side = str(row["transaction_hash"]).lower(), row["side"]
     if (row["condition_id"].lower() != market["condition"] or row["slug"] != market["slug"]
             or row["outcome"] not in ("Up", "Down") or token != market[row["outcome"].lower()]
-            or side != ("SELL" if leader else "BUY") or not HASH.fullmatch(tx)
-            or not ADDRESS.fullmatch(wallet) or (leader and wallet != WALLET)):
+            or side != "BUY" or not HASH.fullmatch(tx)
+            or not ADDRESS.fullmatch(wallet)):
         raise ValueError("公开成交的钱包、方向或市场不匹配")
     price, size = Decimal(str(row["price"])), Decimal(str(row["size"]))
     at = int(row["timestamp"])
@@ -104,6 +103,7 @@ class SplitFeed:
         market = metadata(raw, start)
         if raw.get("closed") is not False or raw.get("acceptingOrders") is not True:
             raise ValueError("BTC 五分钟合约尚未接单或已经关闭")
+        market["resolution_source"] = raw.get("resolutionSource")
         return market, fee_rate(public_json(f"{CLOB}/clob-markets/{market['condition']}"), market)
 
     def books(self, market, rate):
@@ -114,20 +114,17 @@ class SplitFeed:
             raw = json.load(response)
         return book_rows(raw, market, rate, clock_ms())
 
-    def trades(self, market, start, end, *, leader=False):
-        # Without a wallet, taker_only=true gives the aggressor's side. For the
-        # reference wallet, include its Maker and Taker SELL executions.
+    def trades(self, market, start, end):
+        # Aggregate public aggressor buys to estimate the maker queue.
         params = {"condition": market["condition"], "start": start, "end": end, "limit": 500,
-                  "side": "SELL" if leader else "BUY", "taker_only": "false" if leader else "true"}
-        if leader:
-            params["user"] = WALLET
+                  "side": "BUY", "taker_only": "true"}
         result, seen_cursors = {}, set()
         previous = float("inf")
         deadline = time.monotonic() + 6
         for _ in range(8):
             page = public_json(TAPE + "/trades", params)
             for raw in page["data"]:
-                event = print_row(raw, market, leader)
+                event = print_row(raw, market)
                 at = event["at"]
                 if at > previous:
                     raise ValueError("公开成交未按时间倒序排列")

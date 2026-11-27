@@ -27,10 +27,10 @@ def gamma():
             "closed": True, "umaResolutionStatus": "resolved", "outcomePrices": '["0","1"]'}
 
 
-def trade(at, *, leader=False):
+def trade(at):
     return {"token_id": "11", "condition_id": CONDITION, "slug": market()["slug"],
-            "proxy_wallet": feed.WALLET if leader else "0x" + "8" * 40,
-            "transaction_hash": TX, "side": "SELL" if leader else "BUY", "outcome": "Up",
+            "proxy_wallet": "0x" + "8" * 40,
+            "transaction_hash": TX, "side": "BUY", "outcome": "Up",
             "timestamp": at, "price": 0.52, "size": 9}
 
 
@@ -69,14 +69,17 @@ def test_taker_tape_caps_time_and_conservatively_collapses_duplicates(monkeypatc
     assert len(calls) == 2 and "user" not in calls[0]
 
 
-def test_wallet_maker_sells_and_identity(monkeypatch):
-    def get(_url, params):
-        assert params["user"] == feed.WALLET and params["taker_only"] == "false"
-        return {"data": [trade(START, leader=True)], "pagination": {"has_more": False}}
-    monkeypatch.setattr(feed, "public_json", get)
-    assert feed.SplitFeed().trades(market(), START, START, leader=True)[0]["side"] == "SELL"
+@pytest.mark.parametrize("invalid", [
+    {"side": "SELL"}, {"token_id": "22"}, {"outcome": "Down"},
+    {"condition_id": "0x" + "c" * 64}, {"slug": "other-market"},
+    {"transaction_hash": "unknown"}, {"proxy_wallet": "unknown"},
+    {"price": 1.01}, {"size": 0},
+])
+def test_maker_evidence_only_accepts_verified_public_taker_buys(invalid):
+    row = trade(START)
+    assert feed.print_row(row, market())["token"] == "11"
     with pytest.raises(ValueError):
-        feed.print_row({**trade(START, leader=True), "proxy_wallet": "0x" + "c" * 40}, market(), True)
+        feed.print_row({**row, **invalid}, market())
 
 
 def test_order_book_identity_fee_and_levels():
@@ -97,6 +100,14 @@ def test_worker_restart_time_fence_missing_feed_and_settlement_retry(monkeypatch
     now = [START * 1000 + 1000]
     monkeypatch.setattr(worker, "clock_ms", lambda: now[0])
 
+    model_calls = []
+
+    def estimate(directory, m, at):
+        model_calls.append((directory, m["start"], at))
+        return {"reference_ms": at, "samples": 100, "up_wins": 84}
+
+    monkeypatch.setattr(worker, "estimate", estimate)
+
     class Public:
         failed = False
         stale = False
@@ -106,11 +117,11 @@ def test_worker_restart_time_fence_missing_feed_and_settlement_retry(monkeypatch
         def market(self, start):
             return market(start), .05
 
-        def trades(self, m, lo, hi, *, leader):
+        def trades(self, m, lo, hi):
             self.windows.append((m["start"], lo, hi))
-            if self.failed and not leader:
+            if self.failed:
                 raise ValueError("公开成交流暂不可用")
-            return [{"key": "observed", "at": hi}] if leader else []
+            return []
 
         def books(self, m, rate):
             source = now[0] - (4000 if self.stale else 0)
@@ -128,8 +139,8 @@ def test_worker_restart_time_fence_missing_feed_and_settlement_retry(monkeypatch
         def unsettled(self):
             return [market(START - 300)] if not self.settled else []
 
-        def process(self, m, books, tape, leader, ms):
-            self.calls.append((m["start"], tape, leader))
+        def process(self, m, books, tape, direction, ms):
+            self.calls.append((m["start"], tape, direction))
 
         def set_health(self, h):
             pass
@@ -141,7 +152,7 @@ def test_worker_restart_time_fence_missing_feed_and_settlement_retry(monkeypatch
             return {"accounts": []}
 
     f, ledger = Public(), Ledger()
-    w = worker.SplitWorker(ledger, f, started_ms=now[0])
+    w = worker.SplitWorker(ledger, f, started_ms=now[0], reference_dir=tmp_path)
     try:
         snap = w.step()
         assert not f.windows and not ledger.settled
@@ -150,7 +161,11 @@ def test_worker_restart_time_fence_missing_feed_and_settlement_retry(monkeypatch
         assert snap["health"]["ok"] and snap["health"]["quotes"]["Up"]["bid"] == .49
         assert snap["health"]["quotes_fresh"]
         assert all(a > START + 1 for _, a, _ in f.windows)
-        assert ledger.calls[-1][2][0]["observed_ms"] == now[0]
+        batch = {start: (tape, d) for start, tape, d in ledger.calls[-2:]}
+        assert batch[START] == ([], {"reference_ms": now[0], "samples": 100, "up_wins": 84})
+        assert batch[START + 300] == ([], None)
+        assert snap["health"]["reference_ms"] == now[0]
+        assert all(path == tmp_path and start == START for path, start, _ in model_calls)
         f.stale = True
         now[0] += 1000
         snap = w.step()
@@ -160,10 +175,12 @@ def test_worker_restart_time_fence_missing_feed_and_settlement_retry(monkeypatch
         now[0] += 16_000
         snap = w.step()
         assert not snap["health"]["ok"] and "公开成交流" in snap["health"]["errors"][0]
-        assert ledger.calls[-1][1] is None
+        current = next(r for r in ledger.calls[-2:] if r[0] == START)
+        assert current[1] is None and current[2]["reference_ms"] == now[0]
         assert ledger.settled == [(market(START - 300)["slug"], "Down")]
         path = tmp_path / "status.json"
         worker.publish(path, snap)
-        assert json.loads(path.read_text())["mode"] == "PAPER_ONLY"
+        published = json.loads(path.read_text())
+        assert published["mode"] == "PAPER_ONLY" and published["strategy_id"] == "ARCSINE_SPLIT_PAPER_V2"
     finally:
         w.close()

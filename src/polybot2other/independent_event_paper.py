@@ -1,0 +1,231 @@
+"""Scan public event markets, evaluate their outcomes and maintain an isolated Paper account."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import signal
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
+from pathlib import Path
+
+from .independent_event_ledger import STRATEGY, EventLedger
+
+ERRORS = (OSError, HTTPException, ValueError, TypeError, LookupError, ArithmeticError, RuntimeError)
+
+
+def clock_ms():
+    return int(time.time() * 1000)
+
+
+def publish(path, snapshot):
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as handle:
+        json.dump(snapshot, handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+class EventWorker:
+    def __init__(self, ledger, feed, poll_seconds=15, clock=clock_ms):
+        self.ledger, self.feed, self.poll, self.clock = ledger, feed, poll_seconds, clock
+        self.markets, self.errors, self.tasks, self.next_due = {}, {}, {}, {}
+        self.samples = []
+        self.quotes = {}
+        self.health = {
+            "scan_ms": None,
+            "discovery_ms": None,
+            "history_ms": None,
+            "settlement_ms": None,
+            "market_count": 0,
+            "sample_count": 0,
+            "poll_seconds": poll_seconds,
+        }
+        self.book_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="event-book")
+        self.discovery_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="event-markets")
+        self.history_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="event-history")
+        self.settle_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="event-settle")
+
+    def close(self):
+        for pool in (self.book_pool, self.discovery_pool, self.history_pool, self.settle_pool):
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def _submit(self, key, pool, fn, args, now, interval):
+        if key in self.tasks or now < self.next_due.get(key, 0):
+            return
+        self.tasks[key] = (pool.submit(fn, *args), args, now)
+        self.next_due[key] = now + interval
+
+    def _decide(self, args, now, cycle, raw, error=None):
+        market, token = args
+
+        def estimate(effective, quote):
+            return self.feed.evaluate(
+                market, token, effective, now // 1000, self.samples, quote_price=quote
+            )
+
+        if error is None and (
+            self.health["discovery_ms"] is None or now - self.health["discovery_ms"] > 180_000
+        ):
+            error = "市场发现数据已过期，等待重新核对"
+        result = self.ledger.consider(market, token, raw, now, cycle, estimate, issue=error)
+        self.quotes[("book", market["condition"], token)] = (result["source_ms"], result["reason"])
+        self.health["scan_ms"] = now
+
+    def _drain(self):
+        for key, (future, args, cycle) in list(self.tasks.items()):
+            if not future.done():
+                continue
+            del self.tasks[key]
+            kind = key[0]
+            now = self.clock()
+            try:
+                result = future.result()
+                if kind == "discover":
+                    current = {m["condition"]: m for m in result if m["end"] * 1000 > now}
+                    self.markets = current
+                    self.health.update(discovery_ms=now, market_count=len(current))
+                elif kind == "history":
+                    self.samples = result
+                    self.health.update(history_ms=now, sample_count=len(result))
+                elif kind == "book":
+                    self._decide(args, now, cycle, result)
+                elif kind == "settle":
+                    if result is not None:
+                        self.ledger.settle(args[0], result, now)
+                    self.health["settlement_ms"] = now
+                self.errors.pop(key, None)
+            except ERRORS as exc:
+                label = {
+                    "discover": "发现市场",
+                    "history": "校准样本",
+                    "book": "盘口或概率",
+                    "settle": "官方结果",
+                }[kind]
+                error = f"{label} · {str(exc)[:125] or type(exc).__name__}"
+                if kind == "book" and isinstance(exc, ValueError) and str(exc) == "盘口已过期":
+                    self.errors.pop(key, None)
+                else:
+                    self.errors[key] = error
+                if kind == "book":
+                    self._decide(args, now, cycle, None, error)
+                if kind in {"discover", "history"}:
+                    self.next_due[key] = min(self.next_due[key], now + 15_000)
+
+    def step(self):
+        self._drain()
+        now = self.clock()
+        self._submit(
+            ("discover",), self.discovery_pool, self.feed.discover, (now // 1000,), now, 60_000
+        )
+        self._submit(
+            ("history",), self.history_pool, self.feed.refresh_history, (now // 1000,), now, 90_000
+        )
+        held = {m["condition"]: m for m in self.ledger.holdings()}
+        available = {**self.markets, **held}
+        keys = {}
+        for cond, m in available.items():
+            if m["end"] * 1000 > now:
+                for token in m["tokens"]:
+                    keys[("book", cond, token)] = (m, token)
+        for cond, m in held.items():
+            keys[("settle", cond)] = (m,)
+        # Farm out each order-book read separately so that a slow market never
+        # makes a faster market's already-returned quote look current.
+        for kind, cap, pool, method, period in (
+            ("book", 6, self.book_pool, self.feed.book, self.poll * 1000),
+            ("settle", 2, self.settle_pool, self.feed.resolution, 45_000),
+        ):
+            free = cap - sum(key[0] == kind for key in self.tasks)
+            candidates = sorted(
+                (
+                    k
+                    for k in keys
+                    if k[0] == kind and k not in self.tasks and now >= self.next_due.get(k, 0)
+                ),
+                key=lambda k: (self.next_due.get(k, 0), k[1] not in held, k),
+            )
+            for key in candidates[: max(0, free)]:
+                self._submit(key, pool, method, keys[key], now, period)
+        for key in list(self.next_due):
+            if key[0] in {"book", "settle"} and key not in keys and key not in self.tasks:
+                self.next_due.pop(key, None)
+                self.errors.pop(key, None)
+                self.quotes.pop(key, None)
+
+    def snapshot(self):
+        now = self.clock()
+        errors = list(dict.fromkeys(self.errors.values()))[:8]
+        discovered = self.health["discovery_ms"]
+        scan = self.health["scan_ms"]
+        alive = (
+            discovered is not None
+            and 0 <= now - discovered <= 180_000
+            and (not self.markets or (scan is not None and 0 <= now - scan <= 90_000))
+        )
+        ongoing = {
+            kind: sum(key[0] == kind for key in self.tasks)
+            for kind in ("discover", "history", "book", "settle")
+        }
+        return {
+            **self.ledger.snapshot(now),
+            "strategy_id": STRATEGY,
+            "as_of": now // 1000,
+            "mode": "PAPER_ONLY",
+            "health": {
+                **self.health,
+                "ok": alive and not errors,
+                "heartbeat_ms": now,
+                "in_progress": ongoing,
+                "quoted_outcomes": sum(
+                    stamp is not None and 0 <= now - stamp <= 30_000
+                    for stamp, _ in self.quotes.values()
+                ),
+                "checked_outcomes": len(self.quotes),
+                "quote_issues": list(
+                    dict.fromkeys(reason for stamp, reason in self.quotes.values() if stamp is None)
+                )[:6],
+                "errors": errors,
+            },
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=Path("/event-data"))
+    parser.add_argument("--status-file", type=Path, default=Path("/public/status.json"))
+    parser.add_argument("--poll-seconds", type=int, default=15)
+    args = parser.parse_args()
+    if args.poll_seconds < 1:
+        parser.error("--poll-seconds must be positive")
+    from .independent_event_feed import IndependentEventFeed
+
+    args.data_dir.mkdir(exist_ok=True, parents=True)
+    args.status_file.parent.mkdir(exist_ok=True, parents=True)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    with (args.data_dir / "writer.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        ledger = EventLedger(args.data_dir / "event-value-v2.sqlite3")
+        feed = IndependentEventFeed(cache_path=args.data_dir / "event-history.sqlite3")
+        worker = EventWorker(ledger, feed, args.poll_seconds)
+        try:
+            next_report = 0.0
+            while not stop.is_set():
+                worker.step()
+                if time.monotonic() >= next_report:
+                    publish(args.status_file, worker.snapshot())
+                    next_report = time.monotonic() + 2
+                stop.wait(0.2)
+        finally:
+            worker.close()
+            feed.close()
+            ledger.close()
+
+
+if __name__ == "__main__":
+    main()

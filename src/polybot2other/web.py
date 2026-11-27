@@ -321,8 +321,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({"limit_usd": float(value), "min_usd": float(MIN_LIMIT), "max_usd": float(MAX_LIMIT)}, include_body)
 
     _paper_snapshot_files = {
-        "/api/split-r1": ("split-paper-public", "ARCSINE_SPLIT_PAPER_V1", ("copy", "split"), "双边拆仓"),
-        "/api/james-paper": ("james-paper-public", "JAMES_EVENT_PAPER_V1", ("exit", "hold"), "高概率事件"),
+        "/api/split-r1": ("split-paper-public", "ARCSINE_SPLIT_PAPER_V2", ("direction", "split"), "双边拆仓"),
+        "/api/james-paper": ("event-value-public", "EVENT_VALUE_PAPER_V2", ("event",), "高概率事件"),
     }
 
     def _read_paper_snapshot(self, route, include_body=True):

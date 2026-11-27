@@ -16,14 +16,13 @@ body[data-page="james"] .top-actions { display: none; }
 .james-observation { border-top: 1px solid var(--line); }
 .james-observation.james-skipped { border-left: 3px solid var(--amber); }
 .james-skipped > strong { color: var(--amber); }
-.james-accounts { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+.james-accounts { min-width: 0; }
 .james-account { padding: 16px; border-top: 2px solid var(--blue); }
-.james-account + .james-account { border-top-color: var(--amber); }
 .james-account h3 { margin: 0; font-size: 17px; }
 .james-account p { margin: 6px 0; font-size: 13px; line-height: 1.65; }
-.james-profit { grid-template-columns: repeat(2,minmax(0,1fr)); margin: 17px 0 12px; }
+.james-profit { grid-template-columns: repeat(2,minmax(0,1fr)); max-width: 680px; margin: 17px 0 12px; }
 #james-page .james-profit dd { font-size: clamp(20px,2.3vw,29px); }
-.james-metrics { grid-template-columns: repeat(3,minmax(0,1fr)); padding-top: 12px; border-top: 1px solid var(--line); }
+.james-metrics { grid-template-columns: repeat(4,minmax(0,1fr)); padding-top: 12px; border-top: 1px solid var(--line); }
 .james-scroll { overflow-x: auto; }
 .james-scroll table { width: 100%; border-collapse: collapse; }
 .james-scroll th, .james-scroll td { padding: 10px 16px; font-size: 13px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
@@ -32,12 +31,11 @@ body[data-page="james"] .top-actions { display: none; }
 .james-market, .james-reason { display: inline-block; min-width: 10em; max-width: 28em; white-space: normal; overflow-wrap: anywhere; }
 .james-observation .james-market { min-width: 0; max-width: none; display: inline; }
 a.james-market { color: var(--blue); }
-.james-details { border-top: 1px solid var(--line); }
-.james-details summary { padding: 10px 16px; cursor: pointer; font-size: 13px; }
-.james-subhead { margin: 0; padding: 12px 16px; font-size: 14px; border-top: 1px solid var(--line); }
+.james-call { margin: 0 0 8px; }
+.james-skipped .james-call strong { color: var(--amber); }
 @media (max-width: 900px) {
   .topbar:has(#nav-james) { flex-wrap: wrap; }
-  .james-accounts { grid-template-columns: minmax(0,1fr); }
+  .james-metrics { grid-template-columns: repeat(3,minmax(0,1fr)); }
 }
 @media (max-width: 540px) {
   .topbar .app-nav:has(#nav-james) { grid-template-columns: repeat(4,minmax(0,1fr)); }

@@ -2,7 +2,7 @@ name: edgepulse-james-paper
 services:
   james-paper:
     container_name: edgepulse-james-paper
-    image: ${JAMES_IMAGE:-edgepulse:james-paper-v1}
+    image: ${JAMES_IMAGE:-edgepulse:event-value-v2}
     build:
       context: ../..
       dockerfile: deploy/james-paper/Dockerfile
@@ -20,15 +20,15 @@ services:
       POLYBOT2OTHER_ENV_FILE: /dev/null
     volumes:
       - type: bind
-        source: ${JAMES_DATA_DIR:-/opt/edgepulse/james-paper/data}
-        target: /james-data
+        source: ${EVENT_DATA_DIR:-/opt/edgepulse/event-value/data}
+        target: /event-data
         bind: {create_host_path: false}
       - type: bind
-        source: ${JAMES_STATUS_DIR:-/opt/edgepulse/data/james-paper-public}
+        source: ${EVENT_STATUS_DIR:-/opt/edgepulse/data/event-value-public}
         target: /public
         bind: {create_host_path: false}
     healthcheck:
-      test: ["CMD", "python", "-c", "import json,time; d=json.load(open('/public/status.json')); assert d['strategy_id']=='JAMES_EVENT_PAPER_V1' and d['mode']=='PAPER_ONLY' and 0<=time.time()-d['as_of']<=30"]
+      test: ["CMD", "python", "-c", "import json,time; d=json.load(open('/public/status.json')); assert d['strategy_id']=='EVENT_VALUE_PAPER_V2' and d['mode']=='PAPER_ONLY' and 0<=time.time()-d['as_of']<=30"]
       start_period: 30s
       interval: 15s
       timeout: 4s

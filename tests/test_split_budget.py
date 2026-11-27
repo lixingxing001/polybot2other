@@ -48,40 +48,32 @@ def test_old_database_and_future_market_budget_survive_restart(tmp_path):
     now = (START - 60) * 1000
     with closing(SplitLedger(path, start_ms=now)) as ledger:
         assert ledger.snapshot(now)["settings"]["limit_usd"] == 10
-        ledger.process(m, book(m, now), [], [], now)
+        ledger.process(m, book(m, now), [], None, now)
         assert ledger.snapshot(now)["accounts"][0]["cash"] == 95
         new = market(START + 300)
         later = (START + 20) * 1000
         ledger.process(
-            new, {}, None, [], later
+            new, {}, None, None, later
         )  # Budget is locked even without a usable first book.
         ledger.set_paper_limit(Decimal("13.75"))
-        ledger.process(new, book(new, later + 1), [], [], later + 1)
+        ledger.process(new, book(new, later + 1), [], None, later + 1)
         assert {p["budget_usd"] for p in ledger.snapshot(later + 1)["positions"]} == {
             5,
             10,
         }
     with closing(SplitLedger(path, start_ms=later + 100)) as ledger:
-        n = later + 200
-        signal = {
-            "key": "wallet",
-            "side": "SELL",
-            "at_ms": n,
-            "token": new["up"],
-            "size": 100,
-            "price": 0.5,
-            "observed_ms": n,
-        }
-        ledger.process(new, book(new, n + 1), [], [signal], n + 1)
-        s = ledger.snapshot(n + 1)
-        fill = s["copy_entries"][0]
+        n = (new["start"] + 60) * 1000
+        signal = {"samples": 100, "up_wins": 92, "reference_ms": n}
+        ledger.process(new, book(new, n), [], signal, n)
+        s = ledger.snapshot(n)
+        [fill] = [r for r in s["recent"] if r["arm"] == "direction" and r["action"] == "BUY"]
         assert (
             s["settings"]["limit_usd"] == 13.75
             and 9.98 < fill["amount"] <= fill["budget_usd"] == 10
         )
         later_market = market(START + 600)
         at = (START + 400) * 1000
-        ledger.process(later_market, book(later_market, at), [], [], at)
+        ledger.process(later_market, book(later_market, at), [], None, at)
         locked = next(
             p
             for p in ledger.snapshot(at)["positions"]
@@ -100,11 +92,15 @@ def test_small_setting_must_still_meet_order_size(tmp_path):
     at = (START - 60) * 1000
     with closing(SplitLedger(tmp_path / "db", start_ms=at)) as ledger:
         ledger.set_paper_limit(0.01)
-        ledger.process(m, book(m, at), [], [], at)
-        ledger.process(m, book(m, START * 1000), [], [], START * 1000)
+        ledger.process(m, book(m, at), [], None, at)
+        active = START * 1000
+        ledger.process(m, book(m, active), [], {"samples": 100, "up_wins": 95, "reference_ms": active}, active)
         s = ledger.snapshot(START * 1000)
         assert len(s["positions"]) == 0 and s["recent"][0]["budget_usd"] == 0.01
         assert "最低挂单" in s["recent"][0]["reason"]
+        assert s["direction_decisions"][0]["action"] == "SKIP"
+        assert "最低成交量" in s["direction_decisions"][0]["reason"]
+        assert all(a["cash"] == 100 for a in s["accounts"])
 
 
 def test_worker_loads_and_retains_last_valid_setting(tmp_path, monkeypatch):
@@ -120,8 +116,8 @@ def test_worker_loads_and_retains_last_valid_setting(tmp_path, monkeypatch):
         return (
             m,
             book(m, ms),
-            {"tape": [], "leader": []},
-            {"books_ms": ms, "tape_ms": ms, "leader_ms": ms},
+            {"tape": [], "direction": None},
+            {"books_ms": ms, "tape_ms": ms, "reference_ms": ms},
             [],
         )
 

@@ -1,7 +1,9 @@
 from contextlib import closing
+import sqlite3
 
 import pytest
 
+from polybot2other.split_direction import lower_probability
 from polybot2other.split_ledger import SplitLedger
 
 START = 1_800_000_000
@@ -57,13 +59,13 @@ def account(obj, id, ms):
 
 def test_split_settles_real_evidence_and_deduplicates(ledger):
     ms = BOOT + 100
-    ledger.process(M, books(ms), [], [], ms)
+    ledger.process(M, books(ms), [], None, ms)
     assert account(ledger, "split", ms)["cash"] == 95
     assert account(ledger, "split", ms)["reserved"] == 5
-    assert account(ledger, "copy", ms)["cash"] == 100
+    assert account(ledger, "direction", ms)["cash"] == 100
     assert ledger.unsettled() == [M]
     first = event("1", ms + 1000, size=1)
-    ledger.process(M, books(ms + 1000), [first, first], [], ms + 1000)
+    ledger.process(M, books(ms + 1000), [first, first], None, ms + 1000)
     assert account(ledger, "split", ms + 1000)["fills"] == 0
     ignored = [
         event("before", ms),
@@ -71,7 +73,7 @@ def test_split_settles_real_evidence_and_deduplicates(ledger):
         event("cheap", ms + 1500, px=0.79, size=100),
     ]
     fill = event("2", ms + 1500, size=3)
-    ledger.process(M, books(ms + 2000), [fill, first, fill, *ignored], [], ms + 2000)
+    ledger.process(M, books(ms + 2000), [fill, first, fill, *ignored], None, ms + 2000)
     a = account(ledger, "split", ms + 2000)
     assert (
         a["fills"] == 1
@@ -96,114 +98,52 @@ def test_preopen_guard(ledger, case):
         book["d"]["bids"] = [(0.6, 10)]
     if case == "marketable":
         book["d"].update(bids=[(0.8, 10)], asks=[(0.82, 20)])
-    ledger.process(M, book, [], [], ms)
+    ledger.process(M, book, [], None, ms)
     assert account(ledger, "split", ms)["events"] == 0
 
 
-def test_restart_rebuilds_queue_and_does_not_copy_history(tmp_path):
+def test_restart_rebuilds_queue_and_does_not_replay_old_prints(tmp_path):
     path = tmp_path / "ledger.sqlite"
     ms = BOOT + 100
     with closing(SplitLedger(path, start_ms=BOOT)) as obj:
-        obj.process(M, books(ms), [], [], ms)
+        obj.process(M, books(ms), [], None, ms)
         assert obj.snapshot(ms)["started_ms"] == BOOT
     later = ms + 2000
     with closing(SplitLedger(path, start_ms=later)) as obj:
         old = event("old", ms + 1000, size=50)
-        obj.process(M, books(later), [old], [{**old, "side": "SELL"}], later)
+        obj.process(M, books(later), [old], None, later)
         assert account(obj, "split", later)["fills"] == 0
-        assert account(obj, "copy", later)["fills"] == 0
+        assert account(obj, "direction", later)["fills"] == 0
         assert obj.snapshot(later)["started_ms"] == BOOT
         assert obj.snapshot(later + 6000)["accounts"][0]["equity"] is None
 
 
 def test_release_from_missing_books_requires_new_public_evidence(ledger):
     ms = BOOT + 100
-    ledger.process(M, books(ms), [], [], ms)
-    ledger.process(M, {}, [event("unseen", ms + 1000, size=70)], [], ms + 1000)
+    ledger.process(M, books(ms), [], None, ms)
+    ledger.process(M, {}, [event("unseen", ms + 1000, size=70)], None, ms + 1000)
     ledger.process(
-        M, books(ms + 2000), [event("unseen", ms + 1000, size=70)], [], ms + 2000
+        M, books(ms + 2000), [event("unseen", ms + 1000, size=70)], None, ms + 2000
     )
     assert account(ledger, "split", ms + 2000)["fills"] == 0
     ledger.settle(M["slug"], "Void", M["end"] * 1000)
     assert account(ledger, "split", M["end"] * 1000)["equity"] == 100
 
 
-def test_equivalent_buy_waits_for_observation_then_walks_depth_and_settles(ledger):
-    ms = START * 1000 + 200
-    trade = event("his sell", ms - 100, side="SELL", token="u", px=0.50, size=100)
-
-    def offer(at):
-        b = books(at)
-        b["d"].update(bids=[(0.47, 100)], asks=[(0.48, 2), (0.49, 100), (0.50, 20)])
-        return b
-
-    ledger.process(M, offer(ms - 300), [], [trade], ms)
-    assert account(ledger, "copy", ms)["fills"] == 0
-    ledger.process(M, offer(ms + 1000), [], [], ms + 1000)
-    a = account(ledger, "copy", ms + 1000)
-    p = ledger.snapshot(ms + 1000)["positions"][0]
-    assert p["outcome"] == "Down" and p["shares"] > 5
-    assert 95 <= a["cash"] < 95.01 and a["exposure"] <= 5
-    assert a["realized"] == 0 and a["equity"] == round(a["cash"] + p["value"], 6)
-    ledger.process(
-        M,
-        offer(ms + 2000),
-        [],
-        [trade, event("more", ms + 1900, side="SELL", px=0.50, size=20)],
-        ms + 2000,
-    )
-    assert account(ledger, "copy", ms + 2000)["fills"] == 1
-    ledger.settle(M["slug"], "Down", M["end"] * 1000)
-    a = account(ledger, "copy", M["end"] * 1000)
-    assert (
-        a["realized"] == round(p["shares"] - p["basis"], 6) and a["equity"] == a["cash"]
-    )
-    assert account(ledger, "split", ms)["cash"] == 100
-
-
-def test_delayed_direction_unknown_insufficient_and_fee_guard(ledger):
-    ms = START * 1000 + 50
-    b = books(ms)
-    b["d"].update(bids=[(0.49, 20)], asks=[(0.50, 50)])
-    # 50c quote is within the raw limit but all-in price is above the 51c ceiling.
-    bad = event("fee-gap", ms - 5, side="SELL", px=0.5, size=50)
-    ledger.process(
-        M,
-        b,
-        [],
-        [
-            bad,
-            event("boot", BOOT - 1, side="SELL"),
-            event("late", ms - 31_000, side="SELL"),
-        ],
-        ms,
-    )
-    assert account(ledger, "copy", ms)["events"] == 0
-    assert [(x["action"], x["key"]) for x in ledger.snapshot(ms)["recent"]] == [
-        ("SKIP", "fee-gap"),
-        ("SIGNAL", "fee-gap"),
-    ]
-    b["d"].update(bids=[(0.44, 100)], asks=[(0.45, 2)])
-    ledger.process(
-        M, b, [], [event("thin", ms - 4, side="SELL", px=0.50, size=100)], ms
-    )
-    assert account(ledger, "copy", ms)["events"] == 0
-
-
 def test_old_observation_one_market_can_never_pay_twice(ledger):
     ms = BOOT + 1000
-    ledger.process(M, books(ms), [], [], ms)
+    ledger.process(M, books(ms), [], None, ms)
     with pytest.raises(ValueError, match="冲突"):
-        ledger.process({**M, "down": "imposter"}, books(ms), [], [], ms)
+        ledger.process({**M, "down": "imposter"}, books(ms), [], None, ms)
     assert account(ledger, "split", ms)["cash"] == 95
 
 
 def test_missing_public_tape_independently_resets_existing_maker_queue(ledger):
     ms = BOOT + 100
-    ledger.process(M, books(ms), [], [], ms)
+    ledger.process(M, books(ms), [], None, ms)
     ledger.process(M, books(ms + 1000), None, None, ms + 1000)
     ledger.process(
-        M, books(ms + 2000), [event("during", ms + 1500, size=30)], [], ms + 2000
+        M, books(ms + 2000), [event("during", ms + 1500, size=30)], None, ms + 2000
     )
     assert account(ledger, "split", ms + 2000)["fills"] == 0
     assert any(row["action"] == "RESET" for row in ledger.snapshot(ms + 2000)["recent"])
@@ -217,7 +157,7 @@ def test_price_priority_maker_queue_and_late_trade_after_crossing(ledger):
     ms = BOOT + 100
     book = books(ms)
     book["u"]["asks"] = [(0.51, 999_999), (0.8, 2_000)]
-    ledger.process(M, book, [], [], ms)
+    ledger.process(M, book, [], None, ms)
     assert (
         next(
             r
@@ -231,37 +171,23 @@ def test_price_priority_maker_queue_and_late_trade_after_crossing(ledger):
         event("lower", ms + 110, size=999_999, px=0.51),
         event("through", ms + 300, size=0.75, px=0.82),
     ]
-    ledger.process(M, books(ms + 500), tape, [], ms + 500)
+    ledger.process(M, books(ms + 500), tape, None, ms + 500)
     ledger.process(
-        M, books(ms + 600), [*tape, event("delayed", ms + 150, size=100)], [], ms + 600
+        M, books(ms + 600), [*tape, event("delayed", ms + 150, size=100)], None, ms + 600
     )
     sale = next(r for r in ledger.snapshot(ms + 600)["recent"] if r["action"] == "SELL")
     assert sale["shares"] == 0.75 and sale["price"] == 0.8 and sale["queue"] == 0
     assert account(ledger, "split", ms + 600)["cash"] == 95.60
 
 
-def test_copy_during_one_poll_only_when_book_arrives_after_public_observation(ledger):
-    ms = START * 1000 + 800
-    signal = {
-        **event("a", ms - 500, side="SELL", px=0.5, size=25),
-        "observed_ms": ms - 200,
-    }
-    b = books(ms - 100)
-    b["d"].update(bids=[(0.46, 100)], asks=[(0.48, 20)])
-    ledger.process(M, b, [], [signal], ms)
-    assert account(ledger, "copy", ms)["fills"] == 1
-    log = ledger.snapshot(ms)["recent"]
-    assert log[0]["action"] == "BUY" and log[1]["at_ms"] == ms - 200
-
-
 def test_preopen_retries_without_spamming_and_records_last_skip_once(ledger):
     ms = BOOT + 1000
-    ledger.process(M, {}, None, [], ms)
-    ledger.process(M, books(ms + 1000, minimum=10), [], [], ms + 1000)
+    ledger.process(M, {}, None, None, ms)
+    ledger.process(M, books(ms + 1000, minimum=10), [], None, ms + 1000)
     assert ledger.snapshot(ms + 1000)["recent"] == []
     for shift in (0, 1000):
         at = START * 1000 + shift
-        ledger.process(M, books(at), [], [], at)
+        ledger.process(M, books(at), [], None, at)
     log = ledger.snapshot(at)["recent"]
     assert (
         len(log) == 1 and log[0]["action"] == "SKIP" and "最低挂单" in log[0]["reason"]
@@ -279,13 +205,13 @@ def test_completed_event_drawdown_excludes_open_market_marks_and_counts_blank(le
             "end": start + 300,
         }
         ms = (start - 10) * 1000
-        ledger.process(m, books(ms), [], [], ms)
+        ledger.process(m, books(ms), [], None, ms)
         if i < 4:
             ledger.process(
                 m,
                 books(ms + 1000),
                 [event(str(i), ms + 500, px=0.81, size=1)],
-                [],
+                None,
                 ms + 1000,
             )
         assert ledger.settle(m["slug"], winner, m["end"] * 1000)
@@ -301,28 +227,6 @@ def test_completed_event_drawdown_excludes_open_market_marks_and_counts_blank(le
     assert [r["pnl"] for r in s["settlements"]] == [0, -0.2, -0.2, 0.8, -0.2]
 
 
-def test_wallet_execution_evidence_and_fee_reconciliation(ledger):
-    ms = START * 1000 + 800
-    signal = {
-        **event("fresh", ms - 500, side="SELL", px=0.5, size=25),
-        "observed_ms": ms - 200,
-    }
-    b = books(ms - 100)
-    b["d"].update(bids=[(0.46, 100)], asks=[(0.48, 20)])
-    ledger.process(M, b, [], [signal], ms)
-    ledger.settle(M["slug"], "Down", M["end"] * 1000)
-    s = ledger.snapshot(M["end"] * 1000)
-    [trade] = s["copy_entries"]
-    a = next(a for a in s["accounts"] if a["id"] == "copy")
-    result = s["settlements"][0]
-    assert a["fees"] == result["fees"] == trade["fee"] > 0 and a["rebates"] == 0
-    assert result["pnl"] == a["settled_pnl"] == a["realized"]
-    assert trade["effective_price"] == pytest.approx(trade["amount"] / trade["shares"])
-    assert trade["leader_price"] == trade["expected_price"] == 0.5
-    assert trade["price_gap"] == pytest.approx(trade["effective_price"] - 0.5)
-    assert trade["observation_delay_ms"] == 300 and trade["delay_ms"] == 500
-
-
 def test_unconfirmed_settlements_cannot_exhaust_other_arm_or_overdraw(ledger):
     for i in range(21):
         start = START + i * 300
@@ -334,10 +238,184 @@ def test_unconfirmed_settlements_cannot_exhaust_other_arm_or_overdraw(ledger):
             "end": start + 300,
         }
         ms = (start - 10) * 1000
-        ledger.process(market, books(ms), [], [], ms)
+        ledger.process(market, books(ms), [], None, ms)
     at = start * 1000
-    ledger.process(market, books(at), [], [], at)
+    ledger.process(market, books(at), [], None, at)
     a = account(ledger, "split", at)
     assert a["cash"] == 0 and a["exposure"] == 100
     assert a["events"] == 20 and a["skipped"] == 1
-    assert account(ledger, "copy", at)["cash"] == 100
+    assert account(ledger, "direction", at)["cash"] == 100
+
+
+def reference(ms, up_wins=95):
+    return {"reference_ms": ms, "target_price": 60_000, "reference_price": 60_020,
+            "seconds_left": 60, "samples": 100, "up_wins": up_wins}
+
+
+@pytest.mark.parametrize(("side", "up_wins"), [("Up", 95), ("Down", 5)])
+def test_direction_walks_depth_takes_fees_and_retains_its_first_fill(ledger, side, up_wins):
+    ms = (START + 240) * 1000
+    book = books(ms)
+    selected = "u" if side == "Up" else "d"
+    book[selected].update(bids=[(.46, 100)], asks=[(.48, 2), (.49, 100), (.95, 10)])
+    ledger.process(M, book, None, reference(ms, up_wins), ms)
+    s = ledger.snapshot(ms)
+    [d] = s["direction_decisions"]
+    [buy] = [r for r in s["recent"] if r["arm"] == "direction"]
+    [p] = s["positions"]
+    a = account(ledger, "direction", ms)
+    assert d["action"] == buy["action"] == "BUY" and d["side"] == p["outcome"] == side
+    assert d["probability"] == .95 and d["lower_bound"] < d["probability"]
+    assert d["edge"] == pytest.approx(d["lower_bound"] - d["all_in_price"])
+    assert .48 < buy["price"] < .49 and buy["shares"] > 5  # consumed both ask levels
+    assert 4.99 < p["basis"] == buy["amount"] <= d["budget_usd"] == 5
+    assert d["fee"] == a["fees"] == buy["fee"] > 0
+    assert d["all_in_price"] == pytest.approx(buy["amount"] / buy["shares"])
+    assert a["cash"] + a["exposure"] == pytest.approx(100)
+    assert a["equity"] == pytest.approx(a["cash"] + p["value"])
+    assert account(ledger, "split", ms)["cash"] == 100  # post-open direction never bootstraps a split
+
+    # Even when new data points to the opposite side, preserve the first entry and its evidence.
+    later = ms + 2_000
+    ledger.process(M, books(later, depth=100), [], reference(later, 100 - up_wins), later)
+    assert ledger.snapshot(later)["direction_decisions"] == [d]
+    assert account(ledger, "direction", later)["fills"] == 1
+    closed = M["end"] * 1000
+    assert ledger.settle(M["slug"], side, closed)
+    assert not ledger.settle(M["slug"], side, closed + 1)
+    [result] = ledger.snapshot(closed)["settlements"]
+    assert result["fees"] == a["fees"]
+    assert result["pnl"] == pytest.approx(p["shares"] - p["basis"])
+    assert account(ledger, "direction", closed)["equity"] == pytest.approx(100 + result["pnl"])
+
+
+@pytest.mark.parametrize(("case", "reason"), [("ref", "过期"), ("history", "样本不足"),
+                                               ("quotes", "盘口"), ("time", "不足 10 秒"),
+                                               ("depth", "最低成交量"), ("fee", "3 个百分点")])
+def test_direction_skip_carries_its_reason_and_never_updates_the_maker(ledger, case, reason):
+    ms = (START + (299 if case == "time" else 240)) * 1000
+    book = books(ms, depth=100)
+    signal = reference(ms)
+    if case == "ref":
+        signal["reference_ms"] -= 4_001
+    elif case == "history":
+        signal.update(samples=59, up_wins=57)
+    elif case == "quotes":
+        book.pop("d")
+    elif case == "depth":
+        book["u"]["asks"] = [(.51, 2)]
+    elif case == "fee":
+        signal["up_wins"] = 70
+        lower = lower_probability(70, 100)
+        ask = round(lower - .034, 3)
+        book["u"].update(asks=[(ask, 100)], tick=.001)
+        assert lower - ask > .03
+    ledger.process(M, book, [], signal, ms)
+    s = ledger.snapshot(ms)
+    [d] = s["direction_decisions"]
+    assert d["action"] == "SKIP" and reason in d["reason"]
+    assert s["positions"] == [] and all(a["cash"] == 100 for a in s["accounts"])
+    assert account(ledger, "direction", ms)["skipped"] == 1
+    if case == "fee":
+        assert d["all_in_price"] > d["ask"] and d["edge"] < .03
+    # Repeated rejections update the same market, not the sample count.
+    ledger.process(M, book, [], signal, ms + 10)
+    assert len(ledger.snapshot(ms + 10)["direction_decisions"]) == 1
+    assert account(ledger, "direction", ms + 10)["skipped"] == 1
+
+
+def test_same_market_independent_maker_and_direction_after_skip(ledger):
+    ledger.process(M, books(BOOT), [], reference(BOOT), BOOT)
+    a = ledger.snapshot(BOOT)
+    assert a["direction_decisions"] == [] and account(ledger, "split", BOOT)["cash"] == 95
+    now = (START + 240) * 1000
+    ledger.process(M, {}, None, {"reason": "等待 BTC 报价"}, now)
+    assert account(ledger, "direction", now)["skipped"] == 1
+    later = now + 500
+    ledger.process(M, books(later, depth=100), [], reference(later), later)
+    assert account(ledger, "direction", later)["skipped"] == 0
+    assert account(ledger, "split", later)["fills"] == 0 and account(ledger, "direction", later)["fills"] == 1
+    end = M["end"] * 1000
+    ledger.settle(M["slug"], "Down", end)
+    results = {r["arm"]: r["pnl"] for r in ledger.snapshot(end)["settlements"]}
+    assert results["split"] == 0 and -5 <= results["direction"] < -4.99
+    assert account(ledger, "direction", end)["settled_drawdown"] == -results["direction"]
+
+
+def test_archived_v1_copy_position_settles_once_without_funding_v2(tmp_path):
+    path = tmp_path / "old.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        # Legacy table shapes and values exactly as persisted by V1, before a V2 startup.
+        db.executescript("""
+            CREATE TABLE markets(slug TEXT PRIMARY KEY,cond TEXT UNIQUE,start INTEGER,
+                end INTEGER,up TEXT,down TEXT,winner TEXT);
+            CREATE TABLE accounts(arm TEXT PRIMARY KEY,cash INTEGER);
+            CREATE TABLE holdings(arm TEXT,slug TEXT,side TEXT,qty INTEGER,basis INTEGER,
+                PRIMARY KEY(arm,slug,side));
+            CREATE TABLE pending(slug TEXT,key TEXT,side TEXT,px INTEGER,qty INTEGER,
+                at_ms INTEGER,seen_ms INTEGER,PRIMARY KEY(slug,key));
+            CREATE TABLE log(id INTEGER PRIMARY KEY,arm TEXT,slug TEXT,at_ms INTEGER,
+                action TEXT,side TEXT,price INTEGER,qty INTEGER,gross INTEGER,fee INTEGER,
+                reason TEXT,key TEXT,queue INTEGER);
+        """)
+        db.execute("INSERT INTO markets VALUES(?,?,?,?,?,?,NULL)",
+                   (M["slug"], M["condition"], START, M["end"], "u", "d"))
+        db.execute("INSERT INTO accounts VALUES('copy',95000000)")
+        db.execute("INSERT INTO holdings VALUES('copy',?,'Down',10000000,5000000)", (M["slug"],))
+        db.execute("INSERT INTO log VALUES(1,'copy',?,?,'BUY','Down',490000,10000000,"
+                   "4900000,100000,'旧买入','old',NULL)", (M["slug"], BOOT))
+        db.execute("INSERT INTO pending VALUES(?,'unfilled','Up',450000,10000000,?,?)",
+                   (M["slug"], BOOT, BOOT))
+
+    at = (START + 10) * 1000
+    with closing(SplitLedger(path, start_ms=at)) as obj:
+        obj.process(M, books(at, depth=100), [], {"reason": "暂无参考价"}, at)
+        s = obj.snapshot(at)
+        assert {a["id"] for a in s["accounts"]} == {"split", "direction"}
+        assert all(a["cash"] == 100 for a in s["accounts"]) and s["positions"] == []
+        assert s["archive"]["positions"][0]["basis"] == 5
+        assert {r["action"] for r in s["archive"]["recent"]} == {"BUY", "SKIP"}
+        assert all(r["arm"] != "copy" for r in s["recent"]) and obj.unsettled() == [M]
+    with closing(SplitLedger(path, start_ms=at + 1)) as obj:
+        end = M["end"] * 1000
+        assert obj.settle(M["slug"], "Down", end)
+        assert not obj.settle(M["slug"], "Up", end + 1)
+        s = obj.snapshot(end)
+        arc = s["archive"]
+        assert arc["account"]["cash"] == 105 and arc["account"]["realized"] == 5
+        assert arc["settlements"][0]["pnl"] == 5 and arc["settlements"][0]["fees"] == .1
+        assert sorted(r["action"] for r in arc["recent"]) == ["BUY", "SETTLE", "SKIP"]
+        assert arc["positions"] == s["positions"] == s["settlements"] == []
+        assert all(a["realized"] == 0 and a["equity"] == 100 for a in s["accounts"])
+
+
+def test_direction_compares_executable_depth_on_both_sides_not_just_the_best_ask(ledger):
+    ms = (START + 120) * 1000
+    book = books(ms, bid=.19, ask=.29, depth=100)
+    # Up has the higher apparent edge, but only two shares pass the fee-adjusted price limit.
+    book["u"]["asks"] = [(.21, 2), (.49, 100)]
+    signal = reference(ms, up_wins=50)
+    ledger.process(M, book, [], signal, ms)
+    [d] = ledger.snapshot(ms)["direction_decisions"]
+    assert d["side"] == "Down" and d["action"] == "BUY"
+    assert d["ask"] == .29 and d["all_in_price"] > .29
+
+
+def test_autonomous_position_and_budget_remain_locked_across_restart(tmp_path):
+    path = tmp_path / "restart.sqlite"
+    ms = (START + 120) * 1000
+    with closing(SplitLedger(path, start_ms=ms)) as obj:
+        obj.set_paper_limit(5)
+        obj.process(M, books(ms, depth=100), None, reference(ms), ms)
+        s = obj.snapshot(ms)
+        [decision] = s["direction_decisions"]
+        [p] = s["positions"]
+        assert decision["action"] == "BUY" and p["outcome"] == "Up"
+    later = ms + 1000
+    with closing(SplitLedger(path, start_ms=later)) as obj:
+        obj.set_paper_limit(10)
+        obj.process(M, books(later, depth=100), None, reference(later, 5), later)
+        s = obj.snapshot(later)
+        assert s["direction_decisions"] == [decision]
+        assert s["positions"] == [p] and s["positions"][0]["budget_usd"] == 5
+        assert account(obj, "direction", later)["fills"] == 1

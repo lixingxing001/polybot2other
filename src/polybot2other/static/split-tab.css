@@ -31,6 +31,7 @@ body[data-page="split"] .top-actions { display: none; }
 .split-scroll th { font-size: 12px; color: var(--muted); }
 .split-scroll tbody tr:last-child td { border-bottom: 0; }
 .split-history { border-top: 1px solid var(--line); }
+.split-subhead { margin: 0; padding: 12px 16px; border-top: 1px solid var(--line); font-size: 14px; }
 .split-history summary { padding: 10px 16px; cursor: pointer; font-size: 13px; }
 .split-evidence { min-width: 16em; white-space: normal; overflow-wrap: anywhere; }
 .split-evidence small { display: block; color: var(--muted); }

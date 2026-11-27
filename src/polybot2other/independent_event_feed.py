@@ -1,0 +1,489 @@
+"""Public, wallet-independent event discovery and calibration from historical fills."""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from http.client import HTTPException
+from threading import Lock
+from urllib.parse import quote
+
+from .james_feed import binary_market, fees, final_payouts
+from .tail_market import (
+    CLOB,
+    GAMMA,
+    SCALE,
+    TAPE,
+    array,
+    parse_book,
+    public_json,
+    timestamp,
+)
+
+CATEGORIES = (
+    (2, "政治"),
+    (1, "体育"),
+    (100328, "经济"),
+    (21, "加密"),
+    (1401, "科技"),
+    (74, "科学"),
+    (101970, "国际"),
+)
+HOUR = 3600
+DAY = 24 * HOUR
+LOOKBACK = 180 * DAY
+# A frozen scheduled-time anchor for each horizon. The preceding 60 minutes
+# of genuine taker purchases are eligible, with the latest print taking priority.
+HORIZONS = ((12, 6, "0–12小时"), (48, 24, "12–48小时"), (168, 96, "48–168小时"))
+PRICE_BANDS = (
+    (0.80, 0.90, "80–<90¢"),
+    (0.90, 0.95, "90–<95¢"),
+    (0.95, 0.97, "95–<97¢"),
+    (0.97, 0.99, "97–<99¢"),
+    (0.99, 1.0, "99–<100¢"),
+)
+Z = 1.6448536269514722
+MIN_EVENTS = 20
+MIN_WEEKS = 3
+EDGE = 0.002
+REMOTE_ERRORS = (OSError, HTTPException, ValueError, KeyError, TypeError)
+
+
+def utc(seconds):
+    return datetime.fromtimestamp(seconds, UTC)
+
+
+def price_band(price):
+    return next((label for lo, hi, label in PRICE_BANDS if lo <= price < hi), None)
+
+
+def horizon_band(seconds):
+    if seconds > 0:
+        return next((label for hi, _, label in HORIZONS if seconds <= hi * HOUR), None)
+    return None
+
+
+def lower_bound(wins, count):
+    p = wins / count
+    w = Z * Z / count
+    return (p + w / 2 - Z * math.sqrt((p * (1 - p) + w / 4) / count)) / (1 + w)
+
+
+def normalize(raw, category):
+    market = binary_market(raw, raw["slug"], raw["conditionId"].lower(), [])
+    if set(market["outcomes"]) != {"Yes", "No"}:
+        raise ValueError("只研究明确的 Yes/No 事件")
+    indicative = list(map(float, array(raw["outcomePrices"])))
+    if len(indicative) != 2 or not all(0 <= p <= 1 for p in indicative):
+        raise ValueError("官方参考价格式无效")
+    return {
+        **market,
+        "category": category,
+        "feesEnabled": raw.get("feesEnabled"),
+        "indicative": indicative,
+    }
+
+
+def schedule(raw, category, now):
+    market = normalize(raw, category)
+    payouts = final_payouts(raw, market)
+    if not payouts or set(payouts.values()) != {0.0, 1.0} or not raw.get("closedTime"):
+        return None
+    opened = raw.get("acceptingOrdersTimestamp") or raw.get("startDate")
+    if not opened:
+        return None
+    closed = timestamp(raw["closedTime"])
+    # Deliberately date labels at collection (a resolved response seen by this
+    # process), not at an estimated release time before official confirmation.
+    if closed > now or closed < now - LOOKBACK:
+        return None
+    market.update(
+        opened=timestamp(opened), closed=closed, payouts=payouts, verified_at=now
+    )
+    if not any(
+        market["opened"] <= market["end"] - h * HOUR < closed for _, h, _ in HORIZONS
+    ):
+        return None
+    return market
+
+
+def collect_page(market, page, best):
+    """Advance a descending tape walk. Ignore prints outside each fixed window."""
+    tokens = market["tokens"]
+    prev = float("inf")
+    best = dict(best)
+    for r in page["data"]:
+        at = int(r["timestamp"])
+        token = str(r["token_id"])
+        price = float(r["price"])
+        if (
+            at > prev
+            or str(r["condition_id"]).lower() != market["condition"]
+            or token not in tokens
+            or r["outcome"] != market["outcomes"][tokens.index(token)]
+            or r["side"] != "BUY"
+            or not 0 < price <= 1
+            or not float(r["size"]) > 0
+        ):
+            raise ValueError("历史成交与事件、时间顺序或方向不符")
+        prev = at
+        for _, hours, _ in HORIZONS:
+            anchor = market["end"] - hours * HOUR
+            if (
+                not market["opened"] <= at <= anchor < market["closed"]
+                or at < anchor - HOUR
+            ):
+                continue
+            key = f"{token}/{hours}"
+            # Lexical tie breaker only uses data known at the observation time;
+            # it also makes overlapping pages independent of DB arrival order.
+            tx = str(r["transaction_hash"])
+            existing = best.get(key)
+            if not existing or (-at, tx, price) < (
+                -existing[0],
+                existing[1],
+                existing[2],
+            ):
+                best[key] = [at, tx, price]
+    pagination = page["pagination"]
+    done = pagination["has_more"] is False or prev < market["end"] - 97 * HOUR
+    cursor = pagination.get("next_cursor")
+    if not done and (not cursor or not page["data"]):
+        raise ValueError("公开历史成交流游标不连续")
+    return best, cursor, done, prev
+
+
+def points(market, best, cutoff):
+    result = []
+    for key, (at, tx, px) in best.items():
+        # If a page stopped midway through a block, tie-break against the
+        # remaining rows before exposing the observation to the estimator.
+        if at <= cutoff or price_band(px) is None:
+            continue
+        token, hours = key.split("/")
+        anchor = market["end"] - int(hours) * HOUR
+        result.append(
+            {
+                "condition": market["condition"],
+                "event": market["event"],
+                "category": market["category"],
+                "side": market["outcomes"][market["tokens"].index(token)],
+                "token": token,
+                "at": at,
+                "anchor": anchor,
+                "tx": tx,
+                "price": px,
+                "win": market["payouts"][token] == 1,
+                "closed": market["closed"],
+                "verified_at": market["verified_at"],
+                "horizon_band": horizon_band(int(hours) * HOUR),
+                "price_band": price_band(px),
+            }
+        )
+    return result
+
+
+class IndependentEventFeed:
+    def __init__(self, cache_path=None):
+        self.db = sqlite3.connect(
+            cache_path or ":memory:", check_same_thread=False, timeout=10
+        )
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS event_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS event_jobs (
+                category TEXT, event TEXT, market TEXT NOT NULL, cursor TEXT, best TEXT NOT NULL,
+                last_run INTEGER NOT NULL, done INTEGER NOT NULL, cutoff INTEGER NOT NULL,
+                PRIMARY KEY(category,event));
+        """)
+        self.discovery_errors = []
+        self.history_errors = []
+        self.fee_cache = {}
+        self.fee_lock = Lock()
+        self.history_lock = Lock()
+
+    def close(self):
+        self.db.close()
+
+    def _catalog(self, category, closed, start, end, offset=0):
+        tag, _name = category
+        params = {
+            "tag_id": tag,
+            "closed": str(closed).lower(),
+            "limit": 24 if not closed else 64,
+            "order": "id" if closed else "volume24hr",
+            "ascending": str(closed).lower(),
+            "offset": offset,
+            "end_date_min": utc(start).isoformat(),
+            "end_date_max": utc(end).isoformat(),
+        }
+        if not closed:
+            params["active"] = "true"
+        rows = public_json(GAMMA + "/markets", params)
+        if not isinstance(rows, list):
+            raise TypeError("官方市场目录格式无效")
+        return rows
+
+    def discover(self, now):
+        families = {}
+        errors, completed = [], 0
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            calls = [
+                (cat, pool.submit(self._catalog, cat, False, now, now + 7 * DAY))
+                for cat in CATEGORIES
+            ]
+            for (_, name), future in calls:
+                try:
+                    rows = future.result()
+                except REMOTE_ERRORS as exc:
+                    errors.append(f"{name} · {exc}")
+                    continue
+                completed += 1
+                quota = 0
+                for raw in rows:
+                    if (
+                        raw.get("acceptingOrders") is not True
+                        or raw.get("closed") is not False
+                    ):
+                        continue
+                    try:
+                        market = normalize(raw, name)
+                    except (KeyError, ValueError, TypeError):
+                        continue
+                    if (
+                        market["event"] in families
+                        or not now < market["end"] <= now + 7 * DAY
+                    ):
+                        continue
+                    families[market["event"]] = market
+                    quota += 1
+                    if quota == 4:
+                        break
+        self.discovery_errors = errors
+        if not completed:
+            raise ValueError("官方市场目录读取失败 · " + "; ".join(errors)[:160])
+        return list(families.values())
+
+    def _enqueue(self, now, turn):
+        # Alternate categories and distant weeks rather than filling the
+        # database with dozens of adjacent races in a single election.
+        week_order = (
+            0,
+            8,
+            16,
+            2,
+            10,
+            18,
+            4,
+            12,
+            20,
+            6,
+            14,
+            22,
+            1,
+            9,
+            17,
+            3,
+            11,
+            19,
+            5,
+            13,
+            21,
+            7,
+            15,
+            23,
+        )
+        cat = CATEGORIES[turn % len(CATEGORIES)]
+        cycle = turn // len(CATEGORIES)
+        week = week_order[cycle % len(week_order)]
+        end = (now // DAY - 2 - week * 7) * DAY
+        offset = 64 * ((cycle // len(week_order)) % 4)
+        rows = self._catalog(cat, True, end - 7 * DAY, end, offset)
+        for raw in rows:
+            try:
+                market = schedule(raw, cat[1], now)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not market:
+                continue
+            self.db.execute(
+                "INSERT OR IGNORE INTO event_jobs VALUES(?,?,?,NULL,'{}',0,0,?)",
+                (cat[1], market["event"], json.dumps(market), 2**62),
+            )
+
+    @staticmethod
+    def _history_page(job):
+        category, event, raw, cursor, best, _, _, cutoff = job
+        market = json.loads(raw)
+        params = {
+            "condition": market["condition"],
+            "taker_only": "true",
+            "side": "BUY",
+            "limit": 200,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        page = public_json(TAPE + "/trades", params)
+        best, new_cursor, done, oldest = collect_page(market, page, json.loads(best))
+        if (not done and cursor == new_cursor) or (
+            page["data"] and int(page["data"][0]["timestamp"]) > cutoff
+        ):
+            raise ValueError("历史成交流未按游标连续推进")
+        return category, event, new_cursor, best, done, (0 if done else oldest)
+
+    def refresh_history(self, now):
+        with self.history_lock:
+            return self._refresh(now)
+
+    def _refresh(self, now):
+        errors = []
+        catalogs_read = 0
+        with self.db:
+            self.db.execute(
+                "DELETE FROM event_jobs WHERE json_extract(market,'$.closed') < ?",
+                (now - LOOKBACK,),
+            )
+            row = self.db.execute(
+                "SELECT value FROM event_state WHERE key='turn'"
+            ).fetchone()
+            turn = row[0] if row else 0
+            pending = self.db.execute(
+                "SELECT count(*) FROM event_jobs WHERE done=0"
+            ).fetchone()[0]
+            if pending < 120:
+                for step in range(2):
+                    try:
+                        self._enqueue(now, turn + step)
+                        catalogs_read += 1
+                    except REMOTE_ERRORS as exc:
+                        errors.append(exc)
+                self.db.execute(
+                    "INSERT OR REPLACE INTO event_state VALUES('turn',?)", (turn + 2,)
+                )
+        jobs = self.db.execute(
+            "SELECT * FROM event_jobs WHERE done=0 ORDER BY last_run, rowid LIMIT 8"
+        ).fetchall()
+        successes = 0
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for job, future in [(j, pool.submit(self._history_page, j)) for j in jobs]:
+                with self.db:
+                    try:
+                        cat, event, cursor, best, done, cutoff = future.result()
+                    except REMOTE_ERRORS as exc:
+                        errors.append(exc)
+                        self.db.execute(
+                            "UPDATE event_jobs SET last_run=? WHERE category=? AND event=?",
+                            (now, job[0], job[1]),
+                        )
+                        continue
+                    self.db.execute(
+                        "UPDATE event_jobs SET cursor=?,best=?,last_run=?,done=?,cutoff=? WHERE category=? AND event=?",
+                        (cursor, json.dumps(best), now, done, cutoff, cat, event),
+                    )
+                    successes += 1
+        self.history_errors = [str(e) for e in errors[:4]]
+        if errors and not successes and (jobs or not catalogs_read):
+            raise ValueError(f"历史成交流读取失败 · {errors[0]}")
+        samples = []
+        for raw, best, cutoff in self.db.execute(
+            "SELECT market,best,cutoff FROM event_jobs WHERE best!='{}'"
+        ):
+            samples.extend(points(json.loads(raw), json.loads(best), cutoff))
+        return samples
+
+    @staticmethod
+    def evaluate(market, token, entry_price, now, samples, *, quote_price=None):
+        side = market["outcomes"][market["tokens"].index(token)]
+        px = float(entry_price if quote_price is None else quote_price)
+        price, horizon = price_band(px), horizon_band(market["end"] - now)
+        category = market["category"]
+        events = {}
+        for s in samples:
+            if (
+                s["category"] != category
+                or s["side"] != side
+                or s["price_band"] != price
+                or s["horizon_band"] != horizon
+                or s["event"] == market["event"]
+                or not s["at"] <= s["anchor"] < s["closed"] <= s["verified_at"] <= now
+                or s["closed"] < now - LOOKBACK
+            ):
+                continue
+            old = events.get(s["event"])
+            if old is None or (s["condition"], s["token"]) < (
+                old["condition"],
+                old["token"],
+            ):
+                events[s["event"]] = s
+        n = len(events)
+        wins = sum(s["win"] is True for s in events.values())
+        weeks = len({utc(s["at"]).isocalendar()[:2] for s in events.values()})
+        lower = lower_bound(wins, n) if n else None
+        edge = (lower - float(entry_price)) if n else None
+        allowed = False
+        if not price or not horizon:
+            reason = "报价或剩余期限超出研究范围"
+        elif n < MIN_EVENTS or weeks < MIN_WEEKS:
+            reason = f"同类独立事件 {n}/{MIN_EVENTS} 个，覆盖 {weeks}/{MIN_WEEKS} 周"
+        elif (
+            not math.isfinite(float(entry_price))
+            or not 0 < float(entry_price) < 1
+            or edge <= EDGE
+        ):
+            reason = "胜率下限未超过含费买价 0.2 个百分点"
+        else:
+            allowed = True
+            reason = "历史同类事件胜率下限超过含费买价 0.2 个百分点"
+        return {
+            "allowed": allowed,
+            "reason": reason,
+            "n": n,
+            "wins": wins,
+            "weeks": weeks,
+            "category": category,
+            "p_estimate": wins / n if n else None,
+            "p_lower": lower,
+            "edge": edge,
+            "price_band": price,
+            "horizon_band": horizon,
+        }
+
+    def book(self, market, token):
+        if token not in market["tokens"]:
+            raise ValueError("代币与事件不符")
+        cond = market["condition"]
+        with self.fee_lock:
+            cached = self.fee_cache.get(cond)
+        if cached is None or time.monotonic() >= cached[0]:
+            rate = fees(public_json(f"{CLOB}/clob-markets/{cond}"), market, market)
+            with self.fee_lock:
+                self.fee_cache = {
+                    k: v for k, v in self.fee_cache.items() if v[0] > time.monotonic()
+                }
+                self.fee_cache[cond] = (time.monotonic() + 60, rate)
+        else:
+            rate = cached[1]
+        requested = time.time_ns() // 1_000_000
+        raw = public_json(CLOB + "/book", {"token_id": token})
+        received = time.time_ns() // 1_000_000
+        parsed = parse_book(raw, {"token": token, "condition": cond}, received)
+        levels = {
+            k: [(p / SCALE, q / SCALE) for p, q in parsed[k]] for k in ("bids", "asks")
+        }
+        return dict(
+            **levels,
+            min_size=parsed["minimum"] / SCALE,
+            tick=parsed["tick"] / SCALE,
+            fee_rate=rate[0],
+            fee_exponent=rate[1],
+            source_ms=parsed["source_ms"],
+            received_ms=received,
+            requested_ms=requested,
+        )
+
+    def resolution(self, market):
+        raw = public_json(GAMMA + "/markets/slug/" + quote(market["slug"], safe=""))
+        return final_payouts(raw, market)
