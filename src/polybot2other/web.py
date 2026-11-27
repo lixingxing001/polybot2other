@@ -34,6 +34,7 @@ from .paper_growth import PaperGrowthMonitor
 from .exit_settle_paper import ExitSettlePaper, VARIANT_ID as EXIT_SETTLE_ID, is_exit_settle_scope
 from .first_strong_rules import KEY as FIRST_STRONG_ID
 from .strategy_league_report import StrategyLeagueReport
+from .split_settings import MAX_LIMIT, MIN_LIMIT, parse_paper_limit, read_paper_limit, write_paper_limit
 from .storage import PAPER_ORDER_STATUS_FILTERS, TradeStore
 
 
@@ -41,7 +42,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 COMPRESSIBLE_READ_ENDPOINTS = {
     "/api/tail-r1/intraday", "/api/tail-r1/intraday/decision",
     "/api/kelly-r1", "/api/kelly-r1/view", "/api/kelly-r1/observer",
-    "/api/split-r1",
+    "/api/split-r1", "/api/james-paper",
     "/api/status", "/api/exit-settle-paper", "/api/strategy-league", "/api/paper-growth", "/api/forecast-paper", "/api/forecast-comparison",
     "/api/strategy-experiments", "/api/orders", "/api/equity-curve", "/api/first-strong-paper",
 }
@@ -290,22 +291,57 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
         self._send_json(data, include_body)
 
-    def _split_paper_snapshot(self, include_body=True):
-        path = Path(self.server.bot.settings.db_path).parent / "split-paper-public" / "status.json"
+    _paper_limit_folders = {
+        "/api/split-r1/settings": "split-paper-public",
+        "/api/kelly-r1/settings": "kelly-observer-public",
+    }
+
+    def _paper_limit(self, route, *, write=False, include_body=True):
+        path = Path(self.server.bot.settings.db_path).parent / self._paper_limit_folders[route] / "settings.json"
+        if write:
+            host = self.headers.get("Host", "")
+            origin = self.headers.get("Origin")
+            if (self.headers.get_content_type() != "application/json"
+                    or self.headers.get("X-EdgePulse-Control") != "paper-limit"
+                    or not ipaddress.ip_address(self.client_address[0]).is_loopback
+                    or urllib.parse.urlsplit("http://" + host).hostname not in {"127.0.0.1", "localhost", "::1"}
+                    or (origin and origin not in {"http://" + host, "https://" + host})):
+                return self._send_error_json(HTTPStatus.FORBIDDEN, "请在本机面板保存模拟额度", include_body)
+            try:
+                value = parse_paper_limit(self._read_json_body().get("limit_usd"))
+            except ValueError as exc:
+                return self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc), include_body)
+        try:
+            if write:
+                write_paper_limit(path, value)
+            else:
+                value = read_paper_limit(path)
+        except (OSError, ValueError):
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "暂时无法读写该模拟策略的额度配置", include_body)
+        self._send_json({"limit_usd": float(value), "min_usd": float(MIN_LIMIT), "max_usd": float(MAX_LIMIT)}, include_body)
+
+    _paper_snapshot_files = {
+        "/api/split-r1": ("split-paper-public", "ARCSINE_SPLIT_PAPER_V1", ("copy", "split"), "双边拆仓"),
+        "/api/james-paper": ("james-paper-public", "JAMES_EVENT_PAPER_V1", ("exit", "hold"), "高概率事件"),
+    }
+
+    def _read_paper_snapshot(self, route, include_body=True):
+        folder, strategy, arms, label = self._paper_snapshot_files[route]
+        path = Path(self.server.bot.settings.db_path).parent / folder / "status.json"
         try:
             limit = 512 * 1024
             with path.open("rb") as stream:
                 body = stream.read(limit + 1)
             if len(body) > limit:
-                raise ValueError("oversized split snapshot")
+                raise ValueError("oversized Paper snapshot")
             data = json.loads(body)
-            if (data["strategy_id"] != "ARCSINE_SPLIT_PAPER_V1" or data["mode"] != "PAPER_ONLY"
-                    or sorted(a["id"] for a in data["accounts"]) != ["copy", "split"]
+            if (data["strategy_id"] != strategy or data["mode"] != "PAPER_ONLY"
+                    or tuple(sorted(a["id"] for a in data["accounts"])) != arms
                     or not isinstance(data["health"], dict)):
-                raise ValueError("unexpected split snapshot")
+                raise ValueError("unexpected Paper snapshot")
             data["stale"] = not 0 <= time.time() - data["as_of"] <= 30
         except (KeyError, OSError, TypeError, ValueError):
-            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "暂时读不到双边拆仓模拟账本", include_body)
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, f"暂时读不到{label}模拟账本", include_body)
         self._send_json(data, include_body)
 
     def _kelly_observer_snapshot(self, include_body=True):
@@ -322,7 +358,7 @@ class Handler(BaseHTTPRequestHandler):
             age = time.time() - data["as_of"]
             data["stale"] = not 0 <= age <= 15
         except (OSError, TypeError, ValueError, KeyError):
-            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "暂时读不到 $5 观察组", include_body)
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "暂时读不到信号观察组", include_body)
         self._send_json(data, include_body)
 
     _public_paper_routes = {
@@ -345,8 +381,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._public_paper_snapshot(include_body=False)
         if path == "/api/kelly-r1/observer":
             return self._kelly_observer_snapshot(include_body=False)
-        if path == "/api/split-r1":
-            return self._split_paper_snapshot(include_body=False)
+        if path in self._paper_limit_folders:
+            return self._paper_limit(path, include_body=False)
+        if path in self._paper_snapshot_files:
+            return self._read_paper_snapshot(path, include_body=False)
         if path == "/api/first-strong-paper":
             return self._first_strong_snapshot(include_body=False)
         if path == "/strategy-review.html":
@@ -454,8 +492,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._public_paper_snapshot()
         if path == "/api/kelly-r1/observer":
             return self._kelly_observer_snapshot()
-        if path == "/api/split-r1":
-            return self._split_paper_snapshot()
+        if path in self._paper_limit_folders:
+            return self._paper_limit(path)
+        if path in self._paper_snapshot_files:
+            return self._read_paper_snapshot(path)
         if path == "/api/tail-r1/live":
             try:
                 runner = self._managed_live_runner()
@@ -739,6 +779,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+        if self.path in self._paper_limit_folders:
+            return self._paper_limit(self.path, write=True)
         if self.path == "/api/tick":
             self.server.bot.tick()
             self._send_json(self.server.bot.snapshot())

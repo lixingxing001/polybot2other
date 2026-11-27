@@ -1,0 +1,9 @@
+.paper-limit-form { padding: 12px 16px; border-top: 1px solid var(--line); font-size: 13px; }
+.paper-limit-form label { display: block; font-weight: 600; margin-bottom: 7px; }
+.paper-limit-fields { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.paper-limit-fields input { width: 104px; min-height: 36px; padding: 5px 9px; border-radius: 5px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font-size: 15px; font-variant-numeric: tabular-nums; }
+.paper-limit-form p, .paper-limit-current { color: var(--muted); }
+.paper-limit-form p { margin: 7px 0 0; }
+.paper-limit-feedback:empty { display: none; }
+.paper-limit-feedback[data-ok="true"] { color: var(--green); }
+.paper-limit-feedback[data-ok="false"] { color: var(--amber); }

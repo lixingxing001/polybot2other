@@ -1,7 +1,7 @@
 (() => {
   const arms = {
-    split: {name: "双边拆分挂卖", rule: "开盘前用 $5 拆出涨、跌各 5 份，各挂 80¢ 卖出。排在前面的卖单消化后才计成交，剩余份额等官方结算。"},
-    copy: {name: "钱包卖出跟随", rule: "arcsine-barrister 公开卖出涨，就尝试买跌；卖出跌，就尝试买涨。每个市场最多买一次，含费上限 $5。"},
+    split: {name: "双边拆分挂卖", rule: "开盘前按本场额度拆出等量涨、跌份额，各挂 80¢ 卖出。排在前面的卖单消化后才计成交，剩余份额等官方结算。"},
+    copy: {name: "钱包卖出跟随", rule: "arcsine-barrister 公开卖出涨，就尝试买跌；卖出跌，就尝试买涨。每个市场最多买一次，含费支出受本场额度限制。"},
   };
   const actionNames = {
     SPLIT: "拆分", POST: "挂出卖单", SIGNAL: "收到公开卖出", BUY: "模拟买入",
@@ -27,6 +27,7 @@
   let timer = null;
   let pending = null;
   let lastData = null;
+  const limitControl = window.PaperLimit?.mount("split", () => selected);
 
   function el(tag, text, className) {
     const node = document.createElement(tag);
@@ -171,8 +172,8 @@
         a.id === "split" ? "跳过拆分 " + number(a.skipped) + " 场 · 拆后整场未卖出 " + number(a.unfilled_events) + " 场"
           : "纳入 " + number(a.signals) + " 笔卖出信号 · 跳过 " + number(a.skipped) + " 笔",
       ], "等待读取两个账户的结算统计。");
-    table("settlements", ["结算时间（北京）", "模拟账户", "市场（北京）", "模拟成交笔数", "手续费", "整场净盈亏"],
-      data.settlements || [], r => [time(r.settled_ms), armName(r.arm), market(r.slug), number(r.fills),
+    table("settlements", ["结算时间（北京）", "模拟账户", "市场（北京）", "本场额度", "模拟成交笔数", "手续费", "整场净盈亏"],
+      data.settlements || [], r => [time(r.settled_ms), armName(r.arm), market(r.slug), money(r.budget_usd), number(r.fills),
         money(r.fees, false, 4), pnl(r.pnl)], Array.isArray(data.settlements) ? "尚无整场结算记录。" : "等待读取逐场结算明细。");
   }
 
@@ -190,8 +191,8 @@
     health(data);
     accountCards(data.accounts);
     research(data);
-    table("positions", ["模拟账户", "市场（北京）", "方向", "份额", "持仓成本", "买一", "持仓估值", "浮动盈亏"],
-      data.positions, r => [armName(r.arm), market(r.slug), direction(r.outcome), number(r.shares),
+    table("positions", ["模拟账户", "市场（北京）", "本场额度", "方向", "份额", "持仓成本", "买一", "持仓估值", "浮动盈亏"],
+      data.positions, r => [armName(r.arm), market(r.slug), money(r.budget_usd), direction(r.outcome), number(r.shares),
         money(r.basis), price(r.bid), money(r.value), pnl(r.unrealized)], "两个模拟账户当前都没有持仓。");
     const recent = [...data.recent].sort((a, b) => b.at_ms - a.at_ms);
     copyCosts(data.copy_entries || recent.filter(r => r.arm === "copy" && r.action === "BUY"));
@@ -200,14 +201,15 @@
         time(r.at_ms), armName(r.arm), market(r.slug), actionNames[r.action], direction(r.side), price(r.price),
         number(r.shares), money(r.amount), money(r.fee, false, 4), detail(r),
       ], "最近记录中暂无模拟成交或官方结算。");
-    table("decisions", ["记录时间（北京）", "模拟账户", "市场（北京）", "动作", "方向", "价格", "前方排队份额", "决定与依据"],
-      recent.filter(r => !fills.has(r.action)), r => [time(r.at_ms), armName(r.arm), market(r.slug),
+    table("decisions", ["记录时间（北京）", "模拟账户", "市场（北京）", "本场额度", "动作", "方向", "价格", "前方排队份额", "决定与依据"],
+      recent.filter(r => !fills.has(r.action)), r => [time(r.at_ms), armName(r.arm), market(r.slug), money(r.budget_usd),
         actionNames[r.action] || r.action || "—", direction(r.side), price(r.price), number(r.queue), detail(r)],
       "最近记录中暂无判断或挂单。");
   }
 
   async function poll() {
     if (!selected || document.hidden || pending) return;
+    limitControl?.refresh();
     const request = new AbortController();
     pending = request;
     const timeout = setTimeout(() => request.abort(), 4500);
@@ -235,10 +237,13 @@
     clearTimeout(timer);
     if (selected && !document.hidden) {
       poll();
-    } else if (pending) {
-      const request = pending;
-      pending = null;
-      request.abort();
+    } else {
+      limitControl?.hide();
+      if (pending) {
+        const request = pending;
+        pending = null;
+        request.abort();
+      }
     }
   }
   window.SplitPaper = {setVisible(value) {

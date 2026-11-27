@@ -1,0 +1,55 @@
+name: edgepulse-kelly-paper
+services:
+  kelly-paper:
+    build:
+      context: ../..
+      dockerfile: deploy/kelly-paper/Dockerfile
+    image: edgepulse:kelly-paper-v1
+    container_name: edgepulse-kelly-paper
+    network_mode: host
+    user: "10001:10001"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 0.50
+    mem_limit: 384m
+    pids_limit: 128
+    stop_grace_period: 55s
+    environment:
+      POLYBOT2OTHER_ENV_FILE: /dev/null
+      POLYBOT2OTHER_LIVE_TRADING_RUNTIME_ENABLED: "false"
+      POLYBOT2OTHER_MANAGED_LIVE_ENABLED: "false"
+    volumes:
+      - type: bind
+        source: ${KELLY_CONFIG_PATH:-./kelly.json}
+        target: /config/kelly.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${KELLY_DATA_DIR:-/opt/edgepulse/kelly-r1/data}
+        target: /kelly-data
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${KELLY_SETTINGS_DIR:-/opt/edgepulse/data/kelly-observer-public}
+        target: /paper-settings
+        read_only: true
+        bind: {create_host_path: false}
+      # A projected market-only directory, never the full production data directory.
+      - type: bind
+        source: ${KELLY_MARKET_SOURCE:-/opt/edgepulse/first-strong-paper/projected-market}
+        target: /source
+        read_only: true
+        bind: {create_host_path: false}
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8799/health',timeout=6); d=json.load(r); assert d['ok'] and d['mode']=='PAPER_ONLY' and d['strategy_id']=='KELLY_R1_PAPER_V1'"]
+      interval: 20s
+      timeout: 8s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: 5m, max-file: "2"}

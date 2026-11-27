@@ -9,10 +9,12 @@ from decimal import Decimal
 
 from .copy_ledger import LOT, affordable
 from .copy_market import fee_for
+from .split_settings import DEFAULT_LIMIT, parse_paper_limit
 from .tail_market import SCALE, cost, units
 
 INITIAL = 100 * SCALE
-STAKE = 5 * SCALE
+DEFAULT_BUDGET = int(DEFAULT_LIMIT * SCALE)
+LEGACY_BUDGET = 5 * SCALE
 LIMIT = 800_000
 BOOK_AGE_MS = 3_000
 SIGNAL_AGE_MS = 30_000
@@ -25,6 +27,7 @@ INSERT OR IGNORE INTO accounts VALUES('split',100000000),('copy',100000000);
 CREATE TABLE IF NOT EXISTS markets(
  slug TEXT PRIMARY KEY,cond TEXT NOT NULL UNIQUE,start INTEGER NOT NULL,end INTEGER NOT NULL,
  up TEXT NOT NULL,down TEXT NOT NULL,winner TEXT);
+CREATE TABLE IF NOT EXISTS market_budgets(slug TEXT PRIMARY KEY,amount INTEGER NOT NULL CHECK(amount>0));
 CREATE TABLE IF NOT EXISTS holdings(
  arm TEXT,slug TEXT,side TEXT,qty INTEGER NOT NULL CHECK(qty>=0),basis INTEGER NOT NULL CHECK(basis>=0),
  PRIMARY KEY(arm,slug,side));
@@ -150,6 +153,17 @@ class SplitLedger:
                 "INSERT OR IGNORE INTO meta VALUES('started',?)", (str(self.boot),)
             )
 
+            self.db.execute(
+                "INSERT OR IGNORE INTO meta VALUES('paper_limit_micros',?)",
+                (str(DEFAULT_BUDGET),),
+            )
+            # Previous versions assigned $5 to every market, even if its first scan could not enter.
+            self.db.execute(
+                """INSERT OR IGNORE INTO market_budgets(slug,amount)
+                               SELECT slug,? FROM markets""",
+                (LEGACY_BUDGET,),
+            )
+
             if self.db.execute(
                 "INSERT OR IGNORE INTO meta VALUES('event_results_v1','1')"
             ).rowcount:
@@ -160,6 +174,15 @@ class SplitLedger:
 
     def close(self):
         self.db.close()
+
+    def set_paper_limit(self, value):
+        amount = parse_paper_limit(value)
+        with self.db:
+            amount_text = str(int(amount * SCALE))
+            self.db.execute(
+                """UPDATE meta SET v=? WHERE k='paper_limit_micros' AND v!=?""",
+                (amount_text, amount_text),
+            )
 
     def set_health(self, value):
         with self.db:
@@ -201,7 +224,7 @@ class SplitLedger:
             "INSERT OR IGNORE INTO seen VALUES(?,?,?)", (slug, kind, key)
         ).rowcount
 
-    def _split(self, market, books, tape_available, now):
+    def _split(self, market, books, tape_available, now, stake):
         slug = market["slug"]
         if now >= market["start"] * 1000:
             return
@@ -213,14 +236,14 @@ class SplitLedger:
             reason = "公开主动成交记录未就绪"
         elif not all(books.values()):
             reason = "未取得两边新鲜且有效的双边盘口"
-        elif any(book["minimum"] > STAKE for book in books.values()):
-            reason = "拆出的5份低于盘口最低挂单份额"
+        elif any(book["minimum"] > stake for book in books.values()):
+            reason = "本期预算拆出的份额低于盘口最低挂单份额"
         elif any(LIMIT % book["tick"] for book in books.values()):
             reason = "80美分与市场报价步长不符"
         elif any(book["bids"][0][0] >= LIMIT for book in books.values()):
             reason = "买一已到80美分，无法以该价挂出只做市卖单"
-        elif self._cash("split") < STAKE:
-            reason = "可用模拟现金不足5美元"
+        elif self._cash("split") < stake:
+            reason = "可用模拟现金不足本期拆仓金额"
         else:
             reason = None
         if reason:
@@ -229,25 +252,25 @@ class SplitLedger:
             )
             return
         self.db.execute("DELETE FROM waiting WHERE slug=?", (slug,))
-        self._money("split", -STAKE)
+        self._money("split", -stake)
         self._log(
             "split",
             slug,
             now,
             "SPLIT",
             "开盘前拆出等量涨跌份额",
-            qty=STAKE,
-            gross=STAKE,
+            qty=stake,
+            gross=stake,
         )
         for side, book in books.items():
             ahead = _queue(book)
             self.db.execute(
                 "INSERT INTO holdings VALUES('split',?,?,?,?)",
-                (slug, side, STAKE, STAKE // 2),
+                (slug, side, stake, stake // 2),
             )
             self.db.execute(
                 "INSERT INTO orders VALUES(?,?,?,?,?,?)",
-                (slug, side, STAKE, ahead, now, now),
+                (slug, side, stake, ahead, now, now),
             )
             self._log(
                 "split",
@@ -257,7 +280,7 @@ class SplitLedger:
                 "按限价排队卖出",
                 side=side,
                 px=LIMIT,
-                qty=STAKE,
+                qty=stake,
                 queue=ahead,
             )
 
@@ -353,7 +376,7 @@ class SplitLedger:
                 (remaining, ahead, after_ms, now, slug, side),
             )
 
-    def _copy(self, market, books, leader, now):
+    def _copy(self, market, books, leader, now, stake):
         slug = market["slug"]
         # The first executable signal uses this market's one $5 allocation. No adding later.
         if self.db.execute(
@@ -409,7 +432,7 @@ class SplitLedger:
             else:
                 ceiling = min(SCALE, SCALE - signal["px"] + 10_000)
                 fills = _copy_fills(
-                    book, min(STAKE, self._cash("copy")), signal["qty"], ceiling
+                    book, min(stake, self._cash("copy")), signal["qty"], ceiling
                 )
                 shares, gross, fee = (sum(row[i] for row in fills) for i in range(3))
                 # An IOC buy must clear the exchange minimum notional and the book's lot minimum.
@@ -487,6 +510,14 @@ class SplitLedger:
                 raise ValueError("市场标识发生冲突")
             if row["winner"] is not None:
                 return
+            self.db.execute(
+                """INSERT OR IGNORE INTO market_budgets SELECT ?,CAST(v AS INTEGER)
+                               FROM meta WHERE k='paper_limit_micros'""",
+                (slug,),
+            )
+            stake = self.db.execute(
+                "SELECT amount FROM market_budgets WHERE slug=?", (slug,)
+            ).fetchone()[0]
             for side, book in normalized.items():
                 self.db.execute(
                     """INSERT INTO marks VALUES(?,?,?,?) ON CONFLICT(slug,side) DO UPDATE
@@ -510,7 +541,7 @@ class SplitLedger:
                     "开盘前未能拆仓，最后一次检查：" + missed["reason"],
                 )
                 self.db.execute("DELETE FROM waiting WHERE slug=?", (missed["slug"],))
-            self._split(market, normalized, tape is not None, now_ms)
+            self._split(market, normalized, tape is not None, now_ms, stake)
             self._maker(
                 market,
                 normalized,
@@ -519,7 +550,7 @@ class SplitLedger:
                 else None,
                 now_ms,
             )
-            self._copy(market, normalized, sorted(leader or [], key=_at), now_ms)
+            self._copy(market, normalized, sorted(leader or [], key=_at), now_ms, stake)
             for signal in self.db.execute(
                 """
                 SELECT p.* FROM pending p JOIN markets m USING(slug) WHERE m.end*1000<=?
@@ -606,8 +637,8 @@ class SplitLedger:
 
     def _snapshot(self, now):
         positions, accounts = [], []
-        for h in self.db.execute("""SELECT h.*,m.winner,m.end,k.bid,k.source_ms,o.remaining FROM holdings h
-                JOIN markets m USING(slug) LEFT JOIN marks k USING(slug,side) LEFT JOIN orders o
+        for h in self.db.execute("""SELECT h.*,m.winner,m.end,b.amount AS budget,k.bid,k.source_ms,o.remaining FROM holdings h
+                JOIN markets m USING(slug) JOIN market_budgets b USING(slug) LEFT JOIN marks k USING(slug,side) LEFT JOIN orders o
                 ON h.arm='split' AND o.slug=h.slug AND o.side=h.side WHERE h.qty>0"""):
             bid = (
                 h["bid"]
@@ -624,6 +655,7 @@ class SplitLedger:
                     "arm": h["arm"],
                     "slug": h["slug"],
                     "outcome": h["side"],
+                    "budget_usd": h["budget"] / SCALE,
                     "shares": h["qty"] / SCALE,
                     "basis": h["basis"] / SCALE,
                     "bid": bid / SCALE if bid is not None else None,
@@ -685,12 +717,14 @@ class SplitLedger:
         settlements = [
             {**dict(r), "pnl": r["pnl"] / SCALE, "fees": r["fees"] / SCALE}
             for r in self.db.execute(
-                "SELECT * FROM results ORDER BY settled_ms DESC,slug DESC,arm LIMIT 100"
+                """SELECT r.*,b.amount/1000000.0 AS budget_usd FROM results r JOIN market_budgets b USING(slug)
+                   ORDER BY settled_ms DESC,slug DESC,arm LIMIT 100"""
             )
         ]
         meta = dict(self.db.execute("SELECT k,v FROM meta"))
         return {
             "started_ms": int(meta["started"]),
+            "settings": {"limit_usd": int(meta["paper_limit_micros"]) / SCALE},
             "health": json.loads(meta.get("health", "{}")),
             "accounts": accounts,
             "positions": positions,
@@ -703,14 +737,15 @@ class SplitLedger:
     def _recent(self, copy_only=False):
         recent = []
         selection = "WHERE l.arm='copy' AND l.action='BUY'" if copy_only else ""
-        for r in self.db.execute(f"""SELECT l.*,m.start,m.end,x.at_ms AS wallet_ms,x.observed_ms,x.leader_px
-                FROM log l JOIN markets m USING(slug) LEFT JOIN copy_evidence x
+        for r in self.db.execute(f"""SELECT l.*,m.start,m.end,b.amount AS budget,x.at_ms AS wallet_ms,x.observed_ms,x.leader_px
+                FROM log l JOIN markets m USING(slug) JOIN market_budgets b USING(slug) LEFT JOIN copy_evidence x
                 ON l.slug=x.slug AND l.key=x.key AND l.action='BUY'
                                    {selection} ORDER BY l.at_ms DESC,l.id DESC LIMIT 100"""):
             recent.append(
                 {
                     "slug": r["slug"],
                     "start": r["start"],
+                    "budget_usd": r["budget"] / SCALE,
                     "end": r["end"],
                     "arm": r["arm"],
                     "at_ms": r["at_ms"],

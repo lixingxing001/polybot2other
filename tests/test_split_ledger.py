@@ -19,6 +19,9 @@ M = {
 @pytest.fixture
 def ledger(tmp_path):
     with closing(SplitLedger(tmp_path / "split.sqlite", start_ms=BOOT)) as obj:
+        obj.set_paper_limit(
+            5
+        )  # The original $5 cohort exercises legacy execution behaviour.
         yield obj
 
 

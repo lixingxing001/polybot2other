@@ -490,6 +490,9 @@ class MainR1Execution(PaperExecution):
         self._audit(frame, "SUBMITTED", order_id=ident, **details)
         return ident
 
+    def _order_budget_limit(self, terms):
+        return 5.
+
     def _queue(self, market, signal, action, terms, revision, delay, trade_id=None, exit_reason=None):
         if action != "BUY" or not terms.get("r1_plan") or not terms.get("r1_frame"):
             raise ValueError("MAIN-R1 只接受完整同帧检查后的模拟买单")
@@ -497,7 +500,7 @@ class MainR1Execution(PaperExecution):
         if now >= market.ends_at-self.base_settings.min_time_left_seconds or now-terms["r1_observed_at"] > 3:
             raise ValueError("提交前行情或时窗已过期")
         amount = terms["amount"]
-        if not 0 < amount <= 5:
+        if not 0 < amount <= self._order_budget_limit(terms):
             raise ValueError("单笔预算超出研究上限")
         payload = {**terms, "action": "BUY", "market": asdict(market), "round_id": market.round_id,
                    "token": market.up_token if signal.side == "Up" else market.down_token,
@@ -783,7 +786,7 @@ class MainR1Execution(PaperExecution):
                     or row["round_id"] != order["round_id"] or row["execution_mode"] != "PAPER"
                     or row["external_order_id"] or row["trade_id"] is not None
                     or any(row[k] != 0 for k in ("filled_shares","notional","fee","cash_spent"))
-                    or not 0 < row["remaining_cash"] == row["reserved_cash"] == row["requested_cash"] == order["amount"] <= 5
+                    or not 0 < row["remaining_cash"] == row["reserved_cash"] == row["requested_cash"] == order["amount"] <= self._order_budget_limit(order)
                     or db.execute("SELECT 1 FROM trades WHERE round_id=?", (row["round_id"],)).fetchone()):
                 return False
             saved = json.loads(row["payload"])

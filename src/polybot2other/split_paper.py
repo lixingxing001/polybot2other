@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 
 from .split_feed import SplitFeed, clock_ms
 from .split_ledger import BOOK_AGE_MS, SplitLedger
+from .split_settings import read_paper_limit
 
 STRATEGY = "ARCSINE_SPLIT_PAPER_V1"
 POLL_SECONDS = 3
@@ -38,10 +39,11 @@ def publish(path, data):
 
 
 class SplitWorker:
-    def __init__(self, ledger, feed, *, started_ms=None):
+    def __init__(self, ledger, feed, *, started_ms=None, settings_path=None):
         self.ledger = ledger
         self.feed = feed
         self.started_ms = clock_ms() if started_ms is None else started_ms
+        self.settings_path = settings_path
         self.catalog = {}
         self.source_health = {}
         self.next_settlement = {}
@@ -91,6 +93,12 @@ class SplitWorker:
     def step(self):
         now_ms = clock_ms()
         now = now_ms // 1000
+        errors = []
+        if self.settings_path is not None:
+            try:
+                self.ledger.set_paper_limit(read_paper_limit(self.settings_path))
+            except (OSError, ValueError, ArithmeticError) as exc:
+                errors.append(f"模拟预算设置无效，沿用最近有效预算 · {message(exc)}")
         current = now // 300 * 300
         slots = (current, current + 300)
         self.catalog = {s: v for s, v in self.catalog.items() if s in slots}
@@ -102,7 +110,6 @@ class SplitWorker:
                           key=lambda s: (self.next_settlement.get(s, 0), pending[s]["end"]))
         for slug in eligible[:2]:
             jobs[self.scans.submit(self.feed.resolve, pending[slug])] = "settle", slug
-        errors = []
         for job in as_completed(jobs):
             kind, key = jobs[job]
             if kind == "settle":
@@ -167,7 +174,7 @@ def main():
     with (args.data_dir / "worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         ledger = SplitLedger(args.data_dir / "split-paper.sqlite3")
-        worker = SplitWorker(ledger, SplitFeed())
+        worker = SplitWorker(ledger, SplitFeed(), settings_path=args.status_file.parent / "settings.json")
         try:
             while not stop.is_set():
                 tick = time.monotonic()

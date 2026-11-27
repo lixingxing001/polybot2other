@@ -1,4 +1,4 @@
-"""Forward-only $5 Paper observation of the frozen Kelly campaign's raw opportunities."""
+"""Forward-only fixed-budget Paper observation of the frozen Kelly campaign's raw opportunities."""
 from __future__ import annotations
 
 import argparse
@@ -21,13 +21,14 @@ from .kelly_observer_quotes import ObserverQuotes
 from .main_r1_execution import _fee_safe_ceiling
 from .managed_live_book import fresh_book
 from .models import MarketRound
+from .split_settings import DEFAULT_LIMIT, parse_paper_limit, read_paper_limit
 from .paper_execution import ExecutionPolicy, buy_terms, checked_info, sweep_book
 
 STRATEGY = "KELLY_RAW_FIXED_5_PAPER_V1"
 SOURCE = "KELLY_R1_PAPER_V1"
 IDENTITY = "KELLY_INDEPENDENT_PROBABILITY_PAPER_V1"
 INITIAL = 1000
-STAKE = 5
+LEGACY_STAKE = 5
 MICRO = 1_000_000
 POLICY = ExecutionPolicy()
 MAX_SIGNAL_AGE = 3.0
@@ -56,8 +57,10 @@ def source_connection(path):
 
 
 class Observer:
-    def __init__(self, db, source, campaign, exchange, clock=time.time):
+    def __init__(self, db, source, campaign, exchange, clock=time.time, *, settings_path=None):
         self.db, self.source, self.exchange, self.clock = db, source, exchange, clock
+        self.settings_path = settings_path
+        self.settings_error = None
         self.config = campaign["config"]
         self.campaign = campaign["config_id"]
         if self.config["strategy_id"] != SOURCE or self.config["mode"] != "PAPER_ONLY":
@@ -76,6 +79,10 @@ class Observer:
                 fees INTEGER NOT NULL DEFAULT 0, quantity INTEGER NOT NULL DEFAULT 0,
                 outcome TEXT, settled REAL, payout INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS observations_state ON observations(state,decision_at);
+            CREATE TABLE IF NOT EXISTS observer_settings (
+                id INTEGER PRIMARY KEY CHECK(id=1),limit_micros INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS observer_budgets (
+                round_id TEXT PRIMARY KEY,budget_micros INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS quote_watch (
                 round_id TEXT PRIMARY KEY, detected_at REAL NOT NULL, checked_at REAL,
                 checks INTEGER NOT NULL DEFAULT 0, first_ask REAL, last_ask REAL,
@@ -93,8 +100,31 @@ class Observer:
         if (run["strategy"], run["source_id"], run["source_start"]) != (
                 STRATEGY, self.campaign, campaign["start_at"]):
             raise ValueError("观察组账本已绑定其他实验")
+        with db:
+            db.execute("INSERT OR IGNORE INTO observer_settings VALUES(1,?)", (int(DEFAULT_LIMIT*MICRO),))
+            self.limit_micros = db.execute("SELECT limit_micros FROM observer_settings WHERE id=1").fetchone()[0]
+            # Recover the amount actually submitted, or the old $5 rule for unsubmitted historical signals.
+            db.execute("""INSERT OR IGNORE INTO observer_budgets SELECT round_id,coalesce(
+                cast(round(json_extract(terms,'$.amount')*1000000) AS INTEGER),?) FROM observations""",
+                (LEGACY_STAKE*MICRO,))
         self.start = run["start_at"]
         self.source_read_at = None
+
+    def set_paper_limit(self, value):
+        micros = int(parse_paper_limit(value)*MICRO)
+        if micros != self.limit_micros:
+            with self.db:
+                self.db.execute("UPDATE observer_settings SET limit_micros=? WHERE id=1", (micros,))
+            self.limit_micros = micros
+
+    def refresh_limit(self):
+        if self.settings_path is None:
+            return
+        try:
+            self.set_paper_limit(read_paper_limit(self.settings_path))
+            self.settings_error = None
+        except (ValueError,OSError,ArithmeticError):
+            self.settings_error = "模拟额度读取失败，沿用最近有效设置"
 
     def capture(self):
         cursor = self.db.execute("SELECT cursor FROM run").fetchone()[0]
@@ -113,6 +143,8 @@ class Observer:
                         tuple(row[k] for k in ("round_id", "decision_at", "ends_at", "side",
                                                "snapshot_id", "provenance_json")))
                     if inserted.rowcount:
+                        self.db.execute("INSERT INTO observer_budgets VALUES(?,?)",
+                                        (row["round_id"], self.limit_micros))
                         self.db.execute("INSERT INTO quote_watch(round_id,detected_at) VALUES(?,?)",
                                         (row["round_id"], self.source_read_at))
             self.db.execute("UPDATE run SET cursor=? WHERE id=1", (rows[-1]["seq"],))
@@ -127,8 +159,10 @@ class Observer:
                    count(*) FILTER(WHERE state='SKIPPED') skipped,
                    coalesce(sum(payout-cost) FILTER(WHERE state='SETTLED'),0) pnl,
                    coalesce(sum(cost) FILTER(WHERE state='OPEN'),0) open_cost,
-                   coalesce(sum(fees),0) fees
-            FROM observations""").fetchone()
+                   coalesce(sum(fees),0) fees,
+                   coalesce(sum(coalesce(cast(round(json_extract(terms,'$.amount')*1000000) AS INTEGER),
+                                         budget_micros)) FILTER(WHERE state='PENDING'),0) reserved
+            FROM observations LEFT JOIN observer_budgets USING(round_id)""").fetchone()
         data = dict(sums)
         repeats = self.db.execute("SELECT count(*) FROM observer_orders WHERE number=2").fetchone()[0]
         # First attempts that definitely bought zero can also be waiting for a fresh retry.
@@ -136,9 +170,9 @@ class Observer:
         data["attempts"] += repeats
         data["reorders"] = repeats
         data["unfilled"] += repeats + retrying
-        for name in ("pnl", "fees", "open_cost"):
+        for name in ("pnl", "fees", "open_cost", "reserved"):
             data[name] /= MICRO
-        data["available"] = round(INITIAL + data["pnl"] - data["open_cost"] - STAKE * data["pending"], 6)
+        data["available"] = round(INITIAL + data["pnl"] - data["open_cost"] - data["reserved"], 6)
         return data
 
     def finish(self, row, state, reason):
@@ -189,8 +223,13 @@ class Observer:
             return self.expire(row, watch, now)
         if watch and watch["checked_at"] is not None and now - watch["checked_at"] < RECHECK_INTERVAL:
             return
-        if self.summary()["available"] < STAKE:
-            return self.end_watch(row, "模拟账户可用资金不足 $5")
+        if row["terms"] is not None:
+            amount = json.loads(row["terms"])["amount"]
+        else:
+            amount = self.db.execute("SELECT budget_micros FROM observer_budgets WHERE round_id=?",
+                                     (row["round_id"],)).fetchone()[0] / MICRO
+        if self.summary()["available"] < amount:
+            return self.end_watch(row, f"模拟账户可用资金不足 ${amount:g}")
         with self.db:
             self.db.execute("UPDATE quote_watch SET checked_at=? WHERE round_id=?", (now, row["round_id"]))
         try:
@@ -223,7 +262,7 @@ class Observer:
                 return
             issue = None
             try:
-                terms = buy_terms(STAKE, limit, info, book)
+                terms = buy_terms(amount, limit, info, book)
                 quote = sweep_book(book, "BUY", terms["limit"], info, notional_budget=terms["notional_budget"])
                 if not quote["full"] or not quote["shares"] or score - quote["cash"] / quote["shares"] + 1e-12 < edge:
                     issue = "当前卖盘无法按原信号的含费限价买足"
@@ -273,7 +312,7 @@ class Observer:
             fill = sweep_book(book, "BUY", terms["limit"], terms["info"],
                               notional_budget=terms["notional_budget"], fraction=POLICY.depth_fraction)
             cost, fees, qty = (round(fill[k] * MICRO) for k in ("cash", "fee", "shares"))
-            if not (0 <= fees <= cost <= STAKE * MICRO) or (qty > 0 and cost <= 0):
+            if not (0 <= fees <= cost <= round(terms["amount"] * MICRO)) or (qty > 0 and cost <= 0):
                 return self.finish(row, "NO_EVIDENCE", "成交费用与预算无法核对")
             evidence = encode(self.book_evidence(book))
         except EXPECTED_ERRORS:
@@ -321,6 +360,7 @@ class Observer:
                     (label["outcome"], when, payout, row["round_id"]))
 
     def step(self):
+        self.refresh_limit()
         for row in self.db.execute("SELECT * FROM observations WHERE state='PENDING' ORDER BY due").fetchall():
             self.match(row)
         self.capture()
@@ -334,9 +374,10 @@ class Observer:
         for row in self.db.execute("""SELECT o.round_id,side,decision_at,state,reason,cost,fees,quantity,
             payout,settled,outcome,detected_at,checks,first_ask,last_ask,
             coalesce(price_cap,json_extract(terms,'$.limit')) price_cap,origin,submitted,
+            b.budget_micros/1000000.0 AS limit_usd,
             json_extract(arrival_book,'$.best_ask') arrival_ask,
             json_extract(arrival_book,'$.received_ms') / 1000.0 - submitted arrival_seconds
-            FROM observations o LEFT JOIN quote_watch USING(round_id)
+            FROM observations o LEFT JOIN quote_watch USING(round_id) LEFT JOIN observer_budgets b USING(round_id)
             ORDER BY decision_at DESC,o.round_id DESC LIMIT 30"""):
             details = dict(row)
             for k in ("cost", "fees", "quantity", "payout"):
@@ -350,7 +391,8 @@ class Observer:
             latest.append(details)
         return {"strategy_id": STRATEGY, "mode": "PAPER_ONLY", "source_id": self.campaign,
                 "start_at": self.start, "as_of": self.clock(), "source_read_at": self.source_read_at,
-                "initial": INITIAL, "stake": STAKE, "error": error, "summary": self.summary(), "recent": latest,
+                "initial": INITIAL, "stake": self.limit_micros / MICRO, "error": error or self.settings_error,
+                "settings": {"limit_usd": self.limit_micros / MICRO}, "summary": self.summary(), "recent": latest,
                 "execution_version": EXECUTION_VERSION}
 
 
@@ -388,7 +430,7 @@ def main():
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=2, thread_name_prefix="observer-quotes"))
         quotes = ObserverQuotes(exchange, feed, pool)
         feed.start()
-        observer = Observer(db, source, campaign, quotes)
+        observer = Observer(db, source, campaign, quotes, settings_path=args.public / "settings.json")
         next_export = 0
         while not stop.is_set():
             error = None

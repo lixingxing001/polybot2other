@@ -78,7 +78,7 @@ def test_forward_execution_fee_settlement_restart(case, won, partial):
     add(writer)
     observer.step()
     assert observer.summary()["signals"] == observer.summary()["attempts"] == 1
-    assert observer.summary()["available"] == 995
+    assert observer.summary()["available"] == 990
     observer.step()
     assert len(exchange.calls) == 1
     clock[0] += 1.25
@@ -89,7 +89,7 @@ def test_forward_execution_fee_settlement_restart(case, won, partial):
     row = reopened.db.execute("SELECT * FROM observations").fetchone()
     fill = json.loads(row["fill"])
     assert fill["full"] is not partial
-    assert row["state"] == "OPEN" and row["cost"] <= 5_000_000 and row["fees"] > 0
+    assert row["state"] == "OPEN" and row["cost"] <= 10_000_000 and row["fees"] > 0
     if partial:
         assert row["quantity"] == 2_000_000
     assert row["cost"] == round((fill["notional"]+fill["fee"])*1e6)
@@ -211,7 +211,7 @@ def test_zero_fill_retry_requires_new_quote_own_arrival_and_budget(case):
     clock[0] += .3
     recovered.step()
     assert recovered.summary()["pending"] == recovered.summary()["reorders"] == 1
-    assert recovered.summary()["available"] == 995
+    assert recovered.summary()["available"] == 990
     clock[0] += .9
     recovered.step()
     assert recovered.summary()["fills"] == 0
@@ -341,7 +341,7 @@ def test_public_status_route_reads_atomic_ledger_and_flags_staleness(case, tmp_p
     handler._send_json = Mock()
     handler._send_error_json = Mock()
     handler._kelly_observer_snapshot(False)
-    handler._send_error_json.assert_called_once_with(HTTPStatus.SERVICE_UNAVAILABLE, "暂时读不到 $5 观察组", False)
+    handler._send_error_json.assert_called_once_with(HTTPStatus.SERVICE_UNAVAILABLE, "暂时读不到信号观察组", False)
     publish(folder, observer.snapshot())
     for age, stale in [(1,False), (16,True)]:
         monkeypatch.setattr("polybot2other.web.time.time", lambda: START+age)
@@ -350,3 +350,75 @@ def test_public_status_route_reads_atomic_ledger_and_flags_staleness(case, tmp_p
     publish(folder, {**observer.snapshot(), "mode":"LIVE"})
     handler._kelly_observer_snapshot()
     assert handler._send_error_json.call_count == 2
+
+
+def test_shared_limit_changes_only_new_observations_and_reserves_each_order(case, tmp_path):
+    observer, writer, clock, ex = case
+    settings = tmp_path / "settings.json"
+    observer.settings_path = settings
+    settings.write_text('{"limit_usd":5}')
+    add(writer, "legacy")
+    observer.step()
+    assert observer.summary()["reserved"] == 5
+    settings.write_text('{"limit_usd":14.25}')
+    clock[0] += .2
+    add(writer, "new", clock[0])
+    observer.step()
+    snap = observer.snapshot()
+    assert snap["stake"] == snap["settings"]["limit_usd"] == 14.25
+    assert {r["round_id"]:r["limit_usd"] for r in snap["recent"]} == {"legacy":5,"new":14.25}
+    assert snap["summary"]["reserved"] == 19.25
+    assert snap["summary"]["available"] == 980.75
+    # After restart and a bad settings file, the prior good configuration still applies.
+    settings.write_text('{"limit_usd":1000}')
+    resumed = Observer(observer.db, observer.source, RUN, ex, lambda:clock[0], settings_path=settings)
+    resumed.step()
+    assert resumed.snapshot()["stake"] == 14.25
+    assert resumed.summary()["reserved"] == 19.25 and "额度" in resumed.snapshot()["error"]
+    clock[0] += 1.2
+    resumed.step()
+    s = resumed.summary()
+    assert s["fills"] == 2 and s["reserved"] == 0
+    assert 18 < s["open_cost"] <= 19.25
+
+
+def test_recheck_uses_original_submitted_amount_after_setting_changes(case):
+    observer, writer, clock, ex = case
+    observer.set_paper_limit(5)
+    add(writer)
+    observer.step()
+    observer.set_paper_limit(25)
+    clock[0] += 1.1
+    ex.ask = .9
+    observer.step()
+    assert observer.summary()["reserved"] == 0
+    clock[0] += .3
+    ex.ask = .62
+    observer.step()
+    orders = observer.db.execute("SELECT terms FROM observer_orders ORDER BY number").fetchall()
+    assert [json.loads(r[0])["amount"] for r in orders] == [5,5]
+    assert observer.summary()["reserved"] == 5
+    clock[0] += 1.1
+    observer.step()
+    assert 0 < observer.summary()["open_cost"] <= 5
+    assert observer.summary()["reserved"] == 0
+    assert observer.snapshot()["stake"] == 25
+
+
+def test_upgrade_legacy_seen_and_pending_keep_five_dollar_budget(case):
+    observer, writer, clock, ex = case
+    observer.set_paper_limit(5)
+    add(writer, "pending")
+    observer.step()
+    add(writer, "seen")
+    observer.capture()
+    with observer.db:
+        # The old schema had observations and orders, but no configurable budget tables.
+        observer.db.execute("DROP TABLE observer_budgets")
+        observer.db.execute("DROP TABLE observer_settings")
+    resumed = Observer(observer.db, observer.source, RUN, ex, lambda:clock[0])
+    assert resumed.snapshot()["stake"] == 10
+    assert {r["limit_usd"] for r in resumed.snapshot()["recent"]} == {5}
+    assert resumed.summary()["reserved"] == 5
+    resumed.step()
+    assert resumed.summary()["reserved"] == 10

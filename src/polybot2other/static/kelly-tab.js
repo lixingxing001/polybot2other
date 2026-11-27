@@ -7,6 +7,7 @@
     "table thead tbody tr th td ul li details summary pre"
   ).split(" "));
   let active = false;
+  const limitControl = window.PaperLimit?.mount("kelly", () => active);
   let timer;
   let pending;
   let content;
@@ -22,10 +23,10 @@
     content = document.createElement("div");
     observer = document.createElement("section");
     observer.className = "panel observer";
-    observer.setAttribute("aria-label", "$5 信号观察组");
-    observer.innerHTML = `<div class="section-title"><h2>$5 信号观察组</h2>
+    observer.setAttribute("aria-label", "信号观察组");
+    observer.innerHTML = `<div class="section-title"><h2>信号观察组</h2>
       <span class="observer-status" role="status">正在读取观察记录</span></div>
-      <p class="muted">独立模拟资金 $1,000。每个市场首次出现合格原信号就尝试买入，单笔最多 $5（含费），买到后持有至官方结算。</p>
+      <p class="muted">独立模拟资金 $1,000。每个市场首次出现合格原信号就尝试买入，成交后持有至官方结算。<span class="observer-limit"></span></p>
       <div class="observer-metrics"></div><p class="caption observer-time"></p>
       <div class="table-scroll" tabindex="0" aria-label="最近信号与成交"><table>
       <thead><tr><th>信号时间（北京）</th><th>方向</th><th>处理结果</th><th>买入均价</th>
@@ -44,6 +45,8 @@
 
   function showObserver(data) {
     const s = data.summary;
+    observer.querySelector(".observer-limit").textContent = Number.isFinite(data.stake)
+      ? " 当前单笔含费上限 " + money(data.stake) + "。" : "";
     const status = observer.querySelector(".observer-status");
     status.textContent = data.stale ? "更新中断 · 显示上次记录" :
       data.error || (s.pending ? "正在模拟买入" : s.positions ? "已持仓 · 等官方结算" : "正在监听新信号");
@@ -136,7 +139,7 @@
       if (pending !== request) return;
       if (typeof html !== "string" || !html) throw new Error("missing Kelly view");
       render(html);
-      connection.textContent = "只读连接正常 · 约每 5 秒刷新";
+      connection.textContent = "模拟盘已连接 · 约每 5 秒刷新";
       connection.dataset.stale = "false";
     } catch {
       if (pending !== request) return;
@@ -161,6 +164,7 @@
 
   async function refresh() {
     if (!active || document.hidden || pending) return;
+    limitControl?.refresh();
     const request = new AbortController();
     pending = request;
     const timeout = setTimeout(() => request.abort(), 8000);
@@ -179,7 +183,7 @@
     if (active && !document.hidden) {
       if (!content) initView();
       refresh();
-    }
+    } else limitControl?.hide();
   }
   document.addEventListener("visibilitychange", syncVisibility);
   window.KellyPaper = {
