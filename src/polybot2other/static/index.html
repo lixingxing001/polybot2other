@@ -7,6 +7,7 @@
     <link rel="icon" type="image/svg+xml" href="/static/edgepulse.svg">
     <link rel="stylesheet" href="/static/styles.css?v=20261126-kelly">
     <link rel="stylesheet" href="/static/tsamam-copy.css?v=2">
+    <link rel="stylesheet" href="/static/split-tab.css?v=2">
     <link rel="stylesheet" href="/static/tail-r1.css?v=7">
     <link rel="stylesheet" href="/static/paper-growth.css?v=20261119-league">
   </head>
@@ -27,6 +28,7 @@
           <button id="nav-tail" class="app-nav-item" type="button" data-nav-page="tail">尾部策略</button>
           <button id="nav-copy" class="app-nav-item" type="button" data-nav-page="copy">跟单</button>
           <button id="nav-kelly" class="app-nav-item" type="button" data-nav-page="kelly">凯利策略</button>
+          <button id="nav-split" class="app-nav-item" type="button" data-nav-page="split">双边拆仓</button>
           <button id="nav-status" class="app-nav-item" type="button" data-nav-page="status">状态</button>
         </nav>
         <div class="top-actions" role="group" aria-label="运行状态与操作">
@@ -805,6 +807,41 @@
         <div id="kelly-content"></div>
       </section>
 
+      <section id="split-page" class="app-page is-hidden" data-page="split" aria-labelledby="nav-split" aria-hidden="true">
+        <section class="panel">
+          <div class="panel-head"><div><div class="eyebrow">BTC 5 分钟涨跌 · 独立模拟盘</div><h2>双边拆仓</h2></div>
+            <span id="split-status" role="status">正在读取模拟盘</span></div>
+          <p class="split-note" id="split-market">等待当前市场行情。</p>
+          <dl class="split-feed" id="split-feed"></dl>
+          <p class="split-note" id="split-health-detail" hidden></p>
+        </section>
+        <div id="split-accounts" class="split-accounts" aria-label="模拟账户对照"></div>
+        <section class="panel">
+          <div class="panel-head"><h2>逐场结算对照</h2></div>
+          <div id="split-research" class="split-scroll"><p class="split-empty">正在读取累计结果。</p></div>
+          <details class="split-history"><summary>最近各场结算明细</summary>
+            <div id="split-settlements" class="split-scroll"><p class="split-empty">正在读取逐场结算。</p></div>
+          </details>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>当前模拟持仓</h2></div>
+          <div id="split-positions" class="split-scroll"><p class="split-empty">正在读取持仓记录。</p></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>模拟成交与结算</h2></div>
+          <div id="split-fills" class="split-scroll"><p class="split-empty">正在读取成交依据。</p></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>钱包跟随买价与延迟</h2></div>
+          <p class="split-note">对边等价买价 = $1 − 对方卖价。含费价差为正，表示我们买得更贵。两个延迟都从对方成交时算起。</p>
+          <div id="split-copy-costs" class="split-scroll"><p class="split-empty">正在读取跟随买入。</p></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>最近判断与挂单</h2></div>
+          <div id="split-decisions" class="split-scroll"><p class="split-empty">正在读取判断记录。</p></div>
+        </section>
+      </section>
+
       <section id="status-page" class="app-page is-hidden" data-page="status" aria-labelledby="nav-status" aria-hidden="true">
         <section class="panel polymarket-status-panel">
           <div class="panel-head status-page-head">
@@ -862,6 +899,7 @@
     <script src="/static/tail-r1.js?v=5"></script>
     <script src="/static/tsamam-copy.js?v=2"></script>
     <script src="/static/kelly-tab.js?v=2"></script>
-    <script src="/static/app.js?v=20261126-kelly"></script>
+    <script src="/static/split-tab.js?v=2"></script>
+    <script src="/static/app.js?v=20261128-split"></script>
   </body>
 </html>

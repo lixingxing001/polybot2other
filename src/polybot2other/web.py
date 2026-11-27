@@ -41,6 +41,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 COMPRESSIBLE_READ_ENDPOINTS = {
     "/api/tail-r1/intraday", "/api/tail-r1/intraday/decision",
     "/api/kelly-r1", "/api/kelly-r1/view", "/api/kelly-r1/observer",
+    "/api/split-r1",
     "/api/status", "/api/exit-settle-paper", "/api/strategy-league", "/api/paper-growth", "/api/forecast-paper", "/api/forecast-comparison",
     "/api/strategy-experiments", "/api/orders", "/api/equity-curve", "/api/first-strong-paper",
 }
@@ -289,6 +290,24 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
         self._send_json(data, include_body)
 
+    def _split_paper_snapshot(self, include_body=True):
+        path = Path(self.server.bot.settings.db_path).parent / "split-paper-public" / "status.json"
+        try:
+            limit = 512 * 1024
+            with path.open("rb") as stream:
+                body = stream.read(limit + 1)
+            if len(body) > limit:
+                raise ValueError("oversized split snapshot")
+            data = json.loads(body)
+            if (data["strategy_id"] != "ARCSINE_SPLIT_PAPER_V1" or data["mode"] != "PAPER_ONLY"
+                    or sorted(a["id"] for a in data["accounts"]) != ["copy", "split"]
+                    or not isinstance(data["health"], dict)):
+                raise ValueError("unexpected split snapshot")
+            data["stale"] = not 0 <= time.time() - data["as_of"] <= 30
+        except (KeyError, OSError, TypeError, ValueError):
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "暂时读不到双边拆仓模拟账本", include_body)
+        self._send_json(data, include_body)
+
     def _kelly_observer_snapshot(self, include_body=True):
         path = Path(self.server.bot.settings.db_path).parent / "kelly-observer-public" / "status.json"
         try:
@@ -326,6 +345,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._public_paper_snapshot(include_body=False)
         if path == "/api/kelly-r1/observer":
             return self._kelly_observer_snapshot(include_body=False)
+        if path == "/api/split-r1":
+            return self._split_paper_snapshot(include_body=False)
         if path == "/api/first-strong-paper":
             return self._first_strong_snapshot(include_body=False)
         if path == "/strategy-review.html":
@@ -433,6 +454,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._public_paper_snapshot()
         if path == "/api/kelly-r1/observer":
             return self._kelly_observer_snapshot()
+        if path == "/api/split-r1":
+            return self._split_paper_snapshot()
         if path == "/api/tail-r1/live":
             try:
                 runner = self._managed_live_runner()

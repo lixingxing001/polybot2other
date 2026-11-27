@@ -194,7 +194,7 @@ const FIELD_STORAGE_KEYS = {
   recent: "polybot2other:recent-trade-fields",
   marketPaperOrder: "polybot2other:market-paper-order-fields:v2",
 };
-const APP_PAGE_KEYS = new Set(["bot", "tail", "copy", "kelly", "status"]);
+const APP_PAGE_KEYS = new Set(["bot", "tail", "copy", "kelly", "split", "status"]);
 const SAMPLE_VERSION_STORAGE_KEY = "polybot2other:sample-version:v12";
 const SAMPLE_DEFAULT_VERSION = "V12";
 const SAMPLE_VERSION_KEYS = ["V12", "V11", "V10", "V9", "V8", "V7", "V6", "V5", "V4"];
@@ -2018,6 +2018,7 @@ function setActiveAppPage(page, options = {}) {
     ["tail", document.getElementById("tail-page")],
     ["copy", document.getElementById("copy-page")],
     ["kelly", document.getElementById("kelly-page")],
+    ["split", document.getElementById("split-page")],
     ["status", ids.statusPage],
   ]) {
     if (!element) continue;
@@ -2030,6 +2031,7 @@ function setActiveAppPage(page, options = {}) {
   window.TailPaper?.setVisible(nextPage === "tail");
   window.CopyPaper?.setVisible(nextPage === "copy");
   window.KellyPaper?.setVisible(nextPage === "kelly");
+  window.SplitPaper?.setVisible(nextPage === "split");
   if (options.syncHash !== false) {
     const hash = `#${nextPage}`;
     if (window.location.hash !== hash) {
