@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from .copy_ledger import LOT, affordable
 from .copy_market import fee_for
+from .independent_event_feed import MIN_EVENTS, MIN_WEEKS
 from .tail_market import SCALE, cost, units
 
 STRATEGY = "EVENT_VALUE_PAPER_V2"
@@ -28,6 +29,11 @@ CREATE TABLE IF NOT EXISTS event_positions(
 CREATE TABLE IF NOT EXISTS event_decisions(
  id INTEGER PRIMARY KEY,cycle INTEGER NOT NULL,condition TEXT NOT NULL,token TEXT NOT NULL,
  decision TEXT NOT NULL,detail TEXT NOT NULL,UNIQUE(cycle,condition,token));
+CREATE TABLE IF NOT EXISTS event_forecasts(
+ event TEXT PRIMARY KEY,condition TEXT NOT NULL,token TEXT NOT NULL,market TEXT NOT NULL,
+ decision_id INTEGER NOT NULL UNIQUE,ends INTEGER NOT NULL,probability REAL NOT NULL,
+ quote_mid REAL NOT NULL,result REAL,settled_ms INTEGER);
+CREATE INDEX IF NOT EXISTS event_forecasts_due ON event_forecasts(ends) WHERE settled_ms IS NULL;
 CREATE INDEX IF NOT EXISTS event_buys ON event_decisions(decision,id DESC);
 """
 
@@ -297,7 +303,7 @@ class EventLedger:
                     decision="BUY", shares=qty / SCALE, cost=basis / SCALE, fee=fees / SCALE
                 )
             record["reason"] = issue or "历史概率下界超过可成交的含费价格，模拟买入"
-            self.db.execute(
+            decision = self.db.execute(
                 "INSERT INTO event_decisions(cycle,condition,token,decision,detail) VALUES(?,?,?,?,?)",
                 (
                     cycle,
@@ -307,7 +313,32 @@ class EventLedger:
                     json.dumps(record, ensure_ascii=False, allow_nan=False),
                 ),
             )
+            if (record["p_estimate"] is not None and record["source_ms"] is not None
+                    and record["price_band"] and record["horizon_band"] and record["n"] >= MIN_EVENTS
+                    and record["weeks"] is not None and record["weeks"] >= MIN_WEEKS):
+                # Freeze one observable, executable opportunity per parent event, even
+                # when the price fails the edge test. It has no effect on the account.
+                self.db.execute(
+                    """INSERT OR IGNORE INTO event_forecasts(event,condition,token,market,decision_id,
+                       ends,probability,quote_mid) VALUES(?,?,?,?,?,?,?,?)""",
+                    (market["event"], cond, token, json.dumps(market), decision.lastrowid,
+                     market["end"], record["p_estimate"], (record["bid"] + record["ask"]) / 2),
+                )
         return record
+
+    def forecasts_due(self, now):
+        return [json.loads(r[0]) for r in self.db.execute(
+            "SELECT market FROM event_forecasts WHERE settled_ms IS NULL AND ends<=?", (now,)
+        )]
+
+    def forecast_summary(self):
+        row = self.db.execute("""SELECT count(*) AS recorded,
+            count(CASE WHEN result IN (0,1) THEN 1 END) AS scored,
+            count(CASE WHEN result=.5 THEN 1 END) AS void,
+            avg(CASE WHEN result IN (0,1) THEN (probability-result)*(probability-result) END) AS model_brier,
+            avg(CASE WHEN result IN (0,1) THEN (quote_mid-result)*(quote_mid-result) END) AS market_brier
+            FROM event_forecasts""").fetchone()
+        return dict(row)
 
     def settle(self, market, payouts, now_ms):
         with self.db:
@@ -316,21 +347,30 @@ class EventLedger:
                 "SELECT * FROM event_positions WHERE condition=? AND closed_ms IS NULL",
                 (market["condition"],),
             ).fetchone()
-            if pos is None:
+            forecast = self.db.execute(
+                "SELECT market,token FROM event_forecasts WHERE condition=? AND settled_ms IS NULL",
+                (market["condition"],),
+            ).fetchone()
+            if pos is None and forecast is None:
                 return False
-            saved = json.loads(pos["market"])
-            if (
-                market["slug"] != pos["slug"]
-                or set(saved["tokens"]) != set(payouts)
-                or market["tokens"] != saved["tokens"]
-            ):
-                raise ValueError("官方结算与持仓市场标识不一致")
+            for record in (pos, forecast):
+                if record is None:
+                    continue
+                saved = json.loads(record["market"])
+                if (market["slug"] != saved["slug"] or market["tokens"] != saved["tokens"]
+                        or set(saved["tokens"]) != set(payouts)):
+                    raise ValueError("官方结算与持仓市场标识不一致")
             prices = {t: Decimal(str(v)) for t, v in payouts.items()}
             if sorted(prices.values()) not in (
                 [Decimal(0), Decimal(1)],
                 [Decimal(".5"), Decimal(".5")],
             ):
                 raise ValueError("尚无完整的官方二元结算价")
+            if forecast:
+                self.db.execute("UPDATE event_forecasts SET settled_ms=?,result=? WHERE condition=? AND settled_ms IS NULL",
+                                (now_ms, float(prices[forecast["token"]]), market["condition"]))
+            if pos is None:
+                return False
             price = prices[pos["token"]]
             paid = int(price * pos["qty"])
             self.db.execute(
@@ -431,6 +471,7 @@ class EventLedger:
             "settlements": settlements[-60:][::-1],
             "recent": recent(""),
             "fills": recent("WHERE decision='BUY'"),
+            "forward_validation": self.forecast_summary(),
             "counts": {
                 "decisions": sum(counts.values()),
                 "buys": counts.get("BUY", 0),

@@ -6,6 +6,7 @@ import json
 import time
 from http.client import HTTPConnection, HTTPException
 
+from . import tail_intraday_direct
 from .tail_intraday_ledger import IntradayLedger, baseline_periods
 from .tail_intraday_market import (
     ENTRY_GRACE,
@@ -33,9 +34,12 @@ class IntradayRunner(TailRunner):
     def __init__(self, ledger, feed):
         super().__init__(ledger, feed)
         self.first_slot = ledger.start_at(int(time.time()))
+        self.direct_settle_at = 0
         self.warmed = False
         self.retry_at = 0
         self.baseline_at = 0
+        with ledger.db:
+            ledger.db.execute("INSERT OR IGNORE INTO runtime VALUES ('direct_since',?)", (str(int(time.time())),))
         self.checked_slot = None
         self.pending = None
         self.error = ""
@@ -84,6 +88,8 @@ class IntradayRunner(TailRunner):
                             "message": "行情已核验" if recorded else "本轮行情到达过晚",
                         },
                     )
+                    if recorded:
+                        tail_intraday_direct.compare(self.ledger.db, self.feed, view, book)
                 except (
                     OSError,
                     HTTPException,
@@ -109,6 +115,9 @@ class IntradayRunner(TailRunner):
                     {"ok": False, "at": int(time.time()), "message": problem(exc)},
                 )
         now = int(time.time())
+        if now >= self.direct_settle_at:
+            self.direct_settle_at = now + 60
+            tail_intraday_direct.resolve(self.ledger.db, self.feed, now)
         if now >= self.baseline_at:
             self.baseline_at = now + 60
             try:

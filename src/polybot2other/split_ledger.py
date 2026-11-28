@@ -18,8 +18,8 @@ DEFAULT_BUDGET = int(DEFAULT_LIMIT * SCALE)
 LEGACY_BUDGET = 5 * SCALE
 LIMIT = 800_000
 BOOK_AGE_MS = 3_000
+BOOK_CLOCK_LEAD_MS = 500
 CONTINUITY_MS = 15_000
-TRADE_MAX_AGE_MS = 30_000
 TRADE_MAX_AGE_MS = 30_000
 SIDES = ("Up", "Down")
 SCHEMA = """
@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS holdings(
 CREATE TABLE IF NOT EXISTS orders(
  slug TEXT,side TEXT,remaining INTEGER NOT NULL,ahead INTEGER NOT NULL,after_ms INTEGER NOT NULL,
  checked_ms INTEGER NOT NULL,PRIMARY KEY(slug,side));
+CREATE TABLE IF NOT EXISTS recovery_quotes(slug TEXT PRIMARY KEY,side TEXT NOT NULL,canceled_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS waiting(slug TEXT PRIMARY KEY, reason TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS marks(
  slug TEXT,side TEXT,bid INTEGER,source_ms INTEGER NOT NULL,PRIMARY KEY(slug,side));
@@ -86,11 +87,17 @@ SELECT count(*) AS settled_events,coalesce(SUM(pnl),0) AS settled_pnl,
 """
 
 
-def _book(book, now):
-    if not book:
-        return None
+def book_time_valid(book, now):
     source, received = book["source_ms"], book["received_ms"]
-    if not (now - BOOK_AGE_MS <= source <= now and source <= received <= now):
+    return (
+        now - BOOK_AGE_MS <= source <= now
+        and now - BOOK_AGE_MS <= received <= now
+        and source - received <= BOOK_CLOCK_LEAD_MS
+    )
+
+
+def _book(book, now):
+    if not book or not book_time_valid(book, now):
         return None
     bids = sorted(((units(p), units(q)) for p, q in book["bids"]), reverse=True)
     asks = sorted((units(p), units(q)) for p, q in book["asks"])
@@ -113,8 +120,8 @@ def _book(book, now):
         "tick": tick,
         "minimum": minimum,
         "fee": (rate, 1),
-        "source": source,
-        "received": received,
+        "source": book["source_ms"],
+        "received": book["received_ms"],
     }
 
 
@@ -143,6 +150,39 @@ def _buy_fills(book, budget, ceiling):
     return fills
 
 
+def recovery_fill(book, available, missing):
+    """Minimum executable lots that recover the remaining principal after all taker fees."""
+    max_lots = available // LOT
+    if max_lots * LOT < book["minimum"] or missing <= 0:
+        return None
+
+    def proceeds(lots):
+        quantity = gross = fees = 0
+        for px, shown in book["bids"]:
+            take = min(lots - quantity // LOT, shown // LOT) * LOT
+            if take:
+                gross += take * px // SCALE
+                fees += fee_for(take, px, book["fee"])
+                quantity += take
+            if quantity == lots * LOT:
+                break
+        return quantity, gross, fees
+
+    qty, gross, fee = proceeds(max_lots)
+    if gross - fee < missing or gross < SCALE or qty < book["minimum"]:
+        return None
+    low = (book["minimum"] + LOT - 1) // LOT
+    high = qty // LOT
+    while low < high:
+        middle = (low + high) // 2
+        _, gross, fee = proceeds(middle)
+        if gross - fee >= missing and gross >= SCALE:
+            high = middle
+        else:
+            low = middle + 1
+    return proceeds(low)
+
+
 class SplitLedger:
     def __init__(self, path, *, start_ms=None):
         self.boot = int(time.time() * 1000) if start_ms is None else start_ms
@@ -165,6 +205,12 @@ class SplitLedger:
                                SELECT slug,? FROM markets""",
                 (LEGACY_BUDGET,),
             )
+
+            # Old and open markets always finish under the entry rules they first observed.
+            latest_end = self.db.execute("SELECT MAX(end) FROM markets").fetchone()[0] or 0
+            start = max(latest_end, self.boot // 300_000 * 300)
+            self.db.execute("INSERT OR IGNORE INTO meta VALUES('risk_from_start',?)", (str(start),))
+            self.risk_from = int(self.db.execute("SELECT v FROM meta WHERE k='risk_from_start'").fetchone()[0])
 
             # Legacy wallet intentions have no cash reserved. Expire them once; open holdings still settle.
             for pending in self.db.execute("SELECT * FROM pending").fetchall():
@@ -383,6 +429,55 @@ class SplitLedger:
                 (remaining, ahead, after_ms, now, slug, side),
             )
 
+    def _recover(self, market, books, now, stake):
+        """Cancel the remaining maker ask before crossing a later bid to recoup this split."""
+        slug = market["slug"]
+        held = dict(self.db.execute("SELECT side,qty FROM holdings WHERE arm='split' AND slug=?", (slug,)))
+        if len(held) != 2 or min(held.values()) != 0 or max(held.values()) == 0:
+            return
+        side = max(held, key=held.get)
+        book = books[side]
+        if not book:
+            return
+        canceled = self.db.execute("SELECT canceled_ms FROM recovery_quotes WHERE slug=?", (slug,)).fetchone()
+        if canceled and book["source"] <= max(canceled[0], self.boot):
+            return
+        earned = self.db.execute(
+            "SELECT coalesce(sum(gross-fee),0) FROM log WHERE arm='split' AND slug=? AND action='SELL'",
+            (slug,),
+        ).fetchone()[0]
+        missing = stake - earned
+        if missing <= 0:
+            return
+        qty = held[side]
+        fill = recovery_fill(book, qty, missing)
+        if not canceled:
+            if not fill:
+                return
+            self.db.execute("DELETE FROM orders WHERE slug=? AND side=?", (slug,side))
+            self.db.execute("INSERT INTO recovery_quotes VALUES(?,?,?)", (slug,side,now))
+            self._log("split", slug, now, "CANCEL",
+                      "一侧已售完，剩余买盘可覆盖成本；先撤卖单，等待下一份盘口复核", side=side)
+            return
+        if fill:
+            sold, gross, fee = fill
+            qty -= sold
+            self._money("split", gross-fee)
+            self.db.execute("UPDATE holdings SET qty=?,basis=? WHERE arm='split' AND slug=? AND side=?",
+                            (qty, qty//2, slug, side))
+            self._log("split", slug, now, "SELL", "撤单后的新鲜买盘仍足以回收整场本金，按实际深度扣费卖出",
+                      side=side, px=gross*SCALE//sold, qty=sold, gross=gross, fee=fee)
+        # A resting order loses its old queue position after cancellation.
+        if qty >= book["minimum"] and book["bids"][0][0] >= LIMIT:
+            if not fill:
+                return  # keep watching, never register a marketable quote as maker
+        elif qty >= book["minimum"]:
+            ahead = _queue(book)
+            self.db.execute("INSERT INTO orders VALUES(?,?,?,?,?,?)", (slug,side,qty,ahead,now,now))
+            self._log("split", slug, now, "POST", "剩余份额重新按80美分排队", side=side,
+                      px=LIMIT, qty=qty, queue=ahead)
+        self.db.execute("DELETE FROM recovery_quotes WHERE slug=?", (slug,))
+
     def _direction(self, market, books, signal, now, stake):
         slug = market["slug"]
         if now < market["start"] * 1000 or self.db.execute(
@@ -413,12 +508,21 @@ class SplitLedger:
                 ceiling = int((lower - MIN_EDGE) * SCALE)
                 fills = _buy_fills(book, budget, ceiling)
                 qty, gross, fees = (sum(f[i] for f in fills) for i in range(3))
+                risk_budget = budget
+                if market["start"] >= self.risk_from and qty:
+                    price = (gross + fees) / qty
+                    # The full depth-weighted price is a conservative input when reducing size.
+                    fraction = max(0.0, (lower - price) / (1 - price)) / 4
+                    risk_budget = min(budget, int(self._cash("direction") * fraction))
+                    if risk_budget < budget:
+                        fills = _buy_fills(book, risk_budget, ceiling)
+                        qty, gross, fees = (sum(f[i] for f in fills) for i in range(3))
                 enough = qty >= book["minimum"] and gross >= SCALE
                 price = (gross + fees) / qty if qty else (ask + fee_at_ask) / SCALE
-                candidates.append((enough, lower-price, side, wins, lower, ask, price, qty, gross, fees, edge_at_ask))
-            enough, edge, side, wins, lower, ask, price, qty, gross, fees, top_edge = max(candidates)
+                candidates.append((enough, lower-price, side, wins, lower, ask, price, qty, gross, fees, edge_at_ask, risk_budget))
+            enough, edge, side, wins, lower, ask, price, qty, gross, fees, top_edge, risk_budget = max(candidates)
             row.update(side=side, probability=wins/samples, lower_bound=lower, ask=ask/SCALE,
-                       all_in_price=price, edge=edge)
+                       all_in_price=price, edge=edge, risk_budget_usd=risk_budget / SCALE)
             if enough and edge >= MIN_EDGE:
                 self._money("direction", -gross-fees)
                 self.db.execute("INSERT INTO holdings VALUES('direction',?,?,?,?)", (slug,side,qty,gross+fees))
@@ -428,6 +532,8 @@ class SplitLedger:
                 row.update(action="BUY", shares=qty/SCALE, fee=fees/SCALE)
             elif top_edge < MIN_EDGE:
                 reason = "两侧保守胜率减含费卖价均不足 3 个百分点"
+            elif risk_budget < budget:
+                reason = "按四分之一凯利缩量后达不到最低成交量或金额"
             else:
                 reason = "优势价位内的深度或可用预算达不到最低成交量"
         row["reason"] = reason
@@ -506,6 +612,8 @@ class SplitLedger:
                 else None,
                 now_ms,
             )
+            if market["start"] >= self.risk_from:
+                self._recover(market, normalized, now_ms, stake)
             if direction is not None:
                 self._direction(market, normalized, direction, now_ms, stake)
 
@@ -551,6 +659,7 @@ class SplitLedger:
             self.db.execute(CLOSE_RESULT, (slug,))
             self.db.execute("UPDATE holdings SET qty=0,basis=0 WHERE slug=?", (slug,))
             self.db.execute("DELETE FROM orders WHERE slug=?", (slug,))
+            self.db.execute("DELETE FROM recovery_quotes WHERE slug=?", (slug,))
             for pending in self.db.execute(
                 "SELECT side,key FROM pending WHERE slug=?", (slug,)
             ).fetchall():
@@ -626,9 +735,16 @@ class SplitLedger:
             ).fetchone()
             decisions = self.db.execute("""SELECT count(*), count(*) FILTER (WHERE action='SKIP')
                 FROM direction_decisions""").fetchone() if arm == "direction" else None
+            policy_results = self.db.execute(
+                """SELECT count(*),coalesce(sum(pnl),0) FROM results JOIN markets USING(slug)
+                   WHERE arm=? AND start>=?""", (arm, self.risk_from),
+            ).fetchone()
             accounts.append(
                 {
                     "id": arm,
+                    "risk_from_start": self.risk_from,
+                    "risk_settled": policy_results[0],
+                    "risk_pnl": policy_results[1] / SCALE,
                     "initial": INITIAL / SCALE,
                     "cash": cash,
                     "exposure": basis,
@@ -696,7 +812,7 @@ class SplitLedger:
                     "side": r["side"],
                     "price": r["price"] / SCALE if r["price"] is not None else None,
                     "shares": r["qty"] / SCALE,
-                    "amount": (r["gross"] + r["fee"]) / SCALE,
+                    "amount": (r["gross"] + (-r["fee"] if r["action"] == "SELL" else r["fee"])) / SCALE,
                     "fee": r["fee"] / SCALE,
                     "reason": r["reason"],
                     "key": r["key"],

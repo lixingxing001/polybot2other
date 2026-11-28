@@ -419,3 +419,134 @@ def test_autonomous_position_and_budget_remain_locked_across_restart(tmp_path):
         assert s["direction_decisions"] == [decision]
         assert s["positions"] == [p] and s["positions"][0]["budget_usd"] == 5
         assert account(obj, "direction", later)["fills"] == 1
+
+
+def test_quarter_kelly_reduces_direction_size_with_weak_edge(ledger):
+    ms = (START + 120) * 1000
+    ledger.set_paper_limit(10)
+    data = books(ms, bid=.37, ask=.39, depth=100, minimum=1)
+    ledger.process(M, data, [], reference(ms, 52), ms)
+    [row] = ledger.snapshot(ms)["direction_decisions"]
+    assert row["action"] == "BUY"
+    assert row["budget_usd"] == 10
+    expected = 25 * (row["lower_bound"] - row["all_in_price"]) / (1 - row["all_in_price"])
+    assert 1 <= row["risk_budget_usd"] == pytest.approx(expected, abs=.002)
+    assert 99 > account(ledger, "direction", ms)["cash"] >= 100 - row["risk_budget_usd"]
+
+
+def test_recover_principal_only_after_fresh_book_and_deduct_fees(ledger):
+    ledger.set_paper_limit(10)
+    t = BOOT + 100
+    data = books(t)
+    ledger.process(M, data, [], None, t)
+    fill = event("cross", t+500, size=10, px=.82)
+    ledger.process(M, books(t+1000), [fill], None, t+1000)
+    s = ledger.snapshot(t+1000)
+    assert [r["action"] for r in s["recent"]].count("CANCEL") == 1
+    assert account(ledger,"split",t+1000)["cash"] == 98
+    # The book that generated the cancellation cannot fund the hedge.
+    ledger.process(M, books(t+1000), [fill], None, t+1100)
+    assert account(ledger,"split",t+1100)["fills"] == 1
+    changed = books(t+2000)
+    changed["d"].update(bids=[(.38, 3), (.36, 10)])
+    ledger.process(M, changed, [fill], None, t+2000)
+    a = account(ledger,"split",t+2000)
+    [sale] = [r for r in ledger.snapshot(t+2000)["recent"] if r["side"] == "Down" and r["action"] == "SELL"]
+    assert 2 <= sale["amount"] < 2.01 and 5 < sale["shares"] < 6
+    assert sale["fee"] > 0 and a["cash"] == pytest.approx(98 + sale["amount"])
+    ledger.process(M, books(t+2500), [fill], None, t+2500)
+    assert account(ledger,"split",t+2500)["fills"] == 2
+    assert ledger.settle(M["slug"], "Up", M["end"]*1000)
+    a = account(ledger,"split", M["end"]*1000)
+    assert a["risk_settled"] == 1 and a["risk_pnl"] == pytest.approx(a["cash"]-100) and a["cash"] >= 100
+
+
+def test_vanished_exit_depth_is_not_filled_and_maker_rejoins_back(ledger):
+    ledger.set_paper_limit(10)
+    t = BOOT + 100
+    ledger.process(M, books(t), [], None, t)
+    ledger.process(M, books(t+1000), [event("cross",t+500, size=10, px=.82)], None, t+1000)
+    changed = books(t+2000)
+    changed["d"].update(bids=[(.19, 100)], asks=[(.2, 100), (.8, 200)])
+    ledger.process(M, changed, [event("during-cancel",t+1500, token="d", size=10,px=.9)],None,t+2000)
+    assert account(ledger,"split",t+2000)["cash"] == 98
+    new = next(r for r in ledger.snapshot(t+2000)["recent"] if r["action"] == "POST")
+    assert new["side"] == "Down" and new["queue"] == 200 and new["shares"] == 10
+
+
+def test_existing_market_stays_on_recorded_baseline_after_upgrade(tmp_path):
+    path = tmp_path / "db"
+    t = (START+60)*1000
+    # Pre-existing V2 database header, before risk rules were added.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE markets(slug TEXT PRIMARY KEY,cond TEXT UNIQUE,start INTEGER,end INTEGER,up TEXT,down TEXT,winner TEXT)")
+        db.execute("INSERT INTO markets VALUES(?,?,?,?,?,?,NULL)", (M["slug"], M["condition"], START, START+300, "u", "d"))
+    with closing(SplitLedger(path, start_ms=t)) as running:
+        running.process(M, books(t, bid=.37,ask=.39,depth=100,minimum=1), [], reference(t,52),t)
+        [row] = running.snapshot(t)["direction_decisions"]
+        assert row["budget_usd"] == row["risk_budget_usd"] == 5
+        assert running.settle(M["slug"], "Up", M["end"]*1000)
+        a = account(running,"direction",M["end"]*1000)
+        assert a["settled_events"] == 1 and a["risk_settled"] == 0
+
+
+def test_recovery_runs_once_per_new_market_tick_and_cleans_up_once(ledger, monkeypatch):
+    calls = []
+    recover = ledger._recover
+
+    def counted(market, quotes, at, stake):
+        calls.append((market["slug"], at))
+        return recover(market, quotes, at, stake)
+
+    monkeypatch.setattr(ledger, "_recover", counted)
+    first = BOOT + 100
+    ledger.process(M, books(first), [], None, first)
+    ledger.process(M, books(first + 1000), [], None, first + 1000)
+    assert calls == [(M["slug"], first), (M["slug"], first + 1000)]
+    statements = []
+    ledger.db.set_trace_callback(statements.append)
+    assert ledger.settle(M["slug"], "Up", M["end"] * 1000)
+    assert not ledger.settle(M["slug"], "Up", M["end"] * 1000)
+    assert sum(sql.startswith("DELETE FROM recovery_quotes") for sql in statements) == 1
+
+
+def test_clock_confirmation_prevents_early_mint_and_quote_replay(ledger):
+    t = BOOT + 100
+    early = books(t)
+    for book in early.values():
+        book["source_ms"] += 316
+    ledger.process(M, early, [], None, t)
+    assert account(ledger, "split", t)["cash"] == 100
+    ledger.process(M, early, [], None, t + 316)
+    assert account(ledger, "split", t + 316)["cash"] == 95
+
+    # A real public print may only be charged once despite repeated confirmed snapshots.
+    tape = [event("one-print", t + 720, px=.83, size=1)]
+    later = books(t + 500)
+    for book in later.values():
+        book["source_ms"] += 316
+    for at in (t + 816, t + 900):
+        ledger.process(M, later, tape, None, at)
+    assert account(ledger, "split", t + 900)["cash"] == pytest.approx(95.8)
+    assert account(ledger, "split", t + 900)["fills"] == 1
+
+
+@pytest.mark.parametrize("lead,age,valid", [
+    (-20, 0, True), (500, 499, False), (500, 500, True), (501, 501, False),
+    (-3001, 0, False), (316, 3001, False), (0, -1, False),
+])
+def test_quote_clock_and_freshness_edges(lead, age, valid):
+    from polybot2other.split_ledger import book_time_valid
+
+    q = {"received_ms": BOOT, "source_ms": BOOT + lead}
+    assert book_time_valid(q, BOOT + age) == valid
+
+
+def test_confirmed_quote_after_market_close_cannot_backfill_direction(ledger):
+    received = M["end"] * 1000 - 200
+    data = books(received, depth=100)
+    for book in data.values():
+        book["source_ms"] = received + 316
+    ledger.process(M, data, [], reference(received), received + 316)
+    assert account(ledger, "direction", received + 316)["fills"] == 0
+    assert not ledger.snapshot(received + 316)["direction_decisions"]

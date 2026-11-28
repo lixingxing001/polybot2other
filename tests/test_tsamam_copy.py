@@ -295,3 +295,73 @@ def test_winning_official_settlement_releases_cost_and_credits_once(ledger):
     assert result["account"]["realized"] == units(19)
     assert result["account"]["available"] == DEPLOY
     assert len(result["fills"]) == 2
+
+
+def test_quote_predating_observation_cannot_fill_or_activate_old_pool(ledger):
+    observe(ledger, [event("older", cash=20)], 1)
+    ledger.book("1", book(2), ZERO_FEE)
+    observe(ledger, [event("new", at=55, cash=20)], 100)
+    ledger.book("1", book(101, timestamp=99), ZERO_FEE)
+    assert not ledger.holdings()
+    assert "信号后" in signal(ledger, "new")["reason"]
+    ledger.book("1", book(102), ZERO_FEE)
+    assert ledger.holdings()[0]["shares"] == units(8)
+
+
+def test_reordered_and_conflicting_quotes_cannot_reprice_or_refill(ledger):
+    observe(ledger, [event("first", cash=1000)])
+    ledger.book("1", book(4, shown=20), ZERO_FEE)
+    # A late holding poll and conflicting data with the same source timestamp.
+    ledger.book("1", book(5, shown=1, bid=0.03, timestamp=3), None)
+    ledger.book("1", book(6, shown=1, bid=0.04, timestamp=4), None)
+    ledger.book("1", book(7, shown=20, timestamp=4), ZERO_FEE)
+    asset = ledger.holdings()[0]
+    assert (asset["mark"], asset["mark_at"], asset["shares"]) == (
+        units(.049), (START + 4) * 1000, units(20)
+    )
+    # A marking worker may receive the fresh book ahead of the matching worker.
+    ledger.book("1", book(8, shown=40), None)
+    ledger.book("1", book(9, shown=40, timestamp=8), ZERO_FEE)
+    assert ledger.holdings()[0]["shares"] == units(40)
+
+
+def test_fee_inclusive_buy_limit_filters_only_offside_source_fills(ledger):
+    fee = (Decimal(".02"), 1)
+    observe(ledger, [event("strict", price=.02), event("loose", price=.022)])
+    ledger.book("1", book(px=.021, bid=.020), fee)
+    assert signal(ledger, "strict")["filled"] == 0
+    assert "含费买价偏离" in signal(ledger, "strict")["reason"]
+    assert signal(ledger, "loose")["filled"] > 0
+    ledger.book("1", book(3, px=.02, bid=.019), fee)
+    filled = signal(ledger, "strict")
+    assert filled["filled"] > 0
+    assert (filled["gross"] + filled["fees"]) * SCALE <= filled["filled"] * units(.021)
+
+
+def test_fee_inclusive_sell_limit_handles_partial_source_sale(ledger):
+    fee = (Decimal(".02"), 1)
+    observe(ledger, [event("buy", cash=200, price=.02)])
+    ledger.book("1", book(px=.02, bid=.019), ZERO_FEE)
+    observe(ledger, [event("sell", cash=100, price=.02, side="SELL", at=3)], 3)
+    ledger.book("1", book(4, px=.020, bid=.019), fee)
+    assert signal(ledger, "sell")["filled"] == 0
+    assert "扣费后卖价偏离" in signal(ledger, "sell")["reason"]
+    ledger.book("1", book(5, px=.021, bid=.020), fee)
+    sell = signal(ledger, "sell")
+    assert sell["filled"] == units(50)
+    assert (sell["gross"] - sell["fees"]) * SCALE >= sell["filled"] * units(.019)
+
+
+def test_existing_database_gains_quote_digest_without_losing_history(ledger):
+    observe(ledger, [event("preserve")], 1)
+    ledger.book("1", book(), ZERO_FEE)
+    before = ledger.snapshot(ledger.path, START + 2)
+    ledger.db.execute("ALTER TABLE assets DROP COLUMN book_digest")
+    migrated = CopyLedger(ledger.path, init=True)
+    try:
+        migrated.book("1", book(3, bid=.035, timestamp=2), None)
+        after = migrated.snapshot(ledger.path, START + 3)
+        for field in ("account", "holdings", "recent", "fills"):
+            assert before[field] == after[field]
+    finally:
+        migrated.db.close()

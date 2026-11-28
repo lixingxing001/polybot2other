@@ -422,3 +422,89 @@ def test_upgrade_legacy_seen_and_pending_keep_five_dollar_budget(case):
     assert resumed.summary()["reserved"] == 5
     resumed.step()
     assert resumed.summary()["reserved"] == 10
+
+
+def seed_price_control_history(observer, n=112):
+    for i in range(n):
+        decision = START - (n-i)*3600
+        outcome = "Up" if i % 4 else "Down"
+        observer.db.execute("""INSERT INTO observations
+            (round_id,decision_at,ends_at,side,snapshot_id,raw,state,quantity,cost,fees,outcome,settled,payout)
+            VALUES (?,?,?,'Up','s',?,'SETTLED',1000000,700000,10000,?,?,?)""",
+            (f"prior-{i}", decision, decision + 200, encode({"signal":{"confidence":.85}}),
+             outcome, decision + 215, 1000000 if outcome == "Up" else 0))
+    observer.db.commit()
+
+
+def test_calibrated_limit_cutoff_replay_and_accounting(case):
+    from polybot2other.kelly_price_control import evaluate
+    ob, writer, clock, ex = case
+    seed_price_control_history(ob)
+    samples = ob.control.samples(START)
+    before = evaluate(samples, START, .82)
+    # A past decision whose label arrives at, or after, this decision cannot change its forecast.
+    augmented = list(samples) + [(START-400, START, .85, False), (START-100, START+200, .85, False)]
+    assert evaluate(augmented, START, .82) == before
+    assert before["ready"] and before["n"] == 112 and before["validation_n"] == 52
+    assert before["brier"] < before["raw_brier"] and before["lower"] < before["p"] < .82
+    assert ob.control.snapshot()["summary"]["signals"] == 0
+    ob.set_paper_limit(7)
+    ex.ask = .54
+    add(writer)
+    ob.step()
+    ctl = ob.control.snapshot()
+    assert ctl["summary"]["pending"] == 1 and ctl["summary"]["available"] == 993
+    ob.set_paper_limit(20)
+    clock[0] += 1.2
+    ex.size = 4
+    resumed = Observer(ob.db, ob.source, RUN, ex, lambda:clock[0])
+    resumed.step()
+    ctl = resumed.control.snapshot()
+    assert ctl["recent"][0]["qty"] == 2
+    assert 1.08 < ctl["recent"][0]["cost"] <= 7
+    assert ctl["summary"]["pending"] == 0 and ctl["summary"]["fills"] == 1
+    clock[0] = START + 220
+    with writer:
+        writer.execute("""UPDATE kelly_probability_observations SET outcome='Up',
+            label_observed_at=?, label_source='Gamma:outcomePrices'""", (clock[0],))
+    resumed.step()
+    resumed.step()
+    ctl = resumed.control.snapshot()
+    assert ctl["summary"]["settled"] == 1 and ctl["paired_baseline"]["settled"] == 1
+    profit = 2 - ctl["recent"][0]["cost"]
+    assert ctl["summary"]["pnl"] == pytest.approx(profit)
+    assert ctl["summary"]["available"] == pytest.approx(1000+profit)
+
+
+@pytest.mark.parametrize("price,expected", [(.73,"SKIP"),(.54,"UNFILLED")])
+def test_calibrated_control_stricter_than_baseline(case, price, expected):
+    ob, writer, clock, ex = case
+    seed_price_control_history(ob)
+    add(writer)
+    ex.ask = price
+    ob.step()
+    clock[0] += 1.2
+    ex.ask = .73
+    ob.step()
+    ctl = ob.control.snapshot()
+    assert ctl["recent"][0]["state"] == expected and ctl["summary"]["available"] == 1000
+    assert ob.summary()["positions"] == 1
+
+
+def test_calibrated_control_insufficient_and_lost_arrival(case):
+    ob, writer, clock, ex = case
+    add(writer)
+    ob.step()
+    assert ob.control.snapshot()["recent"][0]["state"] == "SKIP"
+    assert ob.control.snapshot()["calibration"]["n"] == 0
+    seed_price_control_history(ob)
+    clock[0] += 4
+    ex.ask = .54
+    add(writer, "r2", clock[0])
+    ob.step()
+    assert ob.control.snapshot()["summary"]["pending"] == 1
+    clock[0] += 10
+    ob.step()
+    ctl = ob.control.snapshot()
+    assert ctl["recent"][0]["state"] == "NO_EVIDENCE"
+    assert ctl["summary"]["attempts"] == 1 and ctl["summary"]["available"] == 1000

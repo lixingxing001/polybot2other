@@ -193,6 +193,18 @@
       box.append(el("h3",a.label),el("span","已实现净盈亏"),el("strong",usd(a.realized)),el("p","可用 "+usd(a.available)+" · 挂单预留 "+usd(a.reserve)+" · 持仓成本 "+usd(a.open_cost)));
       return box;
     }));
+    if (d.direct) {
+      const a=d.direct, card=el("article",null,"tail-card");
+      card.append(el("h3","按卖价买入 · 持有至结算"),el("span","已实现净盈亏"),el("strong",usd(a.realized)),
+        el("p","可用 "+usd(a.available)+" · 持仓成本 "+usd(a.open_cost)),
+        el("p","独立模拟本金 $1,000，每个到期日最多 $5。按同一信号检查卖盘，等待至少 1 秒，再按实际可见深度和手续费判断。","subtle"),
+        el("p",(d.direct_since?"自 "+slotTime(d.direct_since)+"（北京）起 · ":"")+"符合原信号 "+a.checks+" 轮 · 买入 "+a.fills+" 笔 · 已结算 "+a.closed+" 笔"),
+        el("p",a.last ? slotTime(a.last.cut)+" · "+a.last.reason : "等待首个符合原筛选条件的新信号。","subtle"));
+      if (a.entries?.length) card.append(table(["时间（北京）","目标价","含费支出","手续费","结算盈亏"],a.entries.map(r=>
+        [slotTime(r.cut),usd(r.strike),usd(r.spent/d.scale),"$"+num(r.fee/d.scale,5),
+         r.proceeds==null?"待结算":usd((r.proceeds-r.spent)/d.scale)])));
+      accounts.append(card);
+    }
     periods.replaceChildren(table(["到期日（纽约）","本版判断轮数","持有至结算 · 本版 / 原版","翻倍收本 · 本版 / 原版","对照情况"],
       d.periods.map(p=>[p.day,p.checks,pnl(p.fast,"hold")+" / "+pnl(p.baseline,"hold"),pnl(p.fast,"recover")+" / "+pnl(p.baseline,"recover"),p.comparison]),"第一次判断后显示本期对照。"));
     if (!d.baseline_at || d.as_of-d.baseline_at>180) periods.append(el("p","原版记录待同步，当前显示上次取得的数据。","subtle"));

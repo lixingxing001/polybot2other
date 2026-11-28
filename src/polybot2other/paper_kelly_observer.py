@@ -18,6 +18,7 @@ import httpx
 
 from . import main_r1_paper as r1
 from .kelly_observer_quotes import ObserverQuotes
+from .kelly_price_control import PriceControl
 from .main_r1_execution import _fee_safe_ceiling
 from .managed_live_book import fresh_book
 from .models import MarketRound
@@ -107,6 +108,7 @@ class Observer:
             db.execute("""INSERT OR IGNORE INTO observer_budgets SELECT round_id,coalesce(
                 cast(round(json_extract(terms,'$.amount')*1000000) AS INTEGER),?) FROM observations""",
                 (LEGACY_STAKE*MICRO,))
+        self.control = PriceControl(db, clock())
         self.start = run["start_at"]
         self.source_read_at = None
 
@@ -143,6 +145,7 @@ class Observer:
                         tuple(row[k] for k in ("round_id", "decision_at", "ends_at", "side",
                                                "snapshot_id", "provenance_json")))
                     if inserted.rowcount:
+                        self.control.capture(row, self.limit_micros, self.source_read_at)
                         self.db.execute("INSERT INTO observer_budgets VALUES(?,?)",
                                         (row["round_id"], self.limit_micros))
                         self.db.execute("INSERT INTO quote_watch(round_id,detected_at) VALUES(?,?)",
@@ -179,6 +182,8 @@ class Observer:
         with self.db:
             self.db.execute("UPDATE observations SET state=?,reason=? WHERE round_id=? AND state=?",
                             (state, reason, row["round_id"], row["state"]))
+
+            self.control.close_observation(row["round_id"], state, reason)
 
     @staticmethod
     def book_evidence(book):
@@ -291,6 +296,8 @@ class Observer:
                 (f"第 {number} 笔模拟委托，等待到达盘口", submitted, due, deadline, token, encode(terms),
                  evidence, row["round_id"], row["state"]))
             if order.rowcount:
+                if number == 1:
+                    self.control.submit(row["round_id"], terms, book, edge, submitted)
                 self.db.execute("INSERT INTO observer_orders VALUES(?,?,?,?,?,?,?,NULL,NULL)",
                     (row["round_id"], number, submitted, due, deadline, encode(terms), evidence))
 
@@ -335,6 +342,8 @@ class Observer:
             self.db.execute("""UPDATE observations SET state=?,reason=?,cost=?,fees=?,quantity=?,
                 arrival_book=?,fill=? WHERE round_id=? AND state='PENDING'""",
                 (state, reason, cost, fees, qty, evidence, encode(fill), row["round_id"]))
+            if order == 1:
+                self.control.match(row["round_id"], book)
             if order is not None:
                 self.db.execute("UPDATE observer_orders SET arrival_book=?,fill=? WHERE round_id=? AND number=?",
                                 (evidence, encode(fill), row["round_id"], order))
@@ -358,6 +367,7 @@ class Observer:
                 self.db.execute("""UPDATE observations SET state='SETTLED',reason='已按官方结果结算',
                     outcome=?,settled=?,payout=? WHERE round_id=? AND state='OPEN'""",
                     (label["outcome"], when, payout, row["round_id"]))
+                self.control.settle(row["round_id"], when, label["outcome"] == row["side"])
 
     def step(self):
         self.refresh_limit()
@@ -393,7 +403,7 @@ class Observer:
                 "start_at": self.start, "as_of": self.clock(), "source_read_at": self.source_read_at,
                 "initial": INITIAL, "stake": self.limit_micros / MICRO, "error": error or self.settings_error,
                 "settings": {"limit_usd": self.limit_micros / MICRO}, "summary": self.summary(), "recent": latest,
-                "execution_version": EXECUTION_VERSION}
+                "execution_version": EXECUTION_VERSION, "price_control": self.control.snapshot()}
 
 
 def publish(folder, snapshot):

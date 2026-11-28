@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
 
-from .independent_event_feed import EDGE, MIN_EVENTS, MIN_WEEKS
+from .independent_event_feed import EDGE, MIN_EVENTS, MIN_WEEKS, horizon_band
 from .independent_event_ledger import STRATEGY, EventLedger
 
 ERRORS = (OSError, HTTPException, ValueError, TypeError, LookupError, ArithmeticError, RuntimeError)
@@ -36,6 +36,7 @@ class EventWorker:
         self.ledger, self.feed, self.poll, self.clock = ledger, feed, poll_seconds, clock
         self.markets, self.errors, self.tasks, self.next_due = {}, {}, {}, {}
         self.samples = []
+        self.sample_requests = {}
         self.latest_decisions = {}
         self.health = {
             "scan_ms": None,
@@ -76,6 +77,27 @@ class EventWorker:
         result = self.ledger.consider(market, token, raw, now, cycle, estimate, issue=error)
         self.latest_decisions[("book", market["condition"], token)] = result
         self.health["scan_ms"] = now
+        request_key = (result["condition"], token)
+        if result["price_band"] and result["horizon_band"]:
+            self.sample_requests[request_key] = result
+        elif result["source_ms"] is not None:
+            self.sample_requests.pop(request_key, None)
+
+    def history_needs(self, now):
+        # Count distinct parents seen at an executable price. Coverage depends
+        # only on missing sample counts or weeks, never on wins or model edge.
+        self.sample_requests = {
+            k: r for k, r in self.sample_requests.items()
+            if 0 <= now - r["at"] <= 20 * 60_000 and r["horizon_band"] == horizon_band(r["end"] - now // 1000)
+        }
+        groups = {}
+        for r in self.sample_requests.values():
+            if r["n"] >= MIN_EVENTS and r["weeks"] >= MIN_WEEKS:
+                continue
+            key = r["category"], r["side"], r["price_band"], r["horizon_band"]
+            groups.setdefault(key, set()).add(r["event"])
+        return [dict(zip(("category", "side", "price_band", "horizon_band"), key), events=len(events))
+                for key, events in sorted(groups.items())]
 
     def _drain(self):
         for key, (future, args, cycle) in list(self.tasks.items()):
@@ -92,7 +114,8 @@ class EventWorker:
                     self.health.update(discovery_ms=now, market_count=len(current))
                 elif kind == "history":
                     self.samples = result
-                    self.health.update(history_ms=now, sample_count=len(result))
+                    self.health.update(history_ms=now, sample_count=len(result),
+                                       history_focus=getattr(self.feed, "history_focus", {}))
                 elif kind == "book":
                     self._decide(args, now, cycle, result)
                 elif kind == "settle":
@@ -123,9 +146,9 @@ class EventWorker:
         self._submit(
             ("discover",), self.discovery_pool, self.feed.discover, (now // 1000,), now, 60_000
         )
-        self._submit(
-            ("history",), self.history_pool, self.feed.refresh_history, (now // 1000,), now, 90_000
-        )
+        if ("history",) not in self.tasks and now >= self.next_due.get(("history",), 0):
+            self._submit(("history",), self.history_pool, self.feed.refresh_history,
+                         (now // 1000, self.history_needs(now)), now, 45_000)
         held = {m["condition"]: m for m in self.ledger.holdings()}
         available = {**self.markets, **held}
         keys = {}
@@ -133,7 +156,8 @@ class EventWorker:
             if m["end"] * 1000 > now:
                 for token in m["tokens"]:
                     keys[("book", cond, token)] = (m, token)
-        for cond, m in held.items():
+        due_forecasts = {m["condition"]: m for m in self.ledger.forecasts_due(now // 1000)}
+        for cond, m in (due_forecasts | held).items():
             keys[("settle", cond)] = (m,)
         # Farm out each order-book read separately so that a slow market never
         # makes a faster market's already-returned quote look current.
@@ -151,7 +175,8 @@ class EventWorker:
                 key=lambda k: (self.next_due.get(k, 0), k[1] not in held, k),
             )
             for key in candidates[: max(0, free)]:
-                self._submit(key, pool, method, keys[key], now, period)
+                self._submit(key, pool, method, keys[key], now,
+                             300_000 if kind == "settle" and key[1] not in held else period)
         for key in list(self.next_due):
             if key[0] in {"book", "settle"} and key not in keys and key not in self.tasks:
                 self.next_due.pop(key, None)

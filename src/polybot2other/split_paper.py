@@ -17,7 +17,7 @@ from urllib.error import HTTPError
 
 from .split_direction import estimate
 from .split_feed import SplitFeed, clock_ms
-from .split_ledger import BOOK_AGE_MS, SplitLedger
+from .split_ledger import BOOK_AGE_MS, BOOK_CLOCK_LEAD_MS, SplitLedger, book_time_valid
 from .split_settings import read_paper_limit
 
 STRATEGY = "ARCSINE_SPLIT_PAPER_V2"
@@ -85,6 +85,16 @@ class SplitWorker:
         try:
             books = self.feed.books(market, rate)
             source_times["books_ms"] = min(b["received_ms"] for b in books.values())
+            # The public clock sometimes leads local receipt by a fraction of a second.
+            # Wait in the scan thread, then let the ledger check the actual decision time.
+            confirm_at = max(
+                (b["source_ms"] for b in books.values()
+                 if 0 < b["source_ms"] - b["received_ms"] <= BOOK_CLOCK_LEAD_MS),
+                default=0,
+            )
+            delay_ms = confirm_at - clock_ms()
+            if 0 < delay_ms <= BOOK_CLOCK_LEAD_MS:
+                time.sleep(delay_ms / 1000)
         except FEED_ERRORS as exc:
             errors.append(f"盘口 · {message(exc)}")
             books = {}
@@ -146,7 +156,7 @@ class SplitWorker:
         quotes = state.get("quotes", {})
         quotes_fresh = len(quotes) == 2 and all(
             q["bid"] is not None and q["ask"] is not None
-            and stamp - BOOK_AGE_MS <= q["source_ms"] <= q["received_ms"] <= stamp
+            and book_time_valid(q, stamp)
             for q in quotes.values()
         )
         health = {"ok": not errors and all(0 <= stamp - t <= 15_000 for t in active_timestamps),

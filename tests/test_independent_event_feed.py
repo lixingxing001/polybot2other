@@ -372,3 +372,49 @@ def test_off_band_catalog_hints_can_still_receive_a_live_book_check(monkeypatch)
         assert [m["event"] for m in feed.discover(NOW)] == [M["event"]]
     finally:
         feed.close()
+
+
+def test_target_priority_uses_anchor_evidence_and_not_final_outcome():
+    m = historic()
+    anchor = m["end"] - 24 * mod.HOUR
+    need = {"category": m["category"], "side": "No", "price_band": mod.price_band(.85),
+            "horizon_band": mod.horizon_band(24 * mod.HOUR), "events": 1}
+
+    def rank(raw, cutoff, best=None):
+        row = (m["category"], m["event"], json.dumps(raw), None, json.dumps(best or {}), NOW, 0, cutoff)
+        return mod.IndependentEventFeed._target_rank(row, [need])
+
+    for swapped in (m, {**m, "payouts": {"11": 0., "22": 1.}}):
+        assert rank(swapped, 2**62) == 1
+        assert rank(swapped, anchor, {"22/24": [anchor, "tx", .85]}) == 2
+        assert rank(swapped, anchor, {"22/24": [anchor, "tx", .95]}) == 0
+        assert rank(swapped, anchor-1, {"22/24": [anchor, "tx", .85]}) == 0
+        assert rank(swapped, anchor-4000) == 0
+        assert rank({**swapped, "opened": anchor+1}, 2**62) == 0
+
+
+def test_targeted_pages_add_to_general_rotation(tmp_path, monkeypatch):
+    feed = mod.IndependentEventFeed(tmp_path / "h.db")
+    historic_market = historic({**M, "end": NOW-100})
+    cohorts = [{"category": "政治", "side": "No", "price_band": mod.price_band(.85),
+                "horizon_band": mod.horizon_band(24*mod.HOUR), "events": 1}]
+    seen = []
+    with feed.db:
+        for i in range(20):
+            cat = "经济" if i < 8 else "政治"
+            m = {**historic_market, "category": cat, "event": f"e{i}"}
+            feed.db.execute("INSERT INTO event_jobs VALUES(?,?,?,NULL,'{}',0,0,?)",
+                            (cat,m["event"],json.dumps(m),2**62))
+    monkeypatch.setattr(feed, "_enqueue", lambda *_: None)
+    def history(job):
+        cat, event = job[:2]
+        seen.append((cat,event))
+        return cat,event,None,{},True,0
+    monkeypatch.setattr(feed, "_history_page", history)
+    try:
+        feed.refresh_history(NOW, cohorts)
+        assert sum(c=="经济" for c,_ in seen)==8 and sum(c=="政治" for c,_ in seen)==8
+        assert len(set(seen)) == 16
+        assert feed.history_focus["extra_pages"] == 8
+    finally:
+        feed.close()

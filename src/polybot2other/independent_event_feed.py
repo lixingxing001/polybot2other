@@ -203,6 +203,7 @@ class IndependentEventFeed:
         self.last_event_scan = {}
         self.last_market_scan = {}
         self.history_errors = []
+        self.history_focus = {}
         self.fee_cache = {}
         self.fee_lock = Lock()
         self.history_lock = Lock()
@@ -344,7 +345,7 @@ class IndependentEventFeed:
             "condition": market["condition"],
             "taker_only": "true",
             "side": "BUY",
-            "limit": 200,
+            "limit": 400,
         }
         if cursor:
             params["cursor"] = cursor
@@ -356,11 +357,37 @@ class IndependentEventFeed:
             raise ValueError("历史成交流未按游标连续推进")
         return category, event, new_cursor, best, done, (0 if done else oldest)
 
-    def refresh_history(self, now):
+    def refresh_history(self, now, needs=()):
         with self.history_lock:
-            return self._refresh(now)
+            return self._refresh(now, needs)
 
-    def _refresh(self, now):
+    @staticmethod
+    def _target_rank(job, needs):
+        """Price and side are knowable only from prints at the historical observation time."""
+        category, _, raw, _, best, _, _, cutoff = job
+        market = json.loads(raw)
+        best = json.loads(best)
+        # Do not use the official payout, final prices, or prints after the anchor to rank jobs.
+        rank = 0
+        for target in needs:
+            if target["category"] != category:
+                continue
+            hours = next(h for _, h, label in HORIZONS if label == target["horizon_band"])
+            anchor = market["end"] - hours * HOUR
+            if not market["opened"] <= anchor < market["closed"] or cutoff < anchor - HOUR:
+                continue
+            token = market["tokens"][market["outcomes"].index(target["side"])]
+            observation = best.get(f"{token}/{hours}")
+            if observation:
+                # Already complete, or known to lie in a different band.
+                if observation[0] > cutoff or price_band(observation[2]) != target["price_band"]:
+                    continue
+                rank = max(rank, 2)
+            else:
+                rank = max(rank, 1)
+        return rank
+
+    def _refresh(self, now, needs):
         errors = []
         catalogs_read = 0
         with self.db:
@@ -385,9 +412,45 @@ class IndependentEventFeed:
                 self.db.execute(
                     "INSERT OR REPLACE INTO event_state VALUES('turn',?)", (turn + 2,)
                 )
+            # One extra catalog slot rotates among categories with distinct under-sampled
+            # live parent events. A persistent week cursor never depends on historical wins.
+            focus = None
+            if needs:
+                categories = {n["category"] for n in needs}
+                progress = dict(self.db.execute("SELECT key,value FROM event_state WHERE key LIKE 'focus-%'"))
+                recent = lambda cat: progress.get("focus-last-" + cat, 0)
+                cat_index, focus = min(
+                    ((i, name) for i, (_, name) in enumerate(CATEGORIES) if name in categories),
+                    key=lambda pair: (recent(pair[1]), -sum(n["events"] for n in needs if n["category"] == pair[1]), pair[0]),
+                )
+                cycle = progress.get("focus-turn-" + focus, 0)
+                local_pending = self.db.execute(
+                    "SELECT count(*) FROM event_jobs WHERE category=? AND done=0", (focus,)
+                ).fetchone()[0]
+                if local_pending < 120:
+                    try:
+                        # Start eight weeks back; cover each available week before deep pages.
+                        self._enqueue(now, cat_index + (cycle + 1) * len(CATEGORIES))
+                        catalogs_read += 1
+                        self.db.execute("INSERT OR REPLACE INTO event_state VALUES(?,?)", ("focus-turn-" + focus, cycle + 1))
+                    except REMOTE_ERRORS as exc:
+                        errors.append(exc)
+                self.db.execute("INSERT OR REPLACE INTO event_state VALUES(?,?)", ("focus-last-" + focus, now))
+        # Keep eight unbiased FIFO pages. Additional pages target categories and
+        # feasible anchors, preferring unfinished evidence matching side and band.
         jobs = self.db.execute(
             "SELECT * FROM event_jobs WHERE done=0 ORDER BY last_run, rowid LIMIT 8"
         ).fetchall()
+        targeted = []
+        if focus:
+            focus_needs = [n for n in needs if n["category"] == focus]
+            available = self.db.execute(
+                "SELECT * FROM event_jobs WHERE category=? AND done=0 ORDER BY last_run,rowid", (focus,)
+            ).fetchall()
+            shared = {(j[0], j[1]) for j in jobs}
+            ranked = [(self._target_rank(j, focus_needs), j) for j in available if (j[0], j[1]) not in shared]
+            targeted = [j for rank, j in sorted(ranked, key=lambda r: -r[0]) if rank][:8]
+            jobs.extend(targeted)
         successes = 0
         with ThreadPoolExecutor(max_workers=3) as pool:
             for job, future in [(j, pool.submit(self._history_page, j)) for j in jobs]:
@@ -414,6 +477,13 @@ class IndependentEventFeed:
             "SELECT market,best,cutoff FROM event_jobs WHERE best!='{}'"
         ):
             samples.extend(points(json.loads(raw), json.loads(best), cutoff))
+        cohort_keys = {(n["category"], n["side"], n["price_band"], n["horizon_band"]) for n in needs}
+        self.history_focus = {
+            "as_of": now, "cohorts": len(needs), "category": focus, "extra_pages": len(targeted),
+            "successful_pages": successes,
+            "matching_events": len({s["event"] for s in samples if
+                (s["category"], s["side"], s["price_band"], s["horizon_band"]) in cohort_keys}),
+        }
         return samples
 
     @staticmethod

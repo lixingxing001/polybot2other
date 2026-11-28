@@ -32,7 +32,16 @@
       <thead><tr><th>信号时间（北京）</th><th>方向</th><th>处理结果</th><th>买入均价</th>
       <th>实际支出（含费）</th><th>手续费</th><th>扣费后盈亏</th></tr></thead><tbody></tbody></table></div>
       <p class="caption observer-empty">正在读取最近信号</p>`;
-    root.append(styles, observer, content);
+    const control = document.createElement("section");
+    control.className = "panel observer price-control";
+    control.setAttribute("aria-label", "校准限价对照");
+    control.innerHTML = `<div class="section-title"><h2>校准限价对照</h2></div>
+      <p class="muted">独立模拟资金 $1,000。用原信号观察组已成交、已结算的场次校准分数。与原组共用首次委托盘口、到达盘口和单笔额度，单独计算限价、成交和盈亏。</p>
+      <div class="observer-metrics"></div><p class="caption control-calibration"></p>
+      <p class="caption control-pair"></p><div class="table-scroll" tabindex="0" aria-label="近期校准限价决定"><table>
+        <thead><tr><th>信号时间（北京）</th><th>方向</th><th>处理结果</th><th>保守概率</th><th>限价</th><th>含费成本</th><th>已结盈亏</th></tr></thead><tbody></tbody></table></div>`;
+    control.hidden = true;
+    root.append(styles, control, observer, content);
   }
 
   const timeFormat = new Intl.DateTimeFormat("zh-CN", {
@@ -43,7 +52,42 @@
   const money = (value, places = 2) => value == null ? "—" :
     (value < 0 ? "−$" : "$") + Math.abs(value).toFixed(places);
 
+  function showPriceControl(data) {
+    const panel = observer.parentNode.querySelector(".price-control");
+    const c = data.price_control;
+    panel.hidden = !c;
+    if (!c) return;
+    const summary = c.summary, train = c.calibration;
+    const pct = v => Number.isFinite(v) ? (100*v).toFixed(1) + "%" : "—";
+    const err = v => Number.isFinite(v) ? v.toFixed(3) : "—";
+    const metrics = [["收到新信号", summary.signals], ["模拟发单", summary.attempts], ["成交", summary.fills],
+      ["已结算", summary.settled], ["已结净盈亏", money(summary.pnl)], ["可用现金", money(summary.available)]];
+    panel.querySelector(".observer-metrics").replaceChildren(...metrics.map(([name, value]) => {
+      const group = document.createElement("div"), label = document.createElement("span"), n = document.createElement("strong");
+      label.textContent = name; n.textContent = value;
+      if (name === "已结净盈亏") n.className = summary.pnl > 0 ? "positive" : summary.pnl < 0 ? "negative" : "";
+      group.append(label,n); return group;
+    }));
+    panel.querySelector(".control-calibration").textContent = "校准样本 " + (train.n ?? "—") + " 个已成交市场 · 逐时验证 "
+      + (train.validation_n ?? "—") + " 场 · Brier 误差（越低越好）校准 " + err(train.brier)
+      + " / 原分数 " + err(train.raw_brier) + " · " + train.reason;
+    panel.querySelector(".control-pair").textContent = "开始 " + bjTime(c.start_at) + "（北京） · 当前单笔上限 "
+      + money(data.stake) + " · 同期原信号观察组已结 " + c.paired_baseline.settled + " 笔，净盈亏 "
+      + money(c.paired_baseline.pnl) + (c.recent.length ? "" : " · 等待启动后的首个新信号。");
+    const rows = c.recent.map(r => {
+      const tr = document.createElement("tr");
+      for (const value of [bjTime(r.decision_at), r.side === "Up" ? "涨" : "跌", r.reason, pct(r.prediction.lower),
+        Number.isFinite(r.price_limit) ? (r.price_limit*100).toFixed(2) + "¢" : "—", r.qty ? money(r.cost) : "—", money(r.pnl)]) {
+        const td = tr.insertCell(); td.textContent = value;
+      }
+      return tr;
+    });
+    panel.querySelector("tbody").replaceChildren(...rows);
+    panel.querySelector(".table-scroll").hidden = !rows.length;
+  }
+
   function showObserver(data) {
+    showPriceControl(data);
     const s = data.summary;
     observer.querySelector(".observer-limit").textContent = Number.isFinite(data.stake)
       ? " 当前单笔含费上限 " + money(data.stake) + "。" : "";

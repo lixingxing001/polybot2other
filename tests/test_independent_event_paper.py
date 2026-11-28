@@ -157,7 +157,7 @@ def test_worker_scans_without_wallet_and_records_a_decision(tmp_path):
             calls.append("discover")
             return [m]
 
-        def refresh_history(self, now):
+        def refresh_history(self, now, needs=()):
             return [1, 2, 3]
 
         def book(self, market, token):
@@ -215,7 +215,7 @@ def test_cold_scan_publishes_heartbeat_while_public_sources_are_slow(tmp_path):
             gate.wait(2)
             return []
 
-        def refresh_history(self, now):
+        def refresh_history(self, now, needs=()):
             gate.wait(2)
             return []
 
@@ -294,3 +294,47 @@ def test_decision_window_uses_latest_in_scope_results_without_replaying_history(
     finally:
         worker.close()
         reopened.close()
+
+
+def test_affordable_skip_freezes_distinct_forward_forecast_and_settles_without_cash(tmp_path):
+    def no_edge(effective, quote):
+        return {**model(effective, quote), "allowed": False, "reason":"扣费后优势不足",
+                "p_estimate": .87, "p_lower": .82}
+    l = EventLedger(tmp_path / "test.db", NOW)
+    m = market()
+    m2 = {**market(2), "event":m["event"]}
+    try:
+        assert buy(l, m, estimate=no_edge)["decision"]=="SKIP"
+        buy(l, m2, cycle=2, estimate=no_edge)
+        assert l.snapshot(NOW)["forward_validation"]["recorded"]==1
+        assert l.forecasts_due(m["end"]-1)==[] and l.forecasts_due(m["end"]) == [m]
+        assert l.settle(m2, dict(zip(m2["tokens"],(0,1))),NOW+31_000) is False
+        assert l.settle(m, dict(zip(m["tokens"],(0,1))),NOW+31_000) is False
+        assert l.forecasts_due(m["end"]) == []
+        assert not l.settle(m, dict(zip(m["tokens"],(1,0))),NOW+41_000)
+        snap=l.snapshot(NOW+41_000)
+        f=snap["forward_validation"]
+        assert f["scored"]==1 and f["void"]==0
+        assert f["model_brier"]==pytest.approx(.87**2) and f["market_brier"]==pytest.approx(.89**2)
+        assert snap["accounts"][0]["cash"]==100 and snap["counts"]["buys"]==0
+    finally:
+        l.close()
+
+
+def test_history_needs_counts_independent_recent_parents_and_ignores_winners(tmp_path):
+    from polybot2other.independent_event_feed import horizon_band
+    m = market()
+    l = EventLedger(tmp_path/"db", NOW)
+    w = EventWorker(l, object(), clock=lambda: NOW)
+    expiry = NOW//1000 + 24*3600
+    entry = dict(condition="c", token="t", at=NOW, end=expiry, event="e", price_band="99–<100¢",
+                 category="政治", side="No", horizon_band=horizon_band(expiry-NOW//1000), n=12, weeks=2, wins=12)
+    for i, update in enumerate([{}, {"wins":0}, {"event":"e2"}, {"event":"enough","n":40,"weeks":5},
+                                {"event":"stale","at":NOW-20*60_000-1}, {"event":"almost-due","end":NOW//1000+20}]):
+        w.sample_requests[(str(i),"t")]={**entry,**update}
+    try:
+        assert w.history_needs(NOW)==[dict(category="政治", side="No", price_band=entry["price_band"],
+                                           horizon_band=entry["horizon_band"], events=2)]
+    finally:
+        w.close()
+        l.close()

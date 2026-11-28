@@ -184,3 +184,36 @@ def test_worker_restart_time_fence_missing_feed_and_settlement_retry(monkeypatch
         assert published["mode"] == "PAPER_ONLY" and published["strategy_id"] == "ARCSINE_SPLIT_PAPER_V2"
     finally:
         w.close()
+
+
+@pytest.mark.parametrize("lead,wait", [(-10, 0), (0, 0), (316, 316), (500, 500), (501, 0)])
+def test_scan_waits_only_for_small_public_clock_lead(monkeypatch, tmp_path, lead, wait):
+    received = START * 1000 - 1000
+    now = [received]
+    monkeypatch.setattr(worker, "clock_ms", lambda: now[0])
+    delays = []
+
+    def sleep(seconds):
+        delays.append(round(seconds * 1000))
+        now[0] += delays[-1]
+
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+
+    class Quotes:
+        def market(self, start):
+            return market(start), .05
+
+        def books(self, m, rate):
+            return {m[s]: {"source_ms": received + lead, "received_ms": received}
+                    for s in ("up", "down")}
+
+    w = worker.SplitWorker(None, Quotes(), started_ms=received, reference_dir=tmp_path)
+    try:
+        _, books, _, times, errors = w.scan_market(START, received)
+        assert not errors and delays == ([wait] if wait else [])
+        assert times["books_ms"] == received
+        for q in books.values():
+            assert q == {"source_ms": received + lead, "received_ms": received}
+            assert worker.book_time_valid(q, now[0]) == (lead <= 500)
+    finally:
+        w.close()

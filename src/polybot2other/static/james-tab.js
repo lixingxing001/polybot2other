@@ -103,6 +103,16 @@
       metric("历史样本更新（北京）", time(h.history_ms)), metric("最近检查结算（北京）", time(h.settlement_ms)),
       metric("监测市场 / 历史校准记录", number(h.market_count) + " / " + number(h.sample_count)),
       metric("可用双边报价 / 已检查结果", number(h.quoted_outcomes) + " / " + number(h.checked_outcomes)));
+    const focus = h.history_focus;
+    if (focus?.category) byId("health").append(metric("历史采集优先类别", focus.category + " · " + number(focus.cohorts) + " 个待补样本组"));
+    const validation = data.forward_validation;
+    if (validation) {
+      byId("health").append(metric("前向概率验证（独立事件）",
+        "事前记录 " + number(validation.recorded) + " · 已评分 " + number(validation.scored)
+        + (validation.void ? " · 无效结算 " + number(validation.void) : "")));
+      if (validation.scored) byId("health").append(metric("概率误差 Brier（越低越好）",
+        "模型 " + number(validation.model_brier, 4) + " · 同期盘口中点 " + number(validation.market_brier, 4)));
+    }
     const taskNames = {discover: "发现市场", history: "更新历史", book: "读取盘口", settle: "检查结算"};
     const running = Object.entries(h.in_progress || {}).filter(([id, n]) => taskNames[id] && n > 0);
     if (running.length) byId("health").append(metric("正在处理", running.map(([id, n]) => taskNames[id] + " × " + number(n)).join(" · ")));

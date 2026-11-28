@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections import defaultdict
@@ -28,7 +29,7 @@ INSERT OR IGNORE INTO wallet VALUES(1,100000000);
 CREATE TABLE IF NOT EXISTS assets (
  token TEXT PRIMARY KEY, cond TEXT, title TEXT, slug TEXT, outcome TEXT, grp TEXT,
  leader INTEGER DEFAULT 0, leader_at INTEGER DEFAULT 0, shares INTEGER DEFAULT 0,
- basis INTEGER DEFAULT 0, mark INTEGER, mark_at INTEGER, payout INTEGER);
+ basis INTEGER DEFAULT 0, mark INTEGER, mark_at INTEGER, payout INTEGER, book_digest TEXT);
 CREATE TABLE IF NOT EXISTS signals (
  key TEXT PRIMARY KEY, token TEXT NOT NULL, tx TEXT NOT NULL, side TEXT NOT NULL,
  at INTEGER NOT NULL, seen_ms INTEGER NOT NULL, size INTEGER NOT NULL, price INTEGER NOT NULL,
@@ -93,6 +94,9 @@ class CopyLedger:
         if init:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.executescript(SCHEMA)
+            columns = {r[1] for r in self.db.execute("PRAGMA table_info(assets)")}
+            if "book_digest" not in columns:
+                self.db.execute("ALTER TABLE assets ADD COLUMN book_digest TEXT")
 
     @contextmanager
     def transaction(self):
@@ -327,11 +331,18 @@ class CopyLedger:
                 return
             if not -2000 <= ms - book["source_ms"] <= 60_000:
                 return
+            digest = hashlib.sha256(
+                json.dumps([book[k] for k in ("bids", "asks", "minimum", "tick")]).encode()
+            ).hexdigest()
+            # Mark-only and execution workers share this watermark. Conflicting books
+            # with the same exchange timestamp cannot safely restore consumed depth.
+            if asset["mark_at"] == book["source_ms"] and digest != asset["book_digest"]:
+                return
             self.expire(ms // 1000)
             bid = book["bids"][0][0] if book["bids"] else None
             self.db.execute(
-                "UPDATE assets SET mark=?,mark_at=? WHERE token=?",
-                (bid, book["source_ms"], token),
+                "UPDATE assets SET mark=?,mark_at=?,book_digest=? WHERE token=?",
+                (bid, book["source_ms"], digest, token),
             )
             for side, levels in (("SELL", book["bids"]), ("BUY", book["asks"])):
                 displayed = dict(levels)
@@ -356,64 +367,78 @@ class CopyLedger:
                AND remaining>0 AND seen_ms<=? ORDER BY at,key""",
             (token, side, ms),
         ).fetchall()
-        if not signals or max(r["at"] for r in signals) < ms // 1000 - FOLLOW_SECS:
+        timely = []
+        for r in signals:
+            if book["source_ms"] >= max(r["at"] * 1000, r["seen_ms"]):
+                timely.append(r)
+            elif not r["reason"].startswith("小额累计"):
+                self._reasons([r], "等待看到信号后更新的盘口")
+        fresh_after = ms // 1000 - FOLLOW_SECS
+        if not any(r["at"] >= fresh_after for r in timely):
             return
         levels = book["asks"] if buy else book["bids"]
         if not levels:
-            self._reasons(signals, "盘口缺少可成交报价")
+            self._reasons(timely, "盘口缺少可成交报价")
             return
         # Only the best displayed level is executable in this simulation. Newly visible
         # depth replenishes capacity; an unchanged quote cannot be consumed twice.
         px, shown = levels[0]
         if px % book["tick"]:
             raise ValueError("盘口价格不符合最小价格单位")
-        eligible = []
-        for r in signals:
-            tolerance = min(5_000, r["price"] // 20)
-            if px <= r["price"] + tolerance if buy else px >= r["price"] - tolerance:
-                eligible.append(r)
-            elif r["at"] >= ms // 1000 - FOLLOW_SECS:
-                # Small intents can wait for a new fill even when the current price moved.
-                small = (
-                    affordable(r["remaining"], r["price"], fee)
-                    if buy
-                    else r["remaining"]
-                ) < book["minimum"]
-                self._reasons(
-                    [r],
-                    "小额累计 · 当前报价已偏离" if small else "当前报价偏离对方成交价",
-                )
-        if not eligible or not any(
-            r["at"] >= ms // 1000 - FOLLOW_SECS for r in eligible
-        ):
-            return
-        weights = [r["remaining"] for r in eligible]
-        qty = affordable(sum(weights), px, fee) if buy else sum(weights) // LOT * LOT
-        if qty < book["minimum"]:
-            self._reasons(eligible, "小额累计 · 未达市场最小份额")
-            return
         consumed = db.execute(
             "SELECT used FROM depth WHERE token=? AND side=? AND price=?",
             (token, side, px),
         ).fetchone()
-        qty = min(qty, max(0, shown - (consumed[0] if consumed else 0)) // LOT * LOT)
-        if qty < book["minimum"]:
-            self._reasons(eligible, "可用盘口深度不足")
+        available = max(0, shown - (consumed[0] if consumed else 0)) // LOT * LOT
+        eligible = timely
+        while any(r["at"] >= fresh_after for r in eligible):
+            weights = [r["remaining"] for r in eligible]
+            qty = affordable(sum(weights), px, fee) if buy else sum(weights) // LOT * LOT
+            if qty < book["minimum"]:
+                self._reasons(eligible, "小额累计 · 未达市场最小份额")
+                return
+            qty = min(qty, available)
+            if qty < book["minimum"]:
+                self._reasons(eligible, "可用盘口深度不足")
+                return
+            gross = cost(px, qty) if buy else px * qty // SCALE
+            charge = fee_for(qty, px, fee)
+            net = gross + charge if buy else gross - charge
+            if net <= 0:
+                self._reasons(eligible, "手续费超过本次成交金额")
+                return
+            used = distribute(net if buy else qty, weights)
+            quantities = distribute(qty, used) if buy else used
+            fees = distribute(charge, used if buy else quantities)
+            notionals = (
+                [n - f for n, f in zip(used, fees)]
+                if buy
+                else distribute(gross, quantities)
+            )
+            # Enforce each source fill's own limit on exactly the cash and shares
+            # that would be booked, including fee and allocation rounding.
+            accepted = []
+            for r, shares, g, f in zip(eligible, quantities, notionals, fees):
+                tolerance = min(5_000, r["price"] // 20)
+                ok = (
+                    (g + f) * SCALE <= shares * (r["price"] + tolerance)
+                    if buy
+                    else (g - f) * SCALE >= shares * (r["price"] - tolerance)
+                )
+                if ok:
+                    accepted.append(r)
+                elif r["at"] >= fresh_after:
+                    intent_size = (
+                        affordable(r["remaining"], r["price"], fee) if buy else r["remaining"]
+                    )
+                    small = intent_size < book["minimum"]
+                    reason = "含费买价偏离对方成交价" if buy else "扣费后卖价偏离对方成交价"
+                    self._reasons([r], ("小额累计 · " if small else "") + reason)
+            if len(accepted) == len(eligible):
+                break
+            eligible = accepted
+        else:
             return
-        gross = cost(px, qty) if buy else px * qty // SCALE
-        charge = fee_for(qty, px, fee)
-        net = gross + charge if buy else gross - charge
-        if net <= 0:
-            self._reasons(eligible, "手续费超过本次成交金额")
-            return
-        used = distribute(net if buy else qty, weights)
-        quantities = distribute(qty, used) if buy else used
-        fees = distribute(charge, used if buy else quantities)
-        notionals = (
-            [n - f for n, f in zip(used, fees)]
-            if buy
-            else distribute(gross, quantities)
-        )
         pnl = self.position_fill(token, side, qty, net)
         db.execute(
             "INSERT INTO fills(token,side,ms,book_ms,price,qty,gross,fee,pnl) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -575,6 +600,7 @@ class CopyLedger:
                 "market_cap": MARKET_CAP,
                 "group_cap": GROUP_CAP,
                 "follow_seconds": FOLLOW_SECS,
+                "fee_inclusive_slippage": True,
             },
             "account": {
                 "cash": cash,

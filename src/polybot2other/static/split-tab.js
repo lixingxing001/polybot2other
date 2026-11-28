@@ -5,7 +5,7 @@
   };
   const actionNames = {
     SPLIT: "拆分", POST: "挂出卖单", SIGNAL: "收到公开卖出", BUY: "模拟买入",
-    SELL: "模拟卖出", SKIP: "跳过", RESET: "重置排队", SETTLE: "官方结算",
+    CANCEL: "撤回挂单", SELL: "模拟卖出", SKIP: "跳过", RESET: "重置排队", SETTLE: "官方结算",
   };
   const fills = new Set(["BUY", "SELL", "SETTLE"]);
   const beijing = new Intl.DateTimeFormat("zh-CN", {
@@ -122,6 +122,15 @@
         ["其中挂卖成本", money(account.reserved)], ["模拟成交笔数", number(account.fills)],
       ]) metrics.append(metric(label, value));
       card.append(profit, metrics);
+      if (Number.isFinite(account.risk_from_start)) {
+        const caption = "自北京时间 " + time(account.risk_from_start * 1000) + " 开盘的市场起";
+        const rule = id === "split"
+          ? "一侧售完后，如果剩余买盘足以回收本金，就先撤单，再按下一份新鲜盘口扣费卖出所需份额。"
+          : "按可用现金、保守胜率和含费买价计算四分之一凯利仓位，受本场额度限制。";
+        card.append(el("p", caption + "，" + rule, "split-rule"),
+          el("p", "新规则已结 " + number(account.risk_settled) + " 场 · 净盈亏 "
+            + (account.risk_settled ? money(account.risk_pnl, true) : "待首场结算"), "split-rule"));
+      }
       if (account.missing_marks > 0) {
         card.append(el("p", number(account.missing_marks) + " 项持仓缺少估值所需的买价。", "split-warning"));
       }
@@ -196,10 +205,10 @@
     if (first) note.replaceChildren(market(first.slug), " · ", el("strong", label(first)), " · " + (first.reason || "等待决策依据"));
     else note.textContent = "尚无自主方向判断。等待本场开盘价、最新参考价及盘口。";
     table("directions", ["判断时间（北京）", "市场（北京）", "结果", "评估方向", "原因", "开盘目标价", "BTC 参考价",
-      "参考时间（北京）", "剩余秒数", "历史样本", "估计胜率", "保守下限", "卖一", "含费可成交价", "优势", "本场额度"],
+      "参考时间（北京）", "剩余秒数", "历史样本", "估计胜率", "保守下限", "卖一", "含费可成交价", "优势", "本场上限", "本次风险预算"],
       rows, r => [time(r.at_ms), market(r.slug), label(r), direction(r.side), el("span", r.reason || "—", "split-evidence"),
         money(r.target_price), money(r.reference_price), time(r.reference_ms), number(r.seconds_left), number(r.samples),
-        pct(r.probability), pct(r.lower_bound), price(r.ask), price(r.all_in_price), gap(r.edge), money(r.budget_usd)], "暂无各场判断明细。");
+        pct(r.probability), pct(r.lower_bound), price(r.ask), price(r.all_in_price), gap(r.edge), money(r.budget_usd), money(r.risk_budget_usd)], "暂无各场判断明细。");
   }
 
   function archive(data) {

@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 
+from . import tail_intraday_direct
 from .tail_intraday_market import ENTRY_GRACE, INTERVAL, SELECTION, upcoming
 from .tail_ledger import BOOKING, TailLedger, encode
 from .tail_market import NY, SCALE, STAKE, period
@@ -60,7 +61,7 @@ def baseline_periods(snapshot, now):
 class IntradayLedger(TailLedger):
     def __init__(self, path):
         super().__init__(path)
-        self.db.executescript(SCHEMA)
+        self.db.executescript(SCHEMA + tail_intraday_direct.SCHEMA)
 
     def start_at(self, now):
         slot = now // INTERVAL * INTERVAL
@@ -255,6 +256,7 @@ class IntradayLedger(TailLedger):
                 "stake": STAKE / SCALE,
                 "interval": INTERVAL,
                 "accounts": cls._accounts(db, now),
+                "direct": tail_intraday_direct.snapshot(db),
                 "coverage": totals,
                 "decisions": recent,
                 "orders": orders,

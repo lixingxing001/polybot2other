@@ -451,3 +451,62 @@ def test_proxy_reads_fixed_intraday_history_path_and_checks_returned_slot():
                 handler._send_json.assert_called_once_with(payload,True)
             else:
                 assert handler._send_error_json.call_args.args[0]==HTTPStatus.SERVICE_UNAVAILABLE
+
+
+@pytest.mark.parametrize("after", ["buy", "stale", "moved", "thin", "late", "fee", "future"])
+def test_direct_comparison_prices_real_arrival_and_keeps_separate_wallet(tmp_path, monkeypatch, after):
+    from decimal import Decimal
+    from polybot2other import tail_intraday_direct as direct
+    from polybot2other.tail_intraday_market import SELECTION
+
+    view, before = signal(CUT)
+    view["selection_policy"] = SELECTION
+    clock = [CUT * 1000 + 1000]
+    monkeypatch.setattr(direct.time, "time_ns", lambda: clock[0] * 1_000_000)
+    monkeypatch.setattr(direct.time, "sleep", lambda sec: clock.__setitem__(0, clock[0] + int(sec * 1000)))
+
+    class Public:
+        def fee(self, row):
+            assert row["condition_id"] == M["condition"]
+            return Decimal("0.5" if after == "fee" else "0.01"), 1
+
+        def book(self, market):
+            assert market["token"] == M["token"]
+            return {**before, "source_ms": before["source_ms"] if after == "stale" else clock[0] + (700 if after == "future" else 0),
+                    "received_ms": (CUT + ENTRY_GRACE) * 1000 if after == "late" else clock[0],
+                    "asks": [[52_000 if after == "moved" else 50_000, (4 if after == "thin" else 220) * SCALE]]}
+
+        def resolution(self, row):
+            return {"payout": SCALE, "condition": row["condition_id"], "token": row["token"],
+                    "official_status": "resolved"}
+
+    with closing(IntradayLedger(tmp_path / "d.db")) as ledger:
+        feed = Public()
+        ledger.record_slot(view, before, clock[0])
+        direct.compare(ledger.db, feed, view, before)
+        d = direct.snapshot(ledger.db)
+        assert d["checks"] == 1
+        assert d["fills"] == (after == "buy")
+        assert ledger.snapshot(ledger.path, CUT + 2)["coverage"]["fills"] == 0
+        if after != "buy":
+            assert d["available"] == 1000 and d["last"]["reason"]
+            if after == "fee":
+                assert "含费买价" in d["last"]["reason"]
+            if after == "thin":
+                assert "最少要求" in d["last"]["reason"]
+            return
+        entry = d["entries"][0]
+        assert 0 < entry["fee"] < entry["spent"] <= 5 * SCALE
+        assert entry["qty"] * 50_000 // SCALE + entry["fee"] == entry["spent"]
+        direct.compare(ledger.db, feed, view, before)
+        direct.compare(ledger.db, feed, {**view, "cut": CUT + 300}, before)
+        assert direct.snapshot(ledger.db)["fills"] == 1
+        assert direct.snapshot(ledger.db)["checks"] == 2
+    with closing(IntradayLedger(tmp_path / "d.db")) as again:
+        direct.resolve(again.db, feed, END)
+        direct.resolve(again.db, feed, END + 600)
+        settled = direct.snapshot(again.db)
+        assert settled["closed"] == settled["fills"] == 1
+        assert settled["realized"] == (entry["qty"] - entry["spent"]) / SCALE
+        assert settled["open_cost"] == 0
+        assert settled["available"] == 1000 + settled["realized"]
