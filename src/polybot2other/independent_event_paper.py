@@ -12,13 +12,21 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
-from .event_price_benchmark import DELAY_MS, DEADLINE_MS
+from .event_price_benchmark import DELAY_MS, DEADLINE_MS, RETRY_MS
 from .independent_event_feed import EDGE, FOCUS_SAMPLE_LIMIT, MIN_EVENTS, MIN_WEEKS, horizon_band, minimum_samples
 from .independent_event_ledger import STRATEGY, EventLedger
 
 ERRORS = (OSError, HTTPException, ValueError, TypeError, LookupError, ArithmeticError, RuntimeError)
 DECISION_WINDOW_MS = 90_000
+
+
+def confirmation_retryable(exc):
+    if isinstance(exc, HTTPError):
+        return exc.code in (408, 429) or 500 <= exc.code <= 599
+    return (isinstance(exc, (TimeoutError, ConnectionError, URLError, HTTPException)) or
+            isinstance(exc, ValueError) and str(exc) == "盘口已过期")
 
 
 def clock_ms():
@@ -132,6 +140,8 @@ class EventWorker:
                     self.samples = result
                     self.health.update(history_ms=now, sample_count=len(result),
                                        history_focus=getattr(self.feed, "history_focus", {}))
+                elif kind == "mark" or (kind == "book" and now >= args[0]["end"] * 1000):
+                    self.ledger.mark_open_assets(*args, result, now)
                 elif kind == "book":
                     self._decide(args, now, cycle, result)
                 elif kind == "benchmark":
@@ -146,18 +156,19 @@ class EventWorker:
                     "discover": "发现市场",
                     "history": "校准样本",
                     "book": "盘口或概率",
+                    "mark": "持仓估值盘口",
                     "benchmark": "基准确认盘口",
                     "settle": "官方结果",
                 }[kind]
                 error = f"{label} · {str(exc)[:125] or type(exc).__name__}"
-                if kind == "book" and isinstance(exc, ValueError) and str(exc) == "盘口已过期":
+                if kind in {"book", "mark"} and isinstance(exc, ValueError) and str(exc) == "盘口已过期":
                     self.errors.pop(key, None)
                 else:
                     self.errors[key] = error
-                if kind == "book":
+                if kind == "book" and now < args[0]["end"] * 1000:
                     self._decide(args, now, cycle, None, error)
                 elif kind == "benchmark":
-                    self.ledger.benchmark.read_book(*args, None, now, error)
+                    self.ledger.benchmark.read_book(*args, None, now, error, retryable=confirmation_retryable(exc))
                     self.errors.pop(key, None)
                 if kind in {"discover", "history"}:
                     self.next_due[key] = min(self.next_due[key], now + 15_000)
@@ -171,10 +182,10 @@ class EventWorker:
         if ("history",) not in self.tasks and now >= self.next_due.get(("history",), 0):
             self._submit(("history",), self.history_pool, self.feed.refresh_history,
                          (now // 1000, self.history_needs(now)), now, 45_000)
-        held = {m["condition"]: m for m in self.ledger.holdings()}
-        available = {**self.markets, **held}
+        assets = {(m["condition"], token): m for m, token in self.ledger.open_assets()}
+        held = {cond: m for (cond, _), m in assets.items()}
         keys = {}
-        for cond, m in available.items():
+        for cond, m in self.markets.items():
             if m["end"] * 1000 > now:
                 for token in m["tokens"]:
                     keys[("book", cond, token)] = (m, token)
@@ -187,23 +198,34 @@ class EventWorker:
             if row["state"] == "PENDING":
                 if now > row["first_ms"] + DEADLINE_MS:
                     self.ledger.benchmark.expire(now)
-                elif now >= row["first_ms"] + DELAY_MS:
+                elif now >= m["end"] * 1000:
+                    self.ledger.benchmark.read_book(m, token, None, now, "市场已到期")
+                elif now >= max(row["first_ms"] + DELAY_MS, row["next_ms"]):
                     keys[key] = (m, token)
                     urgent[key] = row["first_ms"]
-            elif now >= m["end"] * 1000:
+            else:
+                assets[cond, token] = m
                 due_forecasts[cond] = m
-            elif cond not in available:
-                keys[key] = (m, token)
+                if now >= m["end"] * 1000:
+                    held[cond] = m
+        # A scheduled end can be kickoff. Continue valuing the shares we own
+        # while waiting for the official payout, without sending an entry signal.
+        for (cond, token), m in assets.items():
+            if ("book", cond, token) not in keys:
+                keys[("mark", cond, token)] = (m, token)
         for cond, m in (due_forecasts | held).items():
             keys[("settle", cond)] = (m,)
         # Farm out each order-book read separately so that a slow market never
         # makes a faster market's already-returned quote look current.
         for kind, cap, pool, method, period in (
+            ("mark", 2, self.book_pool, self.feed.book, self.poll * 1000),
             ("book", 6, self.book_pool, self.feed.book, self.poll * 1000),
-            ("benchmark", 3, self.benchmark_pool, self.feed.book, self.poll * 1000),
+            ("benchmark", 3, self.benchmark_pool, self.feed.book, RETRY_MS),
             ("settle", 2, self.settle_pool, self.feed.resolution, 45_000),
         ):
             free = cap - sum(key[0] == kind for key in self.tasks)
+            if pool is self.book_pool:
+                free = min(free, 6 - sum(key[0] in {"mark", "book"} for key in self.tasks))
             candidates = sorted(
                 (
                     k
@@ -213,10 +235,12 @@ class EventWorker:
                 key=lambda k: (k not in urgent, urgent.get(k, 0), self.next_due.get(k, 0), k[1] not in held, k),
             )
             for key in candidates[: max(0, free)]:
+                if kind == "benchmark" and not self.ledger.benchmark.start_confirmation(key[1], key[2], now):
+                    continue
                 self._submit(key, pool, method, keys[key], now,
                              300_000 if kind == "settle" and key[1] not in held else period)
         for key in list(self.next_due):
-            if key[0] in {"book", "settle", "benchmark"} and key not in keys and key not in self.tasks:
+            if key[0] in {"book", "mark", "settle", "benchmark"} and key not in keys and key not in self.tasks:
                 self.next_due.pop(key, None)
                 self.errors.pop(key, None)
                 self.latest_decisions.pop(key, None)
@@ -268,7 +292,7 @@ class EventWorker:
         )
         ongoing = {
             kind: sum(key[0] == kind for key in self.tasks)
-            for kind in ("discover", "history", "book", "settle", "benchmark")
+            for kind in ("discover", "history", "book", "mark", "settle", "benchmark")
         }
         return {
             **self.ledger.snapshot(now),

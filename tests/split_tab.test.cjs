@@ -171,7 +171,8 @@ test("new direction decisions use BTC prices and the old copy book is only shown
   const snapshot = {mode:"PAPER_ONLY",strategy_id:"ARCSINE_SPLIT_PAPER_V2",positions:[],
     health:{ok:true,heartbeat_ms:at,books_ms:at,tape_ms:at,reference_ms:at},
     recent:[archived],accounts:[
-      {id:"split",settled_events:2,settled_pnl:-2,settled_drawdown:3.5,fees:0,rebates:0,skipped:1,unfilled_events:2},
+      {id:"split",settled_events:2,settled_pnl:-2,settled_drawdown:3.5,fees:0,rebates:0,skipped:1,unfilled_events:2,
+        calibration_from_start:1800000000,calibration_settled:0,calibration_pnl:0,current_split_budget:1.27},
       {id:"direction",settled_events:0,fees:.027,rebates:0,skipped:4}],
     direction_decisions:[{slug,at_ms:at,side:"Down",action:"BUY",reason:"含费优势合格",target_price:60000,reference_price:59900,
       reference_ms:at,seconds_left:62,samples:82,probability:.63,lower_bound:.55,ask:.49,all_in_price:.50,edge:.05,budget_usd:10}],
@@ -183,6 +184,7 @@ test("new direction decisions use BTC prices and the old copy book is only shown
   assert.match(content("status"), /正在观察/);
   assert.match(content("research"), /−\$2.00\$3.50\$0.0000\$0.00/);
   assert.match(content("research"), /最近判断为跳过 4 场/);
+  assert.match(content("accounts"), /本次调整后已结 0 场 · 净盈亏 待首场结算.*新场拟拆 \$1.27/);
   assert.match(content("directions"), /模拟买跌.*含费优势合格.*82.*63%55%49¢50¢\+5 个百分点/);
   assert.match(content("direction-last"), /模拟买跌/);
   assert.match(content("archive-account"), /\+\$25.00/);

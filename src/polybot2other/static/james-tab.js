@@ -115,7 +115,7 @@
       if (validation.scored) byId("health").append(metric("概率误差 Brier（越低越好）",
         "模型 " + number(validation.model_brier, 4) + " · 同期盘口中点 " + number(validation.market_brier, 4)));
     }
-    const taskNames = {discover: "发现市场", history: "更新历史", book: "读取盘口", benchmark: "确认基准盘口", settle: "检查结算"};
+    const taskNames = {discover: "发现市场", history: "更新历史", book: "读取盘口", mark: "更新持仓估值", benchmark: "确认基准盘口", settle: "检查结算"};
     const running = Object.entries(h.in_progress || {}).filter(([id, n]) => taskNames[id] && n > 0);
     if (running.length) byId("health").append(metric("正在处理", running.map(([id, n]) => taskNames[id] + " × " + number(n)).join(" · ")));
     const error = byId("errors");
@@ -187,14 +187,33 @@
 
   function benchmark(b, strictFills) {
     const card = el("section", null, "panel james-account"), metrics = el("dl", null, "james-metrics");
+    const confirmation = Number.isFinite(b.confirmation_retry_seconds)
+      ? "至少 1 秒后取价。遇到旧报价或读取中断，间隔至少 " + number(b.confirmation_retry_seconds)
+        + " 秒再查。30 秒内第一份时间有效的盘口按原限价和预算决定是否成交。"
+      : "至少 1 秒后重新读取卖盘，30 秒内只确认一次。";
     card.append(el("h3", "高价基准 · 独立 $100 模拟账户"),
-      el("p", "首次发现卖价 80¢ 至不足 97¢、七天内截止的事件时，记录方向和限价。至少 1 秒后重新读取卖盘，30 秒内只确认一次。成交后持有至官方结算。", "james-rule"),
+      el("p", "首次发现卖价 80¢ 至不足 97¢、七天内截止的事件时，记录方向和限价。" + confirmation + "成交后持有至官方结算。", "james-rule"),
       el("p", "目标每笔 $2，若低于市场最低份额则按最低份额，含费最多 $10。同一父事件只尝试一次，每类最多占用 $20，总计最多 $80，至少预留 $20。", "james-rule"));
-    for (const [label, value] of [["严格组模拟买入", number(strictFills)], ["基准模拟买入", number(b.fills)],
-      ["已实现净盈亏", pnl(b.realized)], ["持仓浮动盈亏", pnl(b.unrealized)], ["账户净值", money(b.nav)],
-      ["可用现金", money(b.available)], ["等待确认预留", money(b.reserve)], ["未平仓含费成本", money(b.cost)],
-      ["已结算", number(b.settled)], ["确认中 / 错过", number(b.pending) + " / " + number(b.missed)]]) metrics.append(metric(label, value));
+    const fields = [["严格组模拟买入", number(strictFills)], ["基准模拟买入", number(b.fills)],
+      ["已实现净盈亏", pnl(b.realized)], ["全部持仓浮动盈亏", pnl(b.unrealized)], ["账户净值", money(b.nav)],
+      ["扣除待确认预留后的现金", money(b.available)], ["等待确认预留", money(b.reserve)], ["未平仓含费成本", money(b.cost)],
+      ["已结算", number(b.settled)], ["待盘口确认", number(b.pending)]];
+    if (Number.isFinite(b.risk_room)) fields.push(["全账户剩余开仓额度", money(b.risk_room)],
+      ["因额度不足未发单", number(b.budget_skips)], ["进入确认后未成交", number(b.execution_misses)]);
+    else fields.push(["累计错过", number(b.missed)]);
+    for (const [label, value] of fields) metrics.append(metric(label, value));
     card.append(metrics);
+    if (Number.isFinite(b.risk_room) && b.risk_room < 1) {
+      card.append(el("p", "剩余额度 " + money(b.risk_room) + "，低于单笔最低成交额 $1。持仓结算或待确认额度释放后，新事件可再参与。", "james-warn"));
+    }
+    if (Number.isFinite(b.marked_open) && b.marked_open < b.open) {
+      const note = el("p", null, "james-call");
+      note.append("当前有 " + number(b.marked_open) + " / " + number(b.open) + " 笔持仓有足量买盘");
+      if (b.marked_open > 0) note.append("，这些持仓的含费卖出估值为 " + money(b.marked_value)
+        + "，浮动盈亏 ", pnl(b.marked_value - b.marked_cost));
+      note.append("。其余 " + number(b.open - b.marked_open) + " 笔待报价，整组净值待定。");
+      card.append(note);
+    }
     const first = el("p", null, "james-call");
     if (b.first_fill) {
       const f = b.first_fill;
@@ -202,6 +221,20 @@
         + "（北京） · " + number(f.qty) + " 份 × " + price(f.price) + " · 含费 " + money(f.cost));
     } else first.textContent = "自 " + time(b.start_ms) + "（北京）起，等待首笔通过盘口确认的模拟成交。";
     card.append(first);
+    if (b.open_positions?.length) {
+      const wrap = el("div", null, "james-scroll"), t = el("table"), head = t.createTHead().insertRow();
+      for (const label of ["持仓市场 / 方向", "买入时间（北京）", "份额", "含费成本", "按买盘卖出估值", "浮动盈亏"])
+        head.append(el("th", label));
+      const body = t.createTBody();
+      for (const pos of b.open_positions) {
+        const tr = body.insertRow();
+        tr.insertCell().append(market(pos), " · " + pos.side);
+        for (const value of [time(pos.at), number(pos.shares), money(pos.cost), Number.isFinite(pos.value)
+          ? money(pos.value) : "待足量报价", pnl(pos.unrealized)]) tr.insertCell().append(value);
+      }
+      wrap.append(t);
+      card.append(el("h4", "当前基准持仓（" + number(b.open) + " 笔）"), wrap);
+    }
     if (b.recent.length) {
       const states = {PENDING:"确认中",MISSED:"错过",OPEN:"已买入",SETTLED:"已结算"};
       const wrap = el("div", null, "james-scroll"), t = el("table"), head = t.createTHead().insertRow();
@@ -209,9 +242,10 @@
       const body = t.createTBody();
       for (const r of b.recent) {
         const tr = body.insertRow(); tr.insertCell().append(time(r.at)); tr.insertCell().append(market(r), " · " + r.side);
-        for (const value of [states[r.state],r.reason,price(r.limit),r.shares ? money(r.cost) : "—",pnl(r.pnl)]) tr.insertCell().append(value);
+        const status = r.capacity_blocked ? "额度不足 · 未发单" : states[r.state];
+        for (const value of [status,r.reason,price(r.limit),r.shares ? money(r.cost) : "—",pnl(r.pnl)]) tr.insertCell().append(value);
       }
-      wrap.append(t);card.append(wrap);
+      wrap.append(t);card.append(el("h4", "最近入场判断"), wrap);
     }
     return card;
   }

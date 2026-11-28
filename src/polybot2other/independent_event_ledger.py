@@ -68,12 +68,41 @@ class EventLedger:
         self.db.close()
 
     def holdings(self):
+        return [market for market, _ in self.open_assets()]
+
+    def open_assets(self):
         return [
-            json.loads(p[0])
+            (json.loads(p["market"]), p["token"])
             for p in self.db.execute(
-                "SELECT market FROM event_positions WHERE closed_ms IS NULL ORDER BY opened_ms"
+                "SELECT market,token FROM event_positions WHERE closed_ms IS NULL ORDER BY opened_ms"
             )
         ]
+
+    def _mark_position(self, position, book):
+        bids = book["bids"]
+        self.db.execute(
+            """UPDATE event_positions SET bid=?,mark_ms=?,mark_value=?
+               WHERE condition=? AND closed_ms IS NULL AND (mark_ms IS NULL OR mark_ms<=?)""",
+            (bids[0][0] / SCALE if bids else None, book["source"], mark_value(book, position["qty"]),
+             position["condition"], book["source"]),
+        )
+
+    def mark_open_assets(self, market, token, raw, now_ms):
+        book = checked_book(raw, now_ms, mark_only=True)
+        with self.db:
+            self._mark_assets(market, token, book)
+
+    def _mark_assets(self, market, token, book):
+        pos = self.db.execute(
+            """SELECT condition,qty FROM event_positions
+               WHERE condition=? AND slug=? AND token=? AND closed_ms IS NULL""",
+            (market["condition"], market["slug"], token),
+        ).fetchone()
+        if pos:
+            self._mark_position(pos, book)
+        benchmark = self.benchmark.open_by_condition(market["condition"])
+        if benchmark and benchmark["token"] == token and json.loads(benchmark["market"])["slug"] == market["slug"]:
+            self.benchmark.mark(benchmark, book)
 
     def budget(self, event):
         row = self.db.execute(
@@ -145,11 +174,18 @@ class EventLedger:
                 "SELECT * FROM event_positions WHERE condition=? OR slug=?", (cond, slug)
             ).fetchone()
             book = None
-            if not issue:
+            if raw is not None:
                 try:
-                    book = checked_book(raw, now_ms)
+                    validated = checked_book(raw, now_ms, mark_only=True)
+                    if issue or not validated["bids"] or not validated["asks"]:
+                        self._mark_assets(market, token, validated)
+                        issue = issue or "缺少双边可交易报价"
+                    else:
+                        book = validated
                 except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
-                    issue = str(exc)[:120] or "盘口字段无效"
+                    issue = issue or str(exc)[:120] or "盘口字段无效"
+            else:
+                issue = issue or "尚无可核对盘口"
             if book:
                 record.update(
                     ask=book["asks"][0][0] / SCALE,
@@ -163,17 +199,7 @@ class EventLedger:
                     issue = "市场标识与既有账本不符"
                 elif position["token"] == token and position["closed_ms"] is None:
                     if book:
-                        self.db.execute(
-                            """UPDATE event_positions SET bid=?,mark_ms=?,mark_value=?
-                              WHERE condition=? AND (mark_ms IS NULL OR mark_ms<=?)""",
-                            (
-                                record["bid"],
-                                book["source"],
-                                mark_value(book, position["qty"]),
-                                cond,
-                                book["source"],
-                            ),
-                        )
+                        self._mark_position(position, book)
                     issue = issue or "已持有此合约，等待官方结算"
                 else:
                     issue = issue or "本市场已入场，本期仅买入一个结果"

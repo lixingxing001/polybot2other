@@ -10,7 +10,7 @@ BOOK_MAX_MS = 30_000
 RECEIPT_MAX_MS = 3_000
 
 
-def checked_book(raw, now):
+def checked_book(raw, now, *, mark_only=False):
     if not raw:
         raise ValueError("尚无可核对盘口")
     source, received, requested = (raw[k] for k in ("source_ms", "received_ms", "requested_ms"))
@@ -41,9 +41,9 @@ def checked_book(raw, now):
         ) != len(levels):
             raise ValueError("盘口档位或深度无效")
         book[side] = sorted(levels, reverse=side == "bids")
-    if not book["asks"] or not book["bids"]:
+    if not mark_only and (not book["asks"] or not book["bids"]):
         raise ValueError("缺少双边可交易报价")
-    if book["bids"][0][0] >= book["asks"][0][0]:
+    if book["asks"] and book["bids"] and book["bids"][0][0] >= book["asks"][0][0]:
         raise ValueError("盘口买卖报价交叉")
     return book
 

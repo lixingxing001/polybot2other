@@ -381,8 +381,6 @@ def test_price_benchmark_minimum_confirmation_dedupe_cash_and_payout(tmp_path):
     ({"asks":[[.91,30]]},2000),
     ({"asks":[[.90,4]]},2000),
     ({"requested_ms":NOW-100},2000),
-    ({"source_ms":NOW-500},2000),
-    ({"source_ms":NOW-200},2000),
     ({"bids":[]},2000),
     ({},31000),
 ])
@@ -396,6 +394,59 @@ def test_first_confirmation_failure_never_retries_or_moves_to_sibling(tmp_path,m
     s = ledger.snapshot(NOW+age+1500)["price_benchmark"]
     assert (s["fills"],s["missed"],s["checked"],s["available"],s["reserve"])==(0,1,1,100,0)
     ledger.close()
+
+
+def test_benchmark_old_quote_retries_with_fixed_limits_and_spacing_across_restart(tmp_path):
+    path = tmp_path / "retry"
+    m = market()
+    ledger = EventLedger(path, NOW)
+    buy(ledger, m, estimate=reject_price)
+    b = ledger.benchmark
+    assert not b.start_confirmation(m["condition"], "yes-0", NOW+999)
+    assert b.start_confirmation(m["condition"], "yes-0", NOW+1000)
+    # Price changed in a quote predating the signal. It has no authority to cancel or fill.
+    b.read_book(m, "yes-0", {**book(NOW+2100), "source_ms":NOW-100, "asks":[[.99,20]]}, NOW+2100)
+    first = dict(b.active()[0])
+    assert first["state"] == "PENDING" and first["next_ms"] == NOW+5100 and first["completed_ms"] is None
+    ledger.close()
+    ledger = EventLedger(path, NOW+4000)
+    b = ledger.benchmark
+    assert not b.start_confirmation(m["condition"], "yes-0", NOW+5099)
+    assert b.start_confirmation(m["condition"], "yes-0", NOW+5100)
+    b.read_book(m, "yes-0", book(NOW+5300), NOW+5300)
+    b.read_book(m, "yes-0", book(NOW+5500), NOW+5500)
+    row = b.active()[0]
+    assert row["state"] == "OPEN"
+    assert [row[k] for k in ("first_ms","reserved","limit_px","wanted")] == [first[k] for k in ("first_ms","reserved","limit_px","wanted")]
+    assert ledger.snapshot(NOW+5500)["price_benchmark"]["fills"] == 1
+    assert ledger.db.execute("SELECT attempts FROM event_price_confirmations").fetchone()[0] == 2
+    ledger.close()
+
+
+def test_benchmark_temporary_error_neither_extends_deadline_nor_reuses_price_after_failed_confirmation(tmp_path):
+    from http.client import RemoteDisconnected
+    from urllib.error import HTTPError
+    from polybot2other.independent_event_paper import confirmation_retryable
+    assert all(confirmation_retryable(e) for e in (TimeoutError(), RemoteDisconnected(), ValueError("盘口已过期"),
+        HTTPError("https://example.test",429,"rate limited",{},None)))
+    assert not any(confirmation_retryable(e) for e in (ValueError("盘口与合约不匹配"),
+        HTTPError("https://example.test",404,"gone",{},None)))
+    m = market()
+    for i, quote in enumerate((None, {**book(NOW+10_000),"asks":[[.91,50]]}, {**book(NOW+10_000),"asks":[[.90,3]]})):
+        ledger = EventLedger(tmp_path / f"control-{i}", NOW)
+        buy(ledger, m, estimate=reject_price)
+        b = ledger.benchmark
+        b.read_book(m, "yes-0", None, NOW+3000, "网络超时", retryable=True)
+        assert b.summary(NOW+3000)["pending"] == 1
+        if quote is None:
+            b.read_book(m, "yes-0", None, NOW+29_999, "网络超时", retryable=True)
+            b.expire(NOW+30_001)
+        else:
+            b.read_book(m, "yes-0", quote, NOW+10_000)
+        b.read_book(m, "yes-0", book(NOW+15_000), NOW+15_000)
+        s = b.summary(NOW+31_000)
+        assert (s["available"], s["reserve"], s["fills"], s["missed"]) == (100,0,0,1)
+        ledger.close()
 
 
 def test_benchmark_cash_and_category_caps_apply_to_pending_and_open_orders(tmp_path):
@@ -416,6 +467,76 @@ def test_benchmark_cash_and_category_caps_apply_to_pending_and_open_orders(tmp_p
     max_category = ledger.db.execute("SELECT max(basis) FROM (SELECT sum(gross+fee) AS basis FROM event_price_orders GROUP BY category)").fetchone()[0]
     assert max_category<=20_000_000
     ledger.close()
+
+
+def test_benchmark_records_binding_caps_at_decision_and_preserves_legacy_reasons(tmp_path):
+    ledger = EventLedger(tmp_path/"control", NOW)
+    try:
+        b = ledger.benchmark
+        def consider(i, category):
+            m = {**market(i, event=f"event-{i}"), "category": category}
+            buy(ledger, m, now=NOW+i, estimate=reject_price)
+            return m
+        for i in range(5):
+            consider(i, "体育")
+        s = b.summary(NOW+5)
+        assert s["budget_skips"] == s["missed"] == 1 and s["execution_misses"] == 0
+        skipped = s["recent"][0]
+        assert skipped["capacity_blocked"] and "计划 5 份（盘口最低 5 份）" in skipped["reason"]
+        assert "含费需 $4.509" in skipped["reason"] and "类别「体育」剩余 $1.964" in skipped["reason"]
+        assert "可用现金" not in skipped["reason"] and "总持仓额度" not in skipped["reason"]
+        for i in range(5, 18):
+            consider(i, f"类别{i}")
+        consider(18, "新类别")
+        s = b.summary(NOW+18)
+        assert s["risk_room"] == pytest.approx(80-s["reserve"])
+        assert 0 < s["risk_room"] < 4.509
+        why = s["recent"][0]["reason"]
+        assert "总持仓额度剩余 $3.347" in why and "保留 $20 后可用现金 $3.347" in why and "新类别" not in why
+
+        m = market(0, event="event-0")
+        b.read_book(m, "yes-0", book(NOW+2000), NOW+2000)
+        with ledger.db:
+            b.settle(b.open_by_condition(m["condition"]), {"yes-0":0}, NOW+2100)
+        consider(2200, "新类别")
+        s = b.summary(NOW+2200)
+        assert "可用现金 $3.347" in s["recent"][0]["reason"] and "总持仓额度" not in s["recent"][0]["reason"]
+        assert s["risk_room"] == pytest.approx(3.347)
+
+        legacy = "首个合格报价到达时，现金、类别或总额度不足"
+        with ledger.db:
+            ledger.db.execute("UPDATE event_price_orders SET reason=? WHERE event='event-18'", (legacy,))
+        b.expire(NOW+40_000)
+        s = b.summary(NOW+40_000)
+        assert s["budget_skips"] == 3 and s["execution_misses"] == 16
+        old = next(row for row in s["recent"] if row["event"] == "event-18")
+        assert old["capacity_blocked"] and old["reason"] == legacy
+    finally:
+        ledger.close()
+
+
+def test_benchmark_mark_coverage_uses_only_fresh_full_depth_for_remaining_shares(tmp_path):
+    ledger = EventLedger(tmp_path/"control", NOW)
+    try:
+        b = ledger.benchmark
+        for i in range(2):
+            m = market(i, event=f"event-{i}")
+            buy(ledger, m, estimate=reject_price)
+            bids = [[.88,30 if i == 0 else 1]]
+            b.read_book(m, m["tokens"][0], {**book(NOW+2000), "bids":bids}, NOW+2000)
+        s = b.summary(NOW+2000)
+        positions = {p["event"]:p for p in s["open_positions"]}
+        fresh, shallow = positions["event-0"], positions["event-1"]
+        assert s["open"] == 2 and s["marked_open"] == 1
+        assert s["marked_cost"] == fresh["cost"] and s["marked_value"] == fresh["value"]
+        assert fresh["unrealized"] == pytest.approx(fresh["value"] - fresh["cost"])
+        assert shallow["value"] is None and shallow["unrealized"] is None and s["nav"] is None
+        assert s["risk_room"] == pytest.approx(80-s["cost"])
+        stale = b.summary(NOW+40_000)
+        assert stale["marked_open"] == stale["marked_cost"] == stale["marked_value"] == 0
+        assert len(stale["open_positions"]) == 2 and all(p["value"] is None for p in stale["open_positions"])
+    finally:
+        ledger.close()
 
 
 def test_benchmark_new_range_samples_only_and_small_minimum_ticket(tmp_path):
@@ -471,3 +592,140 @@ def test_benchmark_worker_fetches_second_book_and_settles_after_rotation(tmp_pat
     finally:
         w.close()
         db.close()
+
+
+def test_open_accounts_refresh_marks_after_kickoff_without_new_entries(tmp_path):
+    match = market()
+    unrelated = market(1, event="unrelated")
+    ledger = EventLedger(tmp_path / "sports", NOW)
+    buy(ledger, match)
+    ledger.benchmark.read_book(match, "yes-0", book(NOW + 2000), NOW + 2000)
+    now = [match["end"] * 1000 + 1000]
+    calls = []
+    bids = [[0.67, 100]]
+    payout = [None]
+
+    class Feed:
+        def discover(self, at):
+            return [match, unrelated]
+
+        def refresh_history(self, *args):
+            return []
+
+        def book(self, m, token):
+            calls.append(("book", m["condition"], token))
+            return {**book(now[0]), "asks": [], "bids": list(bids)}
+
+        def resolution(self, m):
+            calls.append(("settle", m["condition"]))
+            return payout[0]
+
+    worker = EventWorker(ledger, Feed(), clock=lambda: now[0])
+
+    def wait_for(predicate):
+        limit = time.monotonic() + 2
+        while not predicate() and time.monotonic() < limit:
+            worker.step()
+            time.sleep(.002)
+        assert predicate()
+
+    try:
+        wait_for(lambda: ledger.snapshot(now[0])["accounts"][0]["nav"] is not None
+                 and ("settle", match["condition"]) in calls)
+        s = ledger.snapshot(now[0])
+        assert s["price_benchmark"]["unrealized"] < 0 and s["accounts"][0]["unrealized"] < 0
+        assert s["counts"]["decisions"] == s["counts"]["buys"] == s["price_benchmark"]["checked"] == 1
+        assert [c for c in calls if c[0] == "book"] == [("book", match["condition"], "yes-0")]
+        # Empty bids and insufficient depth invalidate the liquidation value.
+        for quote in ([], [[0.67, 1]]):
+            now[0] += 16_000
+            bids[:] = quote
+            wait_for(lambda: ledger.db.execute("SELECT mark_ms FROM event_positions").fetchone()[0] == now[0] - 200)
+            s = ledger.snapshot(now[0])
+            assert s["accounts"][0]["nav"] is None and s["price_benchmark"]["nav"] is None
+        now[0] += 46_000
+        payout[0] = {"yes-0": 1, "no-0": 0}
+        wait_for(lambda: ledger.benchmark.summary(now[0])["settled"] == 1)
+        s = ledger.snapshot(now[0])
+        assert s["accounts"][0]["realized"] > 0 and s["price_benchmark"]["realized"] > 0
+        assert s["counts"]["decisions"] == 1 and s["price_benchmark"]["checked"] == 1
+        assert not ledger.holdings()
+    finally:
+        worker.close()
+        ledger.close()
+
+
+def test_inflight_entry_book_arriving_at_cutoff_only_marks_existing_positions(tmp_path):
+    from concurrent.futures import Future
+
+    m = market()
+    now = m["end"] * 1000
+    ledger = EventLedger(tmp_path / "late-book", NOW)
+    worker = EventWorker(ledger, object(), clock=lambda: now)
+    try:
+        for candidate in (m, market(1, "unrelated")):
+            future = Future()
+            future.set_result(book(now))
+            token = candidate["tokens"][0]
+            worker.tasks[("book", candidate["condition"], token)] = future, (candidate, token), now - 1000
+        worker._drain()
+        s = worker.snapshot()
+        assert s["counts"]["decisions"] == s["price_benchmark"]["checked"] == 0
+        assert not worker.errors and not worker.latest_decisions
+    finally:
+        worker.close()
+        ledger.close()
+
+
+def test_one_sided_regular_scan_values_both_open_accounts_without_opening_a_new_position(tmp_path):
+    ledger = EventLedger(tmp_path / "in-session", NOW)
+    try:
+        buy(ledger)
+        ledger.benchmark.read_book(market(), "yes-0", book(NOW + 2000), NOW + 2000)
+        now = NOW + 60_000
+        one_side = {**book(now), "asks": [], "bids": [[0.7, 50]]}
+        assert buy(ledger, b=one_side, now=now, cycle=2)["decision"] == "SKIP"
+        clear = buy(ledger, m=market(1, "unrelated"), b=one_side, now=now, cycle=2)
+        assert clear["reason"] == "缺少双边可交易报价"
+        s = ledger.snapshot(now)
+        assert s["accounts"][0]["unrealized"] < 0 and s["price_benchmark"]["unrealized"] < 0
+        assert s["counts"]["buys"] == s["price_benchmark"]["checked"] == 1
+    finally:
+        ledger.close()
+
+
+def test_open_marks_leave_room_for_market_scans_and_independent_settlement(tmp_path):
+    from threading import Event
+
+    gate = Event()
+    ledger = EventLedger(tmp_path / "concurrent", NOW)
+    for i in range(4):
+        buy(ledger, market(i, f"held-{i}"))
+    now = market()["end"] * 1000 + 1000
+    live = [{**market(i), "end": now // 1000 + 3600} for i in range(10, 15)]
+
+    class Feed:
+        def discover(self, _):
+            return live
+
+        def refresh_history(self, *args):
+            return []
+
+        def book(self, m, token):
+            gate.wait(2)
+            return book(now)
+
+        def resolution(self, m):
+            gate.wait(2)
+            return None
+
+    worker = EventWorker(ledger, Feed(), clock=lambda: now)
+    worker.markets = {m["condition"]: m for m in live}
+    try:
+        worker.step()
+        ongoing = worker.snapshot()["health"]["in_progress"]
+        assert (ongoing["mark"], ongoing["book"], ongoing["settle"]) == (2, 4, 2)
+    finally:
+        gate.set()
+        worker.close()
+        ledger.close()

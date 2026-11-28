@@ -139,3 +139,24 @@ test("strict decisions and price-only fills use separate counts, cash and first 
   assert.match(v.text("accounts"),/−\$0.06/);
   v.select(false);
 });
+
+test("a full price-only account shows held positions, priced exposure and budget exclusions above recent signals", async () => {
+  const v = dashboard(), now = Date.now();
+  const held = {event:"event-a", title:"Open market", side:"No", at:now, cost:4.05, shares:5};
+  v.select(true);
+  v.requests[0].resolve({ok:true, json:async()=>({
+    strategy_id:"EVENT_VALUE_PAPER_V2", mode:"PAPER_ONLY", health:{}, counts:{buys:0}, recent:[], positions:[],
+    accounts:[{id:"event", fills:0}], price_benchmark:{confirmation_retry_seconds:3, risk_room:.19, fills:18, open:18, pending:0,
+      reserve:0, cost:79.81, available:20.19, settled:0, realized:0, unrealized:null, nav:null,
+      marked_open:15, marked_value:61.05, marked_cost:66.92, budget_skips:154, execution_misses:2,
+      open_positions:[{...held, value:3.10, unrealized:-.95}, {...held, title:"Waiting market", value:null, unrealized:null}],
+      recent:[{...held, title:"Later signal", state:"MISSED", reason:"总持仓额度剩余 $0.19", capacity_blocked:true, limit:.82}]},
+  })});
+  await new Promise(setImmediate);
+  const text = v.text("accounts");
+  assert.match(text, /间隔至少 3 秒再查.*30 秒内第一份时间有效的盘口/);
+  assert.match(text, /全账户剩余开仓额度\$0.19.*因额度不足未发单154.*进入确认后未成交2/);
+  assert.match(text, /15 \/ 18 笔持仓.*\$61.05.*−\$5.87.*其余 3 笔待报价/);
+  assert.match(text, /Open market.*−\$0.95.*Waiting market.*待足量报价.*最近入场判断.*Later signal.*额度不足 · 未发单/);
+  v.select(false);
+});

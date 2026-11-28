@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS markets(
  slug TEXT PRIMARY KEY,cond TEXT NOT NULL UNIQUE,start INTEGER NOT NULL,end INTEGER NOT NULL,
  up TEXT NOT NULL,down TEXT NOT NULL,winner TEXT);
 CREATE TABLE IF NOT EXISTS direction_decisions(slug TEXT PRIMARY KEY,at_ms INTEGER,action TEXT,data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS direction_candidates(
+ slug TEXT PRIMARY KEY,side TEXT NOT NULL,price_band INTEGER NOT NULL,at_ms INTEGER NOT NULL,settled_ms INTEGER);
+CREATE INDEX IF NOT EXISTS direction_training ON direction_candidates(side,price_band,settled_ms);
 CREATE TABLE IF NOT EXISTS market_budgets(slug TEXT PRIMARY KEY,amount INTEGER NOT NULL CHECK(amount>0));
 CREATE TABLE IF NOT EXISTS holdings(
  arm TEXT,slug TEXT,side TEXT,qty INTEGER NOT NULL CHECK(qty>=0),basis INTEGER NOT NULL CHECK(basis>=0),
@@ -211,6 +214,9 @@ class SplitLedger:
             start = max(latest_end, self.boot // 300_000 * 300)
             self.db.execute("INSERT OR IGNORE INTO meta VALUES('risk_from_start',?)", (str(start),))
             self.risk_from = int(self.db.execute("SELECT v FROM meta WHERE k='risk_from_start'").fetchone()[0])
+            self.db.execute("INSERT OR IGNORE INTO meta VALUES('calibration_from_start',?)", (str(start),))
+            self.calibration_from = int(self.db.execute(
+                "SELECT v FROM meta WHERE k='calibration_from_start'").fetchone()[0])
 
             # Legacy wallet intentions have no cash reserved. Expire them once; open holdings still settle.
             for pending in self.db.execute("SELECT * FROM pending").fetchall():
@@ -224,6 +230,17 @@ class SplitLedger:
                     "SELECT slug FROM markets WHERE winner IS NOT NULL"
                 ).fetchall():
                     self.db.execute(CLOSE_RESULT, (row["slug"],))
+            # A previous worker can make buys or settle markets during a rollback.
+            # Preserve previously selected signals and attach only recorded settlement times.
+            self.db.execute("""INSERT OR IGNORE INTO direction_candidates
+                SELECT l.slug,l.side,4*(l.gross+l.fee)/l.qty,l.at_ms,NULL
+                FROM log l WHERE l.arm='direction' AND l.action='BUY' AND l.qty>0
+                AND NOT EXISTS(SELECT 1 FROM direction_candidates c WHERE c.slug=l.slug)
+                ORDER BY l.id""")
+            self.db.execute("""UPDATE direction_candidates AS c SET settled_ms=e.settled_ms
+                FROM (SELECT r.slug,max(r.settled_ms) AS settled_ms FROM results r JOIN markets m USING(slug)
+                      WHERE m.winner IS NOT NULL AND r.settled_ms>=m.end*1000 GROUP BY r.slug) AS e
+                WHERE e.slug=c.slug AND c.settled_ms IS NULL AND e.settled_ms>=c.at_ms""")
 
     def close(self):
         self.db.close()
@@ -277,6 +294,12 @@ class SplitLedger:
             "INSERT OR IGNORE INTO seen VALUES(?,?,?)", (slug, kind, key)
         ).rowcount
 
+    def _split_budget(self, limit, now):
+        settled = self.db.execute(
+            "SELECT coalesce(sum(pnl),0) FROM results WHERE arm='split' AND settled_ms<=?", (now,)
+        ).fetchone()[0]
+        return min(limit, limit * max(0, INITIAL + settled) // INITIAL) // LOT * LOT
+
     def _split(self, market, books, tape_available, now, stake):
         slug = market["slug"]
         if now >= market["start"] * 1000:
@@ -285,12 +308,18 @@ class SplitLedger:
             "SELECT 1 FROM holdings WHERE arm='split' AND slug=?", (slug,)
         ).fetchone():
             return
+        configured = stake
+        if market["start"] >= self.calibration_from:
+            stake = self._split_budget(configured, now)
         if not tape_available:
             reason = "公开主动成交记录未就绪"
         elif not all(books.values()):
             reason = "未取得两边新鲜且有效的双边盘口"
         elif any(book["minimum"] > stake for book in books.values()):
-            reason = "本期预算拆出的份额低于盘口最低挂单份额"
+            reason = ("按已结算资金缩量后低于盘口最低挂单份额" if stake < configured
+                      else "本期预算拆出的份额低于盘口最低挂单份额")
+            reason += (f"（可拆 {stake / SCALE:g} 份，涨侧最低 {books['Up']['minimum'] / SCALE:g} 份，"
+                       f"跌侧最低 {books['Down']['minimum'] / SCALE:g} 份）")
         elif any(LIMIT % book["tick"] for book in books.values()):
             reason = "80美分与市场报价步长不符"
         elif any(book["bids"][0][0] >= LIMIT for book in books.values()):
@@ -311,7 +340,7 @@ class SplitLedger:
             slug,
             now,
             "SPLIT",
-            "开盘前拆出等量涨跌份额",
+            "按已结算资金缩量，开盘前拆出等量涨跌份额" if stake < configured else "开盘前拆出等量涨跌份额",
             qty=stake,
             gross=stake,
         )
@@ -429,7 +458,7 @@ class SplitLedger:
                 (remaining, ahead, after_ms, now, slug, side),
             )
 
-    def _recover(self, market, books, now, stake):
+    def _recover(self, market, books, now):
         """Cancel the remaining maker ask before crossing a later bid to recoup this split."""
         slug = market["slug"]
         held = dict(self.db.execute("SELECT side,qty FROM holdings WHERE arm='split' AND slug=?", (slug,)))
@@ -442,11 +471,10 @@ class SplitLedger:
         canceled = self.db.execute("SELECT canceled_ms FROM recovery_quotes WHERE slug=?", (slug,)).fetchone()
         if canceled and book["source"] <= max(canceled[0], self.boot):
             return
-        earned = self.db.execute(
-            "SELECT coalesce(sum(gross-fee),0) FROM log WHERE arm='split' AND slug=? AND action='SELL'",
-            (slug,),
+        missing = self.db.execute(
+            """SELECT sum(CASE action WHEN 'SPLIT' THEN gross ELSE fee-gross END)
+               FROM log WHERE arm='split' AND slug=? AND action IN ('SPLIT','SELL')""", (slug,),
         ).fetchone()[0]
-        missing = stake - earned
         if missing <= 0:
             return
         qty = held[side]
@@ -478,10 +506,27 @@ class SplitLedger:
                       px=LIMIT, qty=qty, queue=ahead)
         self.db.execute("DELETE FROM recovery_quotes WHERE slug=?", (slug,))
 
+    def _calibration_bound(self, row, price_band, now):
+        count, wins = self.db.execute("""SELECT count(*),coalesce(sum(m.winner=c.side),0)
+            FROM direction_candidates c JOIN markets m USING(slug)
+            WHERE c.side=? AND c.price_band=? AND c.settled_ms<=? AND c.at_ms<?
+              AND m.winner IN ('Up','Down')""", (row["side"], price_band, now, now)).fetchone()
+        if count >= MIN_SAMPLES:
+            bound, kind = lower_probability(wins, count), "lower"
+        else:
+            # A sparse cohort can rule out a trade only if even its optimistic bound refutes it.
+            bound, kind = (1 - lower_probability(count - wins, count) if count else 1.0), "upper"
+        row.update(calibration_samples=count, calibration_wins=wins, calibration_price_band=price_band,
+                   calibration_bound=bound, calibration_bound_kind=kind)
+        return min(row["lower_bound"], bound)
+
     def _direction(self, market, books, signal, now, stake):
         slug = market["slug"]
         if now < market["start"] * 1000 or self.db.execute(
                 "SELECT 1 FROM holdings WHERE arm='direction' AND slug=?", (slug,)).fetchone():
+            return
+        calibrated = market["start"] >= self.calibration_from
+        if calibrated and self.db.execute("SELECT 1 FROM direction_candidates WHERE slug=?", (slug,)).fetchone():
             return
         row = {**signal, "slug": slug, "at_ms": now, "action": "SKIP", "side": None,
                "budget_usd": stake / SCALE}
@@ -524,12 +569,31 @@ class SplitLedger:
             row.update(side=side, probability=wins/samples, lower_bound=lower, ask=ask/SCALE,
                        all_in_price=price, edge=edge, risk_budget_usd=risk_budget / SCALE)
             if enough and edge >= MIN_EDGE:
-                self._money("direction", -gross-fees)
-                self.db.execute("INSERT INTO holdings VALUES('direction',?,?,?,?)", (slug,side,qty,gross+fees))
-                reason = "历史胜率保守下限高于含费成交价至少 3 个百分点，模拟买入"
-                self._log("direction",slug,now,"BUY",reason,side=side,px=gross*SCALE//qty,
-                          qty=qty,gross=gross,fee=fees)
-                row.update(action="BUY", shares=qty/SCALE, fee=fees/SCALE)
+                band = 4 * (gross + fees) // qty
+                self.db.execute("INSERT INTO direction_candidates VALUES(?,?,?,?,NULL)", (slug, side, band, now))
+                if calibrated:
+                    bound = self._calibration_bound(row, band, now)
+                    row.update(model_edge=edge, decision_bound=bound, edge=bound-price)
+                    if row["edge"] < MIN_EDGE:
+                        reason = (f"同方向同价档可成交信号 {row['calibration_wins']}/{row['calibration_samples']} 胜，"
+                                  "校准后优势不足 3 个百分点，保留本场观察")
+                    elif bound < lower:
+                        risk_budget = min(risk_budget, int(self._cash("direction") * (bound-price) / (1-price) / 4))
+                        fills = _buy_fills(books[side], risk_budget, int((bound - MIN_EDGE) * SCALE))
+                        qty, gross, fees = (sum(f[i] for f in fills) for i in range(3))
+                        row["risk_budget_usd"] = risk_budget / SCALE
+                        if qty:
+                            price = (gross + fees) / qty
+                            row.update(all_in_price=price, edge=bound-price)
+                        if qty < books[side]["minimum"] or gross < SCALE:
+                            reason = "按成交样本校准后，风险预算内达不到最低成交量或金额，保留本场观察"
+                if not reason:
+                    self._money("direction", -gross-fees)
+                    self.db.execute("INSERT INTO holdings VALUES('direction',?,?,?,?)", (slug,side,qty,gross+fees))
+                    reason = "历史胜率保守下限高于含费成交价至少 3 个百分点，模拟买入"
+                    self._log("direction",slug,now,"BUY",reason,side=side,px=gross*SCALE//qty,
+                              qty=qty,gross=gross,fee=fees)
+                    row.update(action="BUY", shares=qty/SCALE, fee=fees/SCALE)
             elif top_edge < MIN_EDGE:
                 reason = "两侧保守胜率减含费卖价均不足 3 个百分点"
             elif risk_budget < budget:
@@ -613,7 +677,7 @@ class SplitLedger:
                 now_ms,
             )
             if market["start"] >= self.risk_from:
-                self._recover(market, normalized, now_ms, stake)
+                self._recover(market, normalized, now_ms)
             if direction is not None:
                 self._direction(market, normalized, direction, now_ms, stake)
 
@@ -621,7 +685,8 @@ class SplitLedger:
         return [
             dict(r)
             for r in self.db.execute("""SELECT slug,cond AS 'condition',start,end,up,down
-            FROM markets WHERE winner IS NULL AND EXISTS(SELECT 1 FROM holdings h WHERE h.slug=markets.slug)
+            FROM markets WHERE winner IS NULL AND (EXISTS(SELECT 1 FROM holdings h WHERE h.slug=markets.slug)
+                OR EXISTS(SELECT 1 FROM direction_candidates c WHERE c.slug=markets.slug))
             ORDER BY end""")
         ]
 
@@ -637,6 +702,7 @@ class SplitLedger:
             ).rowcount
             if not claimed:
                 return False
+            self.db.execute("UPDATE direction_candidates SET settled_ms=? WHERE slug=?", (now_ms, slug))
             for h in self.db.execute(
                 "SELECT * FROM holdings WHERE slug=?", (slug,)
             ).fetchall():
@@ -739,12 +805,19 @@ class SplitLedger:
                 """SELECT count(*),coalesce(sum(pnl),0) FROM results JOIN markets USING(slug)
                    WHERE arm=? AND start>=?""", (arm, self.risk_from),
             ).fetchone()
+            forward = self.db.execute(
+                """SELECT count(*),coalesce(sum(pnl),0) FROM results JOIN markets USING(slug)
+                   WHERE arm=? AND start>=?""", (arm, self.calibration_from),
+            ).fetchone()
             accounts.append(
                 {
                     "id": arm,
                     "risk_from_start": self.risk_from,
                     "risk_settled": policy_results[0],
                     "risk_pnl": policy_results[1] / SCALE,
+                    "calibration_from_start": self.calibration_from,
+                    "calibration_settled": forward[0],
+                    "calibration_pnl": forward[1] / SCALE,
                     "initial": INITIAL / SCALE,
                     "cash": cash,
                     "exposure": basis,
@@ -778,9 +851,13 @@ class SplitLedger:
                     ORDER BY settled_ms DESC,slug DESC,arm LIMIT 100""", (archive,))
             ]
         meta = dict(self.db.execute("SELECT k,v FROM meta"))
+        limit = int(meta["paper_limit_micros"])
+        for item in accounts:
+            if item["id"] == "split":
+                item["current_split_budget"] = self._split_budget(limit, now) / SCALE
         return {
             "started_ms": int(meta["started"]),
-            "settings": {"limit_usd": int(meta["paper_limit_micros"]) / SCALE},
+            "settings": {"limit_usd": limit / SCALE},
             "health": json.loads(meta.get("health", "{}")),
             "accounts": [a for a in accounts if a["id"] != "copy"],
             "positions": [p for p in positions if p["arm"] != "copy"],

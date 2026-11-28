@@ -128,8 +128,21 @@
           ? "一侧售完后，如果剩余买盘足以回收本金，就先撤单，再按下一份新鲜盘口扣费卖出所需份额。"
           : "按可用现金、保守胜率和含费买价计算四分之一凯利仓位，受本场额度限制。";
         card.append(el("p", caption + "，" + rule, "split-rule"),
-          el("p", "新规则已结 " + number(account.risk_settled) + " 场 · 净盈亏 "
+          el("p", "自该时点累计已结 " + number(account.risk_settled) + " 场 · 净盈亏 "
             + (account.risk_settled ? money(account.risk_pnl, true) : "待首场结算"), "split-rule"));
+      }
+      if (Number.isFinite(account.calibration_from_start)) {
+        const since = "自北京时间 " + time(account.calibration_from_start * 1000) + " 开盘起，";
+        const rule = id === "split"
+          ? "亏损后按已结算资金占起始资金的比例缩小拆仓金额。低于最低挂单份额时只观察。"
+          : "用同方向、同买价档的可成交信号复核模型胜率。被筛掉的首个合格信号继续跟踪官方结果。";
+        card.append(el("p", since + rule, "split-rule"),
+          el("p", "本次调整后已结 " + number(account.calibration_settled) + " 场 · 净盈亏 "
+            + (account.calibration_settled ? money(account.calibration_pnl, true) : "待首场结算"), "split-rule"));
+        if (id === "split" && Number.isFinite(account.current_split_budget)) {
+          card.append(el("p", "按当前已结算资金，新场拟拆 " + money(account.current_split_budget)
+            + "，可拆出涨、跌各 " + number(account.current_split_budget) + " 份。", "split-rule"));
+        }
       }
       if (account.missing_marks > 0) {
         card.append(el("p", number(account.missing_marks) + " 项持仓缺少估值所需的买价。", "split-warning"));
@@ -201,14 +214,21 @@
     const pct = p => Number.isFinite(p) ? number(100 * p) + "%" : "—";
     const gap = p => Number.isFinite(p) ? (p > 0 ? "+" : "") + number(100 * p) + " 个百分点" : "—";
     const label = r => r.action === "BUY" ? "模拟买" + direction(r.side) : r.action === "SKIP" ? "跳过" : "等待";
+    const calibration = r => {
+      if (!Number.isFinite(r.calibration_samples)) return "—";
+      const lo = r.calibration_price_band * 25;
+      const sample = lo + "–<" + (lo + 25) + "¢ · " + number(r.calibration_wins) + "/" + number(r.calibration_samples) + " 胜";
+      if (r.calibration_samples === 0) return sample + " · 暂无同档样本";
+      return sample + (r.calibration_bound_kind === "lower" ? " · 下限 " : " · 样本少，上限 ") + pct(r.calibration_bound);
+    };
     const first = rows[0], note = byId("direction-last");
     if (first) note.replaceChildren(market(first.slug), " · ", el("strong", label(first)), " · " + (first.reason || "等待决策依据"));
     else note.textContent = "尚无自主方向判断。等待本场开盘价、最新参考价及盘口。";
     table("directions", ["判断时间（北京）", "市场（北京）", "结果", "评估方向", "原因", "开盘目标价", "BTC 参考价",
-      "参考时间（北京）", "剩余秒数", "历史样本", "估计胜率", "保守下限", "卖一", "含费可成交价", "优势", "本场上限", "本次风险预算"],
+      "参考时间（北京）", "剩余秒数", "历史样本", "模型估计胜率", "模型保守下限", "卖一", "含费可成交价", "入场优势", "可成交信号校准", "本场上限", "本次风险预算"],
       rows, r => [time(r.at_ms), market(r.slug), label(r), direction(r.side), el("span", r.reason || "—", "split-evidence"),
         money(r.target_price), money(r.reference_price), time(r.reference_ms), number(r.seconds_left), number(r.samples),
-        pct(r.probability), pct(r.lower_bound), price(r.ask), price(r.all_in_price), gap(r.edge), money(r.budget_usd), money(r.risk_budget_usd)], "暂无各场判断明细。");
+        pct(r.probability), pct(r.lower_bound), price(r.ask), price(r.all_in_price), gap(r.edge), calibration(r), money(r.budget_usd), money(r.risk_budget_usd)], "暂无各场判断明细。");
   }
 
   function archive(data) {

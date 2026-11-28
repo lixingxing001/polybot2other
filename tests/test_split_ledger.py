@@ -195,6 +195,7 @@ def test_preopen_retries_without_spamming_and_records_last_skip_once(ledger):
 
 
 def test_completed_event_drawdown_excludes_open_market_marks_and_counts_blank(ledger):
+    ledger.set_paper_limit(6)  # All five entries stay above the 5-share venue minimum after drawdowns.
     for i, winner in enumerate(["Up", "Down", "Up", "Up", "Down"]):
         start = START + 300 * i
         m = {
@@ -494,9 +495,9 @@ def test_recovery_runs_once_per_new_market_tick_and_cleans_up_once(ledger, monke
     calls = []
     recover = ledger._recover
 
-    def counted(market, quotes, at, stake):
+    def counted(market, quotes, at):
         calls.append((market["slug"], at))
-        return recover(market, quotes, at, stake)
+        return recover(market, quotes, at)
 
     monkeypatch.setattr(ledger, "_recover", counted)
     first = BOOT + 100
@@ -550,3 +551,117 @@ def test_confirmed_quote_after_market_close_cannot_backfill_direction(ledger):
     ledger.process(M, data, [], reference(received), received + 316)
     assert account(ledger, "direction", received + 316)["fills"] == 0
     assert not ledger.snapshot(received + 316)["direction_decisions"]
+
+
+def test_direction_observes_first_executable_candidate_once_and_learns_its_official_outcome(ledger):
+    at = (START + 120) * 1000
+    # Independent historical raw opportunities. Future-known labels, voids and other cohorts cannot train this entry.
+    for i in range(64):
+        start = START - 300 * (i + 1)
+        slug = f"history-{i}"
+        winner = "Down" if i < 50 else "Up"
+        if i == 60:
+            winner = "Void"
+        ledger.db.execute("INSERT INTO markets VALUES(?,?,?,?,?,?,?)",
+                          (slug, slug, start, start + 300, "u", "d", winner))
+        ledger.db.execute("INSERT INTO direction_candidates VALUES(?,?,?,?,?)",
+                          (slug, "Down" if i == 61 else "Up", 0 if i == 62 else 1,
+                           start * 1000, at + 100 if i == 63 else at - 1))
+    ledger.db.commit()
+    book = books(at, bid=.33, ask=.35, depth=100)
+    ledger.process(M, book, [], reference(at), at)
+    [row] = ledger.snapshot(at)["direction_decisions"]
+    assert row["action"] == "SKIP" and row["side"] == "Up" and "保留本场观察" in row["reason"]
+    assert (row["calibration_samples"], row["calibration_wins"], row["calibration_price_band"]) == (60, 10, 1)
+    assert row["calibration_bound_kind"] == "lower"
+    assert row["decision_bound"] == pytest.approx(lower_probability(10, 60))
+    assert row["model_edge"] > 0 and row["edge"] < 0
+    assert account(ledger, "direction", at)["cash"] == 100 and ledger.unsettled() == [M]
+    later = at + 2_000
+    ledger.process(M, books(later, bid=.22, ask=.23, depth=100), [], reference(later, 5), later)
+    assert ledger.snapshot(later)["direction_decisions"] == [row]
+    assert ledger.settle(M["slug"], "Up", M["end"] * 1000)
+    assert ledger.db.execute("SELECT settled_ms FROM direction_candidates WHERE slug=?", (M["slug"],)).fetchone()[0] == M["end"] * 1000
+    assert not ledger.unsettled() and not ledger.snapshot(M["end"] * 1000)["settlements"]
+
+
+def test_split_drawdown_reduces_the_actual_stake_and_recovers_only_minted_principal(ledger):
+    ledger.set_paper_limit(10)
+    t = BOOT + 10
+    ledger.process(M, books(t), [], None, t)
+    low = books(t + 1000)
+    low["d"].update(bids=[(.16, 100)], asks=[(.17, 100)])
+    ledger.process(M, low, [event("sold", t + 500, px=.82, size=10)], None, t + 1000)
+    assert ledger.settle(M["slug"], "Up", M["end"] * 1000)
+    assert account(ledger, "split", M["end"] * 1000)["cash"] == 98
+    assert account(ledger, "split", M["end"] * 1000)["current_split_budget"] == 9.8
+
+    start = START + 600
+    market = {**M, "slug": f"btc-updown-5m-{start}", "condition": "next", "start": start, "end": start + 300}
+    t = (start - 10) * 1000
+    ledger.process(market, books(t), [], None, t)
+    split = next(r for r in ledger.snapshot(t)["recent"] if r["slug"] == market["slug"] and r["action"] == "SPLIT")
+    assert split["budget_usd"] == 10 and split["amount"] == 9.8
+    hedge = books(t + 1000)
+    hedge["d"].update(bids=[(.21, 100)], asks=[(.22, 100)])
+    ledger.process(market, hedge, [event("next-sell", t + 500, px=.83, size=10)], None, t + 1000)
+    assert next(r for r in ledger.snapshot(t + 1000)["recent"] if r["slug"] == market["slug"])["action"] == "CANCEL"
+    for b in hedge.values():
+        b.update(received_ms=t + 2000, source_ms=t + 2000)
+    ledger.process(market, hedge, [], None, t + 2000)
+    ledger.settle(market["slug"], "Up", market["end"] * 1000)
+    assert 98 <= account(ledger, "split", market["end"] * 1000)["cash"] <= 98.01
+
+    start += 600
+    ledger.set_paper_limit(5)
+    assert account(ledger, "split", t + 600_000)["current_split_budget"] == 4.9
+    market = {**M, "slug": "small", "condition": "under-min", "start": start, "end": start + 300}
+    t = (start - 10) * 1000
+    ledger.process(market, books(t), [], None, t)
+    ledger.process(market, books(start * 1000), [], None, start * 1000)
+    skip = next(r for r in ledger.snapshot(start * 1000)["recent"] if r["slug"] == "small")
+    assert skip["action"] == "SKIP" and "缩量后低于" in skip["reason"]
+
+
+def test_prior_actual_buys_seed_calibration_once_without_changing_results(tmp_path):
+    path = tmp_path / "old.sqlite"
+    at = (START + 100) * 1000
+    with closing(SplitLedger(path, start_ms=BOOT)) as ledger:
+        ledger.process(M, books(at, bid=.33, ask=.35, depth=100), [], reference(at), at)
+        ledger.settle(M["slug"], "Up", M["end"] * 1000)
+        baseline = dict(ledger.db.execute("SELECT * FROM results").fetchone())
+        with ledger.db:
+            ledger.db.execute("DELETE FROM meta WHERE k IN ('direction_candidates_v1','calibration_from_start')")
+            ledger.db.execute("DROP TABLE direction_candidates")
+    for _ in range(2):
+        with closing(SplitLedger(path, start_ms=M["end"] * 1000)) as ledger:
+            assert dict(ledger.db.execute("SELECT * FROM results").fetchone()) == baseline
+            [signal] = ledger.db.execute("SELECT * FROM direction_candidates").fetchall()
+            assert (signal["slug"], signal["side"], signal["price_band"], signal["settled_ms"]) == (M["slug"], "Up", 1, M["end"] * 1000)
+            item = account(ledger, "direction", M["end"] * 1000)
+            assert item["calibration_from_start"] >= M["end"] and item["calibration_settled"] == 0
+
+
+def test_reupgrade_recovers_rollback_buys_and_shadow_outcomes_from_settled_ledgers(tmp_path):
+    path = tmp_path / "rollback.sqlite"
+    at = (START + 100) * 1000
+    later = {**M, "slug": "later", "condition": "later", "start": START+300, "end": START+600}
+    with closing(SplitLedger(path, start_ms=BOOT)) as ledger:
+        ledger.process(M, books(at, bid=.33, ask=.35, depth=100), [], reference(at), at)
+        ledger.settle(M["slug"], "Up", M["end"]*1000)
+        ledger.process(later, books(at), [], None, at)
+        ledger.settle(later["slug"], "Down", later["end"]*1000)
+        with ledger.db:
+            # Old code leaves trades and official payouts, but never writes candidate labels.
+            ledger.db.execute("INSERT OR REPLACE INTO meta VALUES('direction_candidates_v1','1')")
+            ledger.db.execute("DELETE FROM direction_candidates WHERE slug=?", (M["slug"],))
+            ledger.db.execute("INSERT INTO direction_candidates VALUES('later','Down',1,?,NULL)",
+                              (later["start"]*1000+1000,))
+        before = list(map(tuple, ledger.db.execute("SELECT * FROM results ORDER BY arm,slug")))
+    for _ in range(2):
+        with closing(SplitLedger(path, start_ms=later["end"]*1000+1000)) as ledger:
+            assert list(map(tuple, ledger.db.execute("SELECT * FROM results ORDER BY arm,slug"))) == before
+            candidates = list(map(tuple, ledger.db.execute(
+                "SELECT slug,side,at_ms,settled_ms FROM direction_candidates ORDER BY slug")))
+            assert candidates == [(M["slug"], "Up", at, M["end"]*1000),
+                                  (later["slug"], "Down", later["start"]*1000+1000, later["end"]*1000)]
