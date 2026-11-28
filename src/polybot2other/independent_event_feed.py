@@ -200,6 +200,8 @@ class IndependentEventFeed:
                 PRIMARY KEY(category,event));
         """)
         self.discovery_errors = []
+        self.last_event_scan = {}
+        self.last_market_scan = {}
         self.history_errors = []
         self.fee_cache = {}
         self.fee_lock = Lock()
@@ -213,7 +215,7 @@ class IndependentEventFeed:
         params = {
             "tag_id": tag,
             "closed": str(closed).lower(),
-            "limit": 24 if not closed else 64,
+            "limit": 96 if not closed else 64,
             "order": "id" if closed else "volume24hr",
             "ascending": str(closed).lower(),
             "offset": offset,
@@ -228,7 +230,7 @@ class IndependentEventFeed:
         return rows
 
     def discover(self, now):
-        families = {}
+        owners, available = {}, {}
         errors, completed = [], 0
         with ThreadPoolExecutor(max_workers=3) as pool:
             calls = [
@@ -242,30 +244,50 @@ class IndependentEventFeed:
                     errors.append(f"{name} · {exc}")
                     continue
                 completed += 1
-                quota = 0
+                candidates = []
                 for raw in rows:
-                    if (
-                        raw.get("acceptingOrders") is not True
-                        or raw.get("closed") is not False
-                    ):
+                    if raw.get("acceptingOrders") is not True or raw.get("closed") is not False:
                         continue
                     try:
                         market = normalize(raw, name)
                     except (KeyError, ValueError, TypeError):
                         continue
-                    if (
-                        market["event"] in families
-                        or not now < market["end"] <= now + 7 * DAY
-                    ):
+                    if not now < market["end"] <= now + 7 * DAY:
                         continue
-                    families[market["event"]] = market
-                    quota += 1
-                    if quota == 4:
-                        break
+                    # Keep overlapping tags from changing the calibration cohort
+                    # merely because an event rotated out of the first category.
+                    if owners.setdefault(market["event"], name) == name:
+                        candidates.append(market)
+                available[name] = candidates
         self.discovery_errors = errors
         if not completed:
             raise ValueError("官方市场目录读取失败 · " + "; ".join(errors)[:160])
-        return list(families.values())
+        selected = []
+        for candidates in available.values():
+            # Gamma is only a discovery hint. Always obtain both actual CLOB
+            # books before deciding; a parent's first child may be out of range.
+            def priority(market):
+                in_range = any(price_band(p) for p in market["indicative"])
+                return (
+                    not in_range,
+                    self.last_event_scan.get(market["event"], 0),
+                    self.last_market_scan.get(market["condition"], 0),
+                )
+
+            chosen = {}
+            for market in sorted(candidates, key=priority):
+                chosen.setdefault(market["event"], market)
+                if len(chosen) == 4:
+                    break
+            selected.extend(chosen.values())
+
+        keys = {m["condition"] for group in available.values() for m in group}
+        self.last_event_scan = {k: v for k, v in self.last_event_scan.items() if k in owners}
+        self.last_market_scan = {k: v for k, v in self.last_market_scan.items() if k in keys}
+        for market in selected:
+            self.last_event_scan[market["event"]] = now
+            self.last_market_scan[market["condition"]] = now
+        return selected
 
     def _enqueue(self, now, turn):
         # Alternate categories and distant weeks rather than filling the

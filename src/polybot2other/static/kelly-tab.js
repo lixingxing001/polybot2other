@@ -107,6 +107,32 @@
     }
   }
 
+  function explainSampleScope(view) {
+    const note = view.querySelector(".overview .status-note > div");
+    const diagnostics = view.querySelector(".compact pre");
+    if (!note || !diagnostics) return;
+    // The runner freezes this probability at decision time. Use that snapshot so
+    // a later settlement cannot retroactively change the displayed evidence.
+    let prediction;
+    try { prediction = JSON.parse(diagnostics.textContent).probability; } catch { return; }
+    const bucket = /^MAIN:(Up|Down):score_([0-9]):remaining_(gt|le)_120$/.exec(prediction?.bucket);
+    const samples = prediction?.training?.markets;
+    if (!bucket || !Number.isSafeInteger(samples) || samples < 0) return;
+    const band = Number(bucket[2]);
+    const low = (band / 10).toFixed(2);
+    const high = ((band + 1) / 10).toFixed(2);
+    const label = bucket[1] === "Up" ? "看涨" : "看跌";
+    const timeBand = bucket[3] === "gt" ? "超过" : "不超过";
+    const scope = document.createElement("p");
+    scope.className = "caption";
+    scope.textContent = `官方结果合计覆盖所有组。最近候选${label}，分数 ${low} 至${band === 9 ? "" : "不足 "}${high}，距收盘${timeBand} 120 秒。当时同组已结 ${samples} 场。`;
+    const val = view.querySelector(".validation-grid > div:nth-child(2) p b");
+    if (val && /^\d+ \/ \d+$/.test(val.textContent.trim())) {
+      scope.append(" 同组前向验证已有 " + val.textContent.trim() + " 个已结预测。");
+    }
+    note.append(scope);
+  }
+
   function render(markup) {
     if (markup === lastMarkup) return;
     const template = document.createElement("template");
@@ -116,6 +142,7 @@
     if (!next.querySelector(".overview") || !next.querySelector(".account-grid")) {
       throw new Error("incomplete Kelly view");
     }
+    explainSampleScope(next);
     const scrollers = ".table-scroll, pre";
     const scrolls = [...content.querySelectorAll(scrollers)].map(el => [el.scrollLeft, el.scrollTop]);
     const detailsOpen = content.querySelector("details")?.open;

@@ -13,9 +13,11 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
 
+from .independent_event_feed import EDGE, MIN_EVENTS, MIN_WEEKS
 from .independent_event_ledger import STRATEGY, EventLedger
 
 ERRORS = (OSError, HTTPException, ValueError, TypeError, LookupError, ArithmeticError, RuntimeError)
+DECISION_WINDOW_MS = 90_000
 
 
 def clock_ms():
@@ -34,7 +36,7 @@ class EventWorker:
         self.ledger, self.feed, self.poll, self.clock = ledger, feed, poll_seconds, clock
         self.markets, self.errors, self.tasks, self.next_due = {}, {}, {}, {}
         self.samples = []
-        self.quotes = {}
+        self.latest_decisions = {}
         self.health = {
             "scan_ms": None,
             "discovery_ms": None,
@@ -72,7 +74,7 @@ class EventWorker:
         ):
             error = "市场发现数据已过期，等待重新核对"
         result = self.ledger.consider(market, token, raw, now, cycle, estimate, issue=error)
-        self.quotes[("book", market["condition"], token)] = (result["source_ms"], result["reason"])
+        self.latest_decisions[("book", market["condition"], token)] = result
         self.health["scan_ms"] = now
 
     def _drain(self):
@@ -154,7 +156,42 @@ class EventWorker:
             if key[0] in {"book", "settle"} and key not in keys and key not in self.tasks:
                 self.next_due.pop(key, None)
                 self.errors.pop(key, None)
-                self.quotes.pop(key, None)
+                self.latest_decisions.pop(key, None)
+
+    def decision_window(self, now):
+        active = {
+            ("book", m["condition"], token)
+            for m in self.markets.values() if m["end"] * 1000 > now
+            for token in m["tokens"]
+        }
+        groups = {"ready": 0, "out_of_scope": 0, "sample_short": 0, "other": 0}
+        markets = set()
+        best = None
+        for key in active:
+            r = self.latest_decisions.get(key)
+            if r is None or not 0 <= now - r["at"] <= DECISION_WINDOW_MS:
+                continue
+            markets.add(r["condition"])
+            # weeks is set by the evaluator, even for an out-of-range price.
+            # Earlier execution, risk and quote checks do not run the evaluator.
+            if r["weeks"] is None:
+                group = "other"
+            elif not r["price_band"] or not r["horizon_band"]:
+                group = "out_of_scope"
+            elif r["n"] < MIN_EVENTS or r["weeks"] < MIN_WEEKS:
+                group = "sample_short"
+            elif r["edge"] is not None:
+                group = "ready"
+                if best is None or (r["edge"], r["at"], key[2]) > (best["edge"], best["at"], best["token"]):
+                    best = r
+            else:
+                group = "other"
+            groups[group] += 1
+        return {
+            "window_seconds": DECISION_WINDOW_MS // 1000, "as_of_ms": now,
+            "active_outcomes": len(active), "checked_outcomes": sum(groups.values()),
+            "checked_markets": len(markets), "groups": groups, "best": best, "threshold": EDGE,
+        }
 
     def snapshot(self):
         now = self.clock()
@@ -172,6 +209,7 @@ class EventWorker:
         }
         return {
             **self.ledger.snapshot(now),
+            "decision_window": self.decision_window(now),
             "strategy_id": STRATEGY,
             "as_of": now // 1000,
             "mode": "PAPER_ONLY",
@@ -181,12 +219,12 @@ class EventWorker:
                 "heartbeat_ms": now,
                 "in_progress": ongoing,
                 "quoted_outcomes": sum(
-                    stamp is not None and 0 <= now - stamp <= 30_000
-                    for stamp, _ in self.quotes.values()
+                    r["source_ms"] is not None and 0 <= now - r["source_ms"] <= 30_000
+                    for r in self.latest_decisions.values()
                 ),
-                "checked_outcomes": len(self.quotes),
+                "checked_outcomes": len(self.latest_decisions),
                 "quote_issues": list(
-                    dict.fromkeys(reason for stamp, reason in self.quotes.values() if stamp is None)
+                    dict.fromkeys(r["reason"] for r in self.latest_decisions.values() if r["source_ms"] is None)
                 )[:6],
                 "errors": errors,
             },

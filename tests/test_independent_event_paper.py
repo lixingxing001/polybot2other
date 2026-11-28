@@ -240,3 +240,57 @@ def test_cold_scan_publishes_heartbeat_while_public_sources_are_slow(tmp_path):
         gate.set()
         worker.close()
         ledger.close()
+
+
+def test_decision_window_uses_latest_in_scope_results_without_replaying_history(tmp_path):
+    class Feed:
+        def evaluate(self, m, token, price, now, samples, *, quote_price):
+            result = {**model(price, quote_price), "allowed": False, "reason": "胜率下限不够"}
+            if token == "no-0":
+                return {**result, "n": 1, "wins": 1, "weeks": 1, "p_lower": .99}
+            if token == "yes-1":
+                return {**result, "price_band": None, "weeks": 0, "n": 0, "p_lower": None}
+            return {**result, "p_lower": .89 if token == "yes-0" else .88}
+
+    ledger = EventLedger(tmp_path / "window.db", NOW)
+    now = [NOW]
+    worker = EventWorker(ledger, Feed(), clock=lambda: now[0])
+    markets = [market(i) for i in range(3)]
+    worker.markets = {m["condition"]: m for m in markets}
+    worker.health["discovery_ms"] = NOW
+    try:
+        for i, m in enumerate(markets):
+            for token in m["tokens"]:
+                issue = "缺少双边报价" if token == "no-1" else None
+                worker._decide((m, token), NOW, 1, book(), error=issue)
+        # Seeing the same side again changes its latest classification.
+        worker._decide((markets[2], "no-2"), NOW+1000, 2, None, error="等待报价")
+        now[0] += 1000
+        result = worker.snapshot()["decision_window"]
+        assert result["checked_markets"] == 3 and result["checked_outcomes"] == 6
+        assert result["active_outcomes"] == 6 and result["window_seconds"] == 90
+        assert result["groups"] == {"ready": 2, "sample_short": 1, "out_of_scope": 1, "other": 2}
+        assert result["best"]["token"] == "yes-0" and result["best"]["edge"] < 0
+        # Market rotation removes the former best immediately.
+        del worker.markets["condition-0"]
+        assert worker.decision_window(now[0])["best"]["token"] == "yes-2"
+        now[0] = NOW + 90_001
+        result = worker.decision_window(now[0])
+        assert result["active_outcomes"] == 4 and result["checked_outcomes"] == 1
+        assert result["best"] is None and result["groups"]["other"] == 1
+        now[0] += 1000
+        assert worker.decision_window(now[0])["checked_outcomes"] == 0
+    finally:
+        worker.close()
+        ledger.close()
+
+    reopened = EventLedger(tmp_path / "window.db")
+    worker = EventWorker(reopened, Feed(), clock=lambda: NOW)
+    try:
+        worker.markets = {m["condition"]: m for m in markets}
+        snapshot = worker.snapshot()
+        assert snapshot["counts"]["decisions"] == 7
+        assert snapshot["decision_window"]["checked_outcomes"] == 0
+    finally:
+        worker.close()
+        reopened.close()

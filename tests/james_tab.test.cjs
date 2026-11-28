@@ -96,3 +96,25 @@ test("an older wallet-ledger response cannot be rendered as autonomous results",
   assert.match(view.text("status"), /暂时连不上/);
   assert.equal(view.text("accounts"), undefined);
 });
+
+test("the rolling event summary shows distinct results and the gap to entry, and waits on restart", async () => {
+  const view = dashboard(), now = Date.now();
+  const base = {strategy_id:"EVENT_VALUE_PAPER_V2",mode:"PAPER_ONLY",health:{},accounts:[],recent:[],positions:[]};
+  const summary = {as_of_ms:now,window_seconds:90,checked_markets:3,active_outcomes:6,checked_outcomes:5,
+    threshold:.002,groups:{ready:1,sample_short:2,out_of_scope:1,other:1},
+    best:{title:"Result A",side:"No",at:now,event:"event-a",n:33,wins:33,weeks:14,edge:-.0672,
+      p_lower:.9242,effective_price:.9914}};
+  view.select(true);
+  view.requests[0].resolve({ok:true,json:async()=>({...base,decision_window:summary})});
+  await new Promise(setImmediate);
+  assert.match(view.text("window"), /最近 90 秒.*3 个合约.*6 个结果中的 5 个/);
+  assert.match(view.text("window"), /同类历史样本不足2.*可比较成本1/);
+  assert.match(view.text("window"), /Result A.*No.*33 个事件中胜出 33 个.*14 周/);
+  assert.match(view.text("window"), /92.42%.*99.14¢.*-6.72 个百分点.*还差 6.92 个百分点/);
+  view.select(false); view.select(true);
+  view.requests[1].resolve({ok:true,json:async()=>({...base,decision_window:{...summary,checked_outcomes:0,best:null}})});
+  await new Promise(setImmediate);
+  assert.match(view.text("window"), /90 秒尚无当前市场的判断/);
+  assert.doesNotMatch(view.text("window"), /Result A/);
+  view.select(false);
+});

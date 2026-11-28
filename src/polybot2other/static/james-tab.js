@@ -91,6 +91,8 @@
     else status.textContent = h.sample_count ? "运行中 · 正在筛选事件" : "运行中 · 等待历史样本";
     if (!data) {
       byId("observation").textContent = "尚未取得自主判断记录。";
+      byId("window").textContent = "尚未取得当前市场的入场判断。";
+      byId("window-time").textContent = "";
       for (const id of ["recent", "positions", "fills", "settlements"]) {
         byId(id).replaceChildren(el("p", "暂时无法读取记录。", "james-note"));
       }
@@ -107,6 +109,48 @@
     const error = byId("errors");
     error.hidden = !h.errors?.length;
     error.textContent = (h.errors || []).join(" · ");
+  }
+
+  function decisionWindow(summary) {
+    const node = byId("window"), stamp = byId("window-time");
+    if (!summary) {
+      stamp.textContent = "";
+      node.textContent = "等待后台更新当前市场的统计。";
+      return;
+    }
+    stamp.textContent = "截至 " + time(summary.as_of_ms) + "（北京）";
+    const checked = summary.checked_outcomes, groups = summary.groups;
+    if (!checked) {
+      node.textContent = summary.active_outcomes
+        ? "最近 " + number(summary.window_seconds) + " 秒尚无当前市场的判断，等待读取盘口。"
+        : "等待发现可交易的事件市场。";
+      return;
+    }
+    const metrics = el("dl", null, "james-metrics");
+    metrics.append(metric("价格或期限超出范围", number(groups.out_of_scope)),
+      metric("同类历史样本不足", number(groups.sample_short)),
+      metric("样本充足，可比较成本", number(groups.ready)),
+      metric("盘口、额度等其他原因", number(groups.other)));
+    const intro = "最近 " + number(summary.window_seconds) + " 秒内已判断 " + number(summary.checked_markets) + " 个合约，"
+      + "覆盖当前 " + number(summary.active_outcomes) + " 个结果中的 " + number(checked) + " 个。每个结果只计最新一次。";
+    const row = summary.best;
+    if (!row) {
+      node.replaceChildren(el("p", intro, "james-call"), metrics,
+        el("p", "本窗口还没有同时具备足够历史样本和可成交报价的结果。", "james-call"));
+      return;
+    }
+    const best = el("p", null, "james-call");
+    best.append(el("strong", "样本充足的结果中，扣费后优势最高"), " · ", market(row),
+      " · " + row.side + " · " + time(row.at) + "（北京）");
+    const gap = summary.threshold - row.edge;
+    let distance = "已超过门槛";
+    if (gap > 0) distance = "距门槛还差 " + number(gap * 100, 4) + " 个百分点";
+    if (gap === 0) distance = "优势恰好等于门槛，须超过才可买入";
+    const comparison = "同类 " + number(row.n) + " 个事件中胜出 " + number(row.wins)
+      + " 个，覆盖 " + number(row.weeks) + " 周。保守胜率 " + probability(row.p_lower)
+      + "，含费买价 " + price(row.effective_price) + "，优势 " + advantage(row.edge)
+      + "（门槛 " + advantage(summary.threshold) + "）。" + distance + "。";
+    node.replaceChildren(el("p", intro, "james-call"), metrics, best, el("p", comparison, "james-call"));
   }
 
   function latest(data) {
@@ -149,6 +193,7 @@
 
   function render(d) {
     health(d, false);
+    decisionWindow(d.decision_window);
     latest(d);
     account(d);
     table("recent", ["判断时间（北京）", "市场", "方向", "决定", "原因", "类别", "历史价格档", "历史期限档", "样本 / 胜出", "覆盖 UTC 周数",

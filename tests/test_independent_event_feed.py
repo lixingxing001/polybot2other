@@ -328,3 +328,47 @@ def test_partial_public_catalog_failure_does_not_hide_other_categories(monkeypat
         assert len(f.discover(NOW)) == 1 and len(f.discovery_errors) == 1
     finally:
         f.close()
+
+
+def test_discovery_rotates_competing_families_and_in_range_siblings(monkeypatch):
+    feed = mod.IndependentEventFeed()
+
+    def raw(number, event, px):
+        market = {**M, "condition": f"0x{number:064x}", "event": event, "slug": f"q-{number}"}
+        return gamma(market, outcomePrices=json.dumps([px, 1 - px]))
+
+    # Volume order would permanently consume the first four slots. One of
+    # those parents has a second contract whose reference is in range.
+    rows = [
+        raw(1, "balanced", .52),
+        raw(2, "nested", .55),
+        raw(3, "nested", .85),
+        raw(4, "nested", .82),
+        *(raw(i, f"e-{i}", .90) for i in range(5, 10)),
+    ]
+
+    def catalog(cat, *args):
+        return rows if cat[0] in (2, 1) else []
+
+    monkeypatch.setattr(feed, "_catalog", catalog)
+    try:
+        scans = [feed.discover(NOW + step * 60) for step in range(4)]
+        for scan in scans:
+            assert len(scan) == len({m["event"] for m in scan}) == 4
+            assert all(m["category"] == "政治" for m in scan)
+            assert all(max(m["indicative"]) >= .80 for m in scan)
+        slugs = {m["slug"] for scan in scans for m in scan}
+        assert slugs == {"q-3", "q-4", *(f"q-{i}" for i in range(5, 10))}
+        assert scans[0][0]["slug"] == "q-3"
+        assert {m["event"] for m in scans[0]} != {m["event"] for m in scans[1]}
+    finally:
+        feed.close()
+
+
+def test_off_band_catalog_hints_can_still_receive_a_live_book_check(monkeypatch):
+    feed = mod.IndependentEventFeed()
+    monkeypatch.setattr(feed, "_catalog", lambda *args: [gamma(outcomePrices='["0.5","0.5"]')])
+    try:
+        assert [m["event"] for m in feed.discover(NOW)] == [M["event"]]
+    finally:
+        feed.close()
