@@ -118,3 +118,24 @@ test("the rolling event summary shows distinct results and the gap to entry, and
   assert.doesNotMatch(view.text("window"), /Result A/);
   view.select(false);
 });
+
+test("strict decisions and price-only fills use separate counts, cash and first execution", async () => {
+  const v=dashboard(), now=Date.now();
+  const first={event:"event-a",title:"Event A",side:"No",at:now,qty:5,price:.9,cost:4.52,fee:.02};
+  v.select(true);
+  v.requests[0].resolve({ok:true,json:async()=>({
+    strategy_id:"EVENT_VALUE_PAPER_V2",mode:"PAPER_ONLY",health:{},recent:[],positions:[],
+    counts:{buys:0,decisions:10,skips:10},accounts:[{id:"event",open_positions:0,marked_positions:0,fills:0}],
+    price_benchmark:{start_ms:now-3000,first_fill:first,checked:2,missed:1,pending:0,open:1,settled:0,fills:1,cost:4.52,
+      available:95.48,realized:0,unrealized:-.06,reserve:0,nav:99.94,recent:[
+        {...first,state:"OPEN",limit:.9,reason:"第二次读取盘口",shares:5,pnl:null}
+      ]},
+  })});
+  await new Promise(setImmediate);
+  assert.match(v.text("health"),/严格组 \/ 高价基准模拟买入0 笔 \/ 1 笔/);
+  assert.match(v.text("counts"),/严格组买入 0 笔 · 高价基准买入 1 笔/);
+  assert.match(v.text("accounts"),/首笔模拟成交.*Event A.*5 份.*90¢.*\$4.52/);
+  assert.match(v.text("accounts"),/第二次读取盘口/);
+  assert.match(v.text("accounts"),/−\$0.06/);
+  v.select(false);
+});

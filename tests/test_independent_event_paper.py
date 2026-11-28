@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import time
 
@@ -338,3 +339,135 @@ def test_history_needs_counts_independent_recent_parents_and_ignores_winners(tmp
     finally:
         w.close()
         l.close()
+
+
+def reject_price(effective, quote):
+    return {**model(effective, quote), "allowed": False, "reason": "历史样本不足", "n": 0, "wins": 0}
+
+
+def test_price_benchmark_minimum_confirmation_dedupe_cash_and_payout(tmp_path):
+    path = tmp_path / "control.db"
+    ledger = EventLedger(path, NOW)
+    m = market()
+    buy(ledger, m, estimate=reject_price)
+    buy(ledger, market(2), estimate=reject_price)
+    before = ledger.snapshot(NOW)["price_benchmark"]
+    assert (before["checked"],before["pending"],before["fills"]) == (1,1,0)
+    assert 4.5 < before["reserve"] < 4.6 and before["available"] + before["reserve"] == pytest.approx(100)
+    ledger.close()
+    ledger = EventLedger(path, NOW+1500)
+    b = ledger.benchmark
+    second = {**book(NOW+2200), "asks":[[.89,3],[.90,5]]}
+    b.read_book(m, "yes-0", second, NOW+2200)
+    b.read_book(m, "yes-0", second, NOW+2300)
+    snap = ledger.snapshot(NOW+2300)
+    r = snap["price_benchmark"]
+    assert snap["counts"]["buys"] == 0 and snap["accounts"][0]["nav"] == 100
+    assert r["fills"] == r["open"] == 1 and r["first_fill"]["qty"] == 5
+    assert r["reserve"] == 0 and r["cost"] == pytest.approx(4.47 + r["fees"])
+    assert r["start_ms"] == NOW and r["unrealized"] < 0
+    assert ledger.snapshot(NOW+100_000)["price_benchmark"]["nav"] is None
+    with pytest.raises(ValueError): ledger.settle(m, {"yes-0":1, "no-0":1},NOW+3600_001)
+    ledger.settle(m, {"yes-0":1,"no-0":0}, NOW+3600_002)
+    ledger.settle(m, {"yes-0":1,"no-0":0}, NOW+3600_003)
+    settled = ledger.snapshot(NOW+3600_004)["price_benchmark"]
+    assert settled["settled"] == 1 and settled["open"] == 0
+    assert settled["available"] == pytest.approx(100+5-r["cost"])
+    assert settled["nav"] == settled["available"] and settled["realized"] == pytest.approx(5-r["cost"])
+    ledger.close()
+
+
+@pytest.mark.parametrize("mutation,age",[
+    ({"asks":[[.91,30]]},2000),
+    ({"asks":[[.90,4]]},2000),
+    ({"requested_ms":NOW-100},2000),
+    ({"source_ms":NOW-500},2000),
+    ({"source_ms":NOW-200},2000),
+    ({"bids":[]},2000),
+    ({},31000),
+])
+def test_first_confirmation_failure_never_retries_or_moves_to_sibling(tmp_path,mutation,age):
+    ledger = EventLedger(tmp_path/"control",NOW)
+    m = market()
+    buy(ledger,m,estimate=reject_price)
+    ledger.benchmark.read_book(m,"yes-0",{**book(NOW+age),**mutation},NOW+age)
+    buy(ledger,market(1),now=NOW+age+1000,cycle=3,estimate=reject_price)
+    ledger.benchmark.read_book(m,"yes-0",book(NOW+age+1500),NOW+age+1500)
+    s = ledger.snapshot(NOW+age+1500)["price_benchmark"]
+    assert (s["fills"],s["missed"],s["checked"],s["available"],s["reserve"])==(0,1,1,100,0)
+    ledger.close()
+
+
+def test_benchmark_cash_and_category_caps_apply_to_pending_and_open_orders(tmp_path):
+    ledger = EventLedger(tmp_path/"control",NOW)
+    # Four ticket requests in each category cost a little over $18. The fifth
+    # would violate its category cap. Overall room runs out before the fifth group.
+    for i in range(40):
+        m = {**market(i,event=f"event-{i}"),"category":f"group-{i//6}"}
+        buy(ledger,m,estimate=reject_price)
+    b = ledger.benchmark
+    s = b.summary(NOW)
+    assert 60<s["reserve"]<=80 and s["available"]>=20 and s["missed"]>0
+    for row in b.active():
+        m=json.loads(row["market"])
+        b.read_book(m,row["token"],book(NOW+2000),NOW+2000)
+    s=b.summary(NOW+2000)
+    assert s["reserve"] == 0 and s["open"]>=15 and s["available"]>=20 and s["cost"]<=80
+    max_category = ledger.db.execute("SELECT max(basis) FROM (SELECT sum(gross+fee) AS basis FROM event_price_orders GROUP BY category)").fetchone()[0]
+    assert max_category<=20_000_000
+    ledger.close()
+
+
+def test_benchmark_new_range_samples_only_and_small_minimum_ticket(tmp_path):
+    path = tmp_path/"control"
+    ledger = EventLedger(path,NOW+100)
+    buy(ledger,now=NOW,estimate=reject_price)
+    buy(ledger,market(1),{**book(NOW+150),"asks":[[.97,150]]},now=NOW+150,estimate=reject_price)
+    buy(ledger,{**market(2),"end":NOW//1000+9*86400},now=NOW+160,estimate=reject_price)
+    assert ledger.benchmark.summary(NOW+170)["checked"]==0
+    buy(ledger,market(3),{**book(NOW+180),"min_size":1},now=NOW+180,estimate=reject_price)
+    assert 1.9 < ledger.benchmark.summary(NOW+180)["reserve"] <= 2
+    ledger.benchmark.expire(NOW+32000)
+    assert ledger.benchmark.summary(NOW+32000)["missed"]==1
+    ledger.close()
+
+
+def test_benchmark_worker_fetches_second_book_and_settles_after_rotation(tmp_path):
+    m = market()
+    now = [NOW]
+    calls = []
+    class Feed:
+        def discover(self, _): return [m] if now[0]==NOW else []
+        def refresh_history(self, *args): return []
+        def book(self, m, token):
+            calls.append((now[0], token))
+            snapshot = book(now[0])
+            if token==m["tokens"][1]:
+                snapshot.update(asks=[[.11,50]], bids=[[.1,50]])
+            return snapshot
+        def evaluate(self, m, token, effective, t, history, *,quote_price):
+            return reject_price(effective, quote_price)
+        def resolution(self, m): return dict(zip(m["tokens"],[1,0]))
+    db=EventLedger(tmp_path/"db", NOW)
+    w=EventWorker(db,Feed(),clock=lambda:now[0])
+    def until(predicate):
+        deadline=time.monotonic()+2
+        while not predicate() and time.monotonic()<deadline:
+            w.step()
+            time.sleep(.002)
+        assert predicate()
+    try:
+        until(lambda: db.benchmark.summary(now[0])["pending"]==1)
+        assert db.benchmark.summary(now[0])["fills"]==0
+        now[0]+=2000
+        until(lambda: db.benchmark.summary(now[0])["fills"]==1)
+        assert (NOW+2000,"yes-0") in calls
+        assert not db.holdings()
+        now[0]=m["end"]*1000+1000
+        until(lambda: db.benchmark.summary(now[0])["settled"]==1)
+        snap=w.snapshot()
+        assert snap["accounts"][0]["cash"]==100 and snap["counts"]["buys"]==0
+        assert snap["price_benchmark"]["realized"]>0
+    finally:
+        w.close()
+        db.close()

@@ -103,6 +103,8 @@
       metric("历史样本更新（北京）", time(h.history_ms)), metric("最近检查结算（北京）", time(h.settlement_ms)),
       metric("监测市场 / 历史校准记录", number(h.market_count) + " / " + number(h.sample_count)),
       metric("可用双边报价 / 已检查结果", number(h.quoted_outcomes) + " / " + number(h.checked_outcomes)));
+    if (data.price_benchmark) byId("health").append(metric("严格组 / 高价基准模拟买入",
+      number(data.counts?.buys) + " 笔 / " + number(data.price_benchmark.fills) + " 笔 · 基准待确认 " + number(data.price_benchmark.pending) + " 笔"));
     const focus = h.history_focus;
     if (focus?.category) byId("health").append(metric("历史采集优先类别", focus.category + " · " + number(focus.cohorts) + " 个待补样本组"));
     const validation = data.forward_validation;
@@ -113,7 +115,7 @@
       if (validation.scored) byId("health").append(metric("概率误差 Brier（越低越好）",
         "模型 " + number(validation.model_brier, 4) + " · 同期盘口中点 " + number(validation.market_brier, 4)));
     }
-    const taskNames = {discover: "发现市场", history: "更新历史", book: "读取盘口", settle: "检查结算"};
+    const taskNames = {discover: "发现市场", history: "更新历史", book: "读取盘口", benchmark: "确认基准盘口", settle: "检查结算"};
     const running = Object.entries(h.in_progress || {}).filter(([id, n]) => taskNames[id] && n > 0);
     if (running.length) byId("health").append(metric("正在处理", running.map(([id, n]) => taskNames[id] + " × " + number(n)).join(" · ")));
     const error = byId("errors");
@@ -165,7 +167,9 @@
 
   function latest(data) {
     const node = byId("observation"), row = data.recent[0], c = data.counts || {};
-    byId("counts").textContent = "累计判断 " + number(c.decisions) + " 次 · 买入 " + number(c.buys) + " 次 · 跳过 " + number(c.skips) + " 次";
+    byId("counts").textContent = "严格组买入 " + number(c.buys) + " 笔"
+      + (data.price_benchmark ? " · 高价基准买入 " + number(data.price_benchmark.fills) + " 笔，待确认 " + number(data.price_benchmark.pending) + " 笔" : "")
+      + " · 严格组累计判断 " + number(c.decisions) + " 次，跳过 " + number(c.skips) + " 次";
     node.classList.toggle("james-skipped", row?.decision === "SKIP");
     if (!row) {
       node.textContent = "尚无正式判断。市场和历史样本的采集进度见上方。";
@@ -181,6 +185,37 @@
     node.replaceChildren(note, el("p", row.reason || "等待决策依据。", "james-call"), evidence);
   }
 
+  function benchmark(b, strictFills) {
+    const card = el("section", null, "panel james-account"), metrics = el("dl", null, "james-metrics");
+    card.append(el("h3", "高价基准 · 独立 $100 模拟账户"),
+      el("p", "首次发现卖价 80¢ 至不足 97¢、七天内截止的事件时，记录方向和限价。至少 1 秒后重新读取卖盘，30 秒内只确认一次。成交后持有至官方结算。", "james-rule"),
+      el("p", "目标每笔 $2，若低于市场最低份额则按最低份额，含费最多 $10。同一父事件只尝试一次，每类最多占用 $20，总计最多 $80，至少预留 $20。", "james-rule"));
+    for (const [label, value] of [["严格组模拟买入", number(strictFills)], ["基准模拟买入", number(b.fills)],
+      ["已实现净盈亏", pnl(b.realized)], ["持仓浮动盈亏", pnl(b.unrealized)], ["账户净值", money(b.nav)],
+      ["可用现金", money(b.available)], ["等待确认预留", money(b.reserve)], ["未平仓含费成本", money(b.cost)],
+      ["已结算", number(b.settled)], ["确认中 / 错过", number(b.pending) + " / " + number(b.missed)]]) metrics.append(metric(label, value));
+    card.append(metrics);
+    const first = el("p", null, "james-call");
+    if (b.first_fill) {
+      const f = b.first_fill;
+      first.append(el("strong", "首笔模拟成交"), " · ", market(f), " · " + f.side + " · " + time(f.at)
+        + "（北京） · " + number(f.qty) + " 份 × " + price(f.price) + " · 含费 " + money(f.cost));
+    } else first.textContent = "自 " + time(b.start_ms) + "（北京）起，等待首笔通过盘口确认的模拟成交。";
+    card.append(first);
+    if (b.recent.length) {
+      const states = {PENDING:"确认中",MISSED:"错过",OPEN:"已买入",SETTLED:"已结算"};
+      const wrap = el("div", null, "james-scroll"), t = el("table"), head = t.createTHead().insertRow();
+      for (const label of ["首次观察（北京）", "市场 / 方向", "状态", "依据", "原限价", "含费成本", "结算盈亏"]) head.append(el("th",label));
+      const body = t.createTBody();
+      for (const r of b.recent) {
+        const tr = body.insertRow(); tr.insertCell().append(time(r.at)); tr.insertCell().append(market(r), " · " + r.side);
+        for (const value of [states[r.state],r.reason,price(r.limit),r.shares ? money(r.cost) : "—",pnl(r.pnl)]) tr.insertCell().append(value);
+      }
+      wrap.append(t);card.append(wrap);
+    }
+    return card;
+  }
+
   function account(data) {
     const node = byId("accounts"), a = data.accounts.find(item => item.id === "event");
     if (!a) { node.replaceChildren(el("p", "等待独立模拟账本。", "james-note")); return; }
@@ -194,11 +229,12 @@
       ["按逐场结算计算的最大回撤", a.settled === 0 ? "暂无样本" : money(a.settled_drawdown)],
     ];
     for (const [label, value] of rows) metrics.append(metric(label, value));
-    card.append(el("h3", "事件模拟账户"), el("p", "起始 $100 · 每笔最多 $10 · 同一事件未平成本最多 $20 · 总未平成本最多 $80", "james-rule"), profits, metrics);
+    card.append(el("h3", "严格组 · 事件模拟账户"), el("p", "起始 $100 · 每笔最多 $10 · 同一事件未平成本最多 $20 · 总未平成本最多 $80", "james-rule"), profits, metrics);
     if (a.open_positions > a.marked_positions) {
       card.append(el("p", (a.open_positions - a.marked_positions) + " 项持仓缺少足以卖出全仓的新鲜买盘，估值待更新。", "james-warn"));
     }
     node.replaceChildren(card);
+    if (data.price_benchmark) node.append(benchmark(data.price_benchmark, a.fills));
   }
 
   function render(d) {

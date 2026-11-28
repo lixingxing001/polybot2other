@@ -8,15 +8,13 @@ import sqlite3
 import time
 from decimal import Decimal
 
-from .copy_ledger import LOT, affordable
-from .copy_market import fee_for
+from .event_execution import BOOK_MAX_MS, checked_book, mark_value, take_asks
+from .event_price_benchmark import PriceBenchmark
 from .independent_event_feed import MIN_EVENTS, MIN_WEEKS
-from .tail_market import SCALE, cost, units
+from .tail_market import SCALE
 
 STRATEGY = "EVENT_VALUE_PAPER_V2"
 INITIAL, STAKE, EVENT_CAP, TOTAL_CAP = (n * SCALE for n in (100, 10, 20, 80))
-BOOK_MAX_MS = 30_000
-RECEIPT_MAX_MS = 3_000
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS event_run(
  id INTEGER PRIMARY KEY CHECK(id=1), strategy TEXT NOT NULL, started_ms INTEGER NOT NULL,
@@ -36,71 +34,6 @@ CREATE TABLE IF NOT EXISTS event_forecasts(
 CREATE INDEX IF NOT EXISTS event_forecasts_due ON event_forecasts(ends) WHERE settled_ms IS NULL;
 CREATE INDEX IF NOT EXISTS event_buys ON event_decisions(decision,id DESC);
 """
-
-
-def checked_book(raw, now):
-    if not raw:
-        raise ValueError("尚无可核对盘口")
-    source, received, requested = (raw[k] for k in ("source_ms", "received_ms", "requested_ms"))
-    if (
-        not all(type(x) is int for x in (source, received, requested))
-        or not now - BOOK_MAX_MS <= source <= received <= now
-        or not now - RECEIPT_MAX_MS <= received <= now
-        or not 0 < requested <= received
-    ):
-        raise ValueError("盘口时间过旧或无法核对")
-    minimum, tick = units(raw["min_size"]), units(raw["tick"])
-    rate, exponent = Decimal(str(raw["fee_rate"])), Decimal(str(raw["fee_exponent"]))
-    if (
-        minimum <= 0
-        or not 0 < tick < SCALE
-        or not rate.is_finite()
-        or not 0 <= rate <= 1
-        or not exponent.is_finite()
-        or exponent != int(exponent)
-        or not 0 <= exponent <= 4
-    ):
-        raise ValueError("市场费率、价格档位或最小份额无效")
-    book = {"source": source, "minimum": minimum, "fee": (rate, int(exponent))}
-    for side in ("bids", "asks"):
-        levels = [(units(p), units(q)) for p, q in raw[side]]
-        if any(not 0 < p < SCALE or p % tick or q <= 0 for p, q in levels) or len(
-            {p for p, _ in levels}
-        ) != len(levels):
-            raise ValueError("盘口档位或深度无效")
-        book[side] = sorted(levels, reverse=side == "bids")
-    if not book["asks"] or not book["bids"]:
-        raise ValueError("缺少双边可交易报价")
-    if book["bids"][0][0] >= book["asks"][0][0]:
-        raise ValueError("盘口买卖报价交叉")
-    return book
-
-
-def take_asks(book, budget):
-    shares = gross = fees = 0
-    for px, shown in book["asks"]:
-        qty = min(shown, affordable(budget, px, book["fee"])) // LOT * LOT
-        if not qty:
-            continue
-        amount, fee = cost(px, qty), fee_for(qty, px, book["fee"])
-        if amount + fee >= qty:
-            break
-        shares += qty
-        gross += amount
-        fees += fee
-        budget -= amount + fee
-    return shares, gross, fees
-
-
-def mark_value(book, quantity):
-    remaining, net = quantity, 0
-    for px, depth in book["bids"]:
-        qty = min(remaining, depth)
-        net += qty * px // SCALE - fee_for(qty, px, book["fee"])
-        remaining -= qty
-        if remaining == 0:
-            return net
-    return None
 
 
 def probability(value):
@@ -129,6 +62,7 @@ class EventLedger:
         if self.db.execute("SELECT strategy FROM event_run WHERE id=1").fetchone()[0] != STRATEGY:
             self.close()
             raise ValueError("自主事件盘账本身份不符")
+        self.benchmark = PriceBenchmark(self.db, start_ms if start_ms is not None else int(time.time() * 1000))
 
     def close(self):
         self.db.close()
@@ -222,6 +156,8 @@ class EventLedger:
                     bid=book["bids"][0][0] / SCALE,
                     source_ms=book["source"],
                 )
+            if book and now_ms < market["end"] * 1000:
+                self.benchmark.observe(market, token, book, now_ms)
             if position:
                 if position["condition"] != cond or position["slug"] != slug:
                     issue = "市场标识与既有账本不符"
@@ -254,8 +190,8 @@ class EventLedger:
                     issue = "可成交深度或剩余额度不足以满足最低订单量"
             if not issue:
                 result = estimate(record["effective_price"], record["quote_price"])
-                for k in ("n", "wins", "price_band", "horizon_band", "weeks"):
-                    record[k] = result.get(k, record[k])
+                for k in ("n", "wins", "price_band", "horizon_band", "weeks", "all_win_min_samples", "all_win_sample_gap"):
+                    record[k] = result.get(k, record.get(k))
                 record["p_estimate"] = probability(result.get("p_estimate"))
                 record["p_lower"] = probability(result.get("p_lower"))
                 lower = record["p_lower"]
@@ -351,9 +287,10 @@ class EventLedger:
                 "SELECT market,token FROM event_forecasts WHERE condition=? AND settled_ms IS NULL",
                 (market["condition"],),
             ).fetchone()
-            if pos is None and forecast is None:
+            benchmark = self.benchmark.open_by_condition(market["condition"])
+            if pos is None and forecast is None and benchmark is None:
                 return False
-            for record in (pos, forecast):
+            for record in (pos, forecast, benchmark):
                 if record is None:
                     continue
                 saved = json.loads(record["market"])
@@ -366,6 +303,8 @@ class EventLedger:
                 [Decimal(".5"), Decimal(".5")],
             ):
                 raise ValueError("尚无完整的官方二元结算价")
+            if benchmark:
+                self.benchmark.settle(benchmark, prices, now_ms)
             if forecast:
                 self.db.execute("UPDATE event_forecasts SET settled_ms=?,result=? WHERE condition=? AND settled_ms IS NULL",
                                 (now_ms, float(prices[forecast["token"]]), market["condition"]))
@@ -472,6 +411,7 @@ class EventLedger:
             "recent": recent(""),
             "fills": recent("WHERE decision='BUY'"),
             "forward_validation": self.forecast_summary(),
+            "price_benchmark": self.benchmark.summary(now_ms),
             "counts": {
                 "decisions": sum(counts.values()),
                 "buys": counts.get("BUY", 0),

@@ -871,25 +871,25 @@
 
       <section id="james-page" class="app-page is-hidden" data-page="james" aria-labelledby="nav-james" aria-hidden="true">
         <section class="panel james-overview">
-          <div class="panel-head"><div><div class="eyebrow">公开事件市场 · $100 独立模拟盘</div><h2>高概率事件</h2></div>
+          <div class="panel-head"><div><div class="eyebrow">公开事件市场 · 两组各 $100 模拟资金</div><h2>高概率事件</h2></div>
             <strong id="james-status" role="status">正在读取模拟盘</strong></div>
-          <p class="james-note">扫描 80¢ 至不足 $1 的公开事件合约。用历史胜率的保守下限对比含费可成交价，优势超过 0.2 个百分点才考虑模拟买入，成交后持有至官方结算。</p>
+          <p class="james-note">严格组扫描 80¢ 至不足 $1 的事件，用历史胜率下限与含费成本比较。高价基准按 80¢ 至不足 97¢ 的首次可交易报价独立尝试。两组均持有至官方结算。</p>
           <dl id="james-health" class="james-health"></dl>
           <p id="james-errors" class="james-note james-warn" hidden></p>
         </section>
-        <section class="panel"><div class="panel-head"><h2>当前市场的入场条件</h2><span class="subtle" id="james-window-time"></span></div>
+        <section class="panel"><div class="panel-head"><h2>严格组 · 当前市场的入场条件</h2><span class="subtle" id="james-window-time"></span></div>
           <div id="james-window" class="james-observation">等待后台完成首轮判断。</div></section>
-        <section class="panel"><div class="panel-head"><h2>最近一次判断</h2><span id="james-counts" class="subtle"></span></div>
+        <section class="panel"><div class="panel-head"><h2>严格组 · 最近一次判断</h2><span id="james-counts" class="subtle"></span></div>
           <div id="james-observation" class="james-observation">正在读取判断记录。</div></section>
         <div id="james-accounts" class="james-accounts" aria-label="独立模拟账户"></div>
-        <section class="panel"><div class="panel-head"><h2>市场判断与历史依据</h2></div>
+        <section class="panel"><div class="panel-head"><h2>严格组 · 市场判断与历史依据</h2></div>
           <p class="james-note">历史样本来自同类别、同 Yes/No 方向、同价格档和同剩余期限档的其他已结算事件。每个父事件只计一次，至少覆盖 20 个事件和 3 个 UTC 自然周，再计算单侧 95% Wilson 胜率下限。</p>
           <div class="james-scroll" id="james-recent"><p class="james-note">正在读取判断与取价依据。</p></div></section>
-        <section class="panel"><div class="panel-head"><h2>当前模拟持仓</h2></div>
+        <section class="panel"><div class="panel-head"><h2>严格组 · 当前模拟持仓</h2></div>
           <div class="james-scroll" id="james-positions"><p class="james-note">正在读取持仓。</p></div></section>
-        <section class="panel"><div class="panel-head"><h2>模拟买入记录</h2></div>
+        <section class="panel"><div class="panel-head"><h2>严格组 · 模拟买入记录</h2></div>
           <div class="james-scroll" id="james-fills"><p class="james-note">正在读取买入成交。</p></div></section>
-        <section class="panel"><div class="panel-head"><h2>官方结算与盈亏</h2></div>
+        <section class="panel"><div class="panel-head"><h2>严格组 · 官方结算与盈亏</h2></div>
           <div class="james-scroll" id="james-settlements"><p class="james-note">正在读取结算。</p></div></section>
       </section>
 

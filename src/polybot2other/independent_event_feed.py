@@ -8,6 +8,7 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from decimal import Decimal
 from http.client import HTTPException
 from threading import Lock
 from urllib.parse import quote
@@ -35,6 +36,8 @@ CATEGORIES = (
 )
 HOUR = 3600
 DAY = 24 * HOUR
+OPEN_PAGE_SIZE = 96
+LAST_OPEN_OFFSET = 2 * OPEN_PAGE_SIZE
 LOOKBACK = 180 * DAY
 # A frozen scheduled-time anchor for each horizon. The preceding 60 minutes
 # of genuine taker purchases are eligible, with the latest print taking priority.
@@ -49,6 +52,7 @@ PRICE_BANDS = (
 Z = 1.6448536269514722
 MIN_EVENTS = 20
 MIN_WEEKS = 3
+FOCUS_SAMPLE_LIMIT = 10_000
 EDGE = 0.002
 REMOTE_ERRORS = (OSError, HTTPException, ValueError, KeyError, TypeError)
 
@@ -71,6 +75,19 @@ def lower_bound(wins, count):
     p = wins / count
     w = Z * Z / count
     return (p + w / 2 - Z * math.sqrt((p * (1 - p) + w / 4) / count)) / (1 + w)
+
+
+def minimum_samples(entry_price):
+    """Fewest independent events if every outcome wins, including the existing count floor."""
+    if entry_price is None or not math.isfinite(entry_price) or not 0 < entry_price < 1:
+        return None
+    target = Decimal(str(entry_price)) + Decimal(str(EDGE))
+    if target >= 1:
+        return None
+    # With n wins out of n the one-sided Wilson lower bound is n/(n + z²).
+    # Equality with our price plus edge is a skip, hence floor(..) + 1.
+    needed = Decimal(str(Z)) ** 2 * target / (1 - target)
+    return max(MIN_EVENTS, int(needed) + 1)
 
 
 def normalize(raw, category):
@@ -202,6 +219,8 @@ class IndependentEventFeed:
         self.discovery_errors = []
         self.last_event_scan = {}
         self.last_market_scan = {}
+        self.next_open_category = 0
+        self.open_offsets = {}
         self.history_errors = []
         self.history_focus = {}
         self.fee_cache = {}
@@ -216,7 +235,7 @@ class IndependentEventFeed:
         params = {
             "tag_id": tag,
             "closed": str(closed).lower(),
-            "limit": 96 if not closed else 64,
+            "limit": OPEN_PAGE_SIZE if not closed else 64,
             "order": "id" if closed else "volume24hr",
             "ascending": str(closed).lower(),
             "offset": offset,
@@ -230,64 +249,108 @@ class IndependentEventFeed:
             raise TypeError("官方市场目录格式无效")
         return rows
 
+    def _open_page(self, category, now, offset=0):
+        # Strip Gamma's nested descriptions, tags and event payloads inside the
+        # fetch worker. Other completed futures retain only normalized candidates.
+        rows = self._catalog(category, False, now, now + 7 * DAY, offset)
+        markets = []
+        for raw in rows:
+            if (not isinstance(raw, dict) or raw.get("acceptingOrders") is not True
+                    or raw.get("closed") is not False):
+                continue
+            try:
+                market = normalize(raw, category[1])
+            except (KeyError, ValueError, TypeError):
+                continue
+            if now < market["end"] <= now + 7 * DAY:
+                markets.append(market)
+        return len(rows), markets
+
     def discover(self, now):
-        owners, available = {}, {}
-        errors, completed = [], 0
+        owners, available, full_pages = {}, {}, set()
+        errors = []
         with ThreadPoolExecutor(max_workers=3) as pool:
-            calls = [
-                (cat, pool.submit(self._catalog, cat, False, now, now + 7 * DAY))
-                for cat in CATEGORIES
-            ]
-            for (_, name), future in calls:
+            calls = [(cat, pool.submit(self._open_page, cat, now)) for cat in CATEGORIES]
+            for cat, future in calls:
+                name = cat[1]
                 try:
-                    rows = future.result()
+                    size, markets = future.result()
                 except REMOTE_ERRORS as exc:
                     errors.append(f"{name} · {exc}")
                     continue
-                completed += 1
-                candidates = []
-                for raw in rows:
-                    if raw.get("acceptingOrders") is not True or raw.get("closed") is not False:
-                        continue
-                    try:
-                        market = normalize(raw, name)
-                    except (KeyError, ValueError, TypeError):
-                        continue
-                    if not now < market["end"] <= now + 7 * DAY:
-                        continue
-                    # Keep overlapping tags from changing the calibration cohort
-                    # merely because an event rotated out of the first category.
-                    if owners.setdefault(market["event"], name) == name:
-                        candidates.append(market)
-                available[name] = candidates
-        self.discovery_errors = errors
-        if not completed:
+                # The first category carrying a parent owns its calibration group.
+                available[name] = [m for m in markets if owners.setdefault(m["event"], name) == name]
+                if size >= OPEN_PAGE_SIZE:
+                    full_pages.add(name)
+                else:
+                    self.open_offsets.pop(name, None)
+        if not available:
+            self.discovery_errors = errors
             raise ValueError("官方市场目录读取失败 · " + "; ".join(errors)[:160])
+
+        extra_conditions = set()
+        for step in range(len(CATEGORIES)):
+            index = (self.next_open_category + step) % len(CATEGORIES)
+            cat = CATEGORIES[index]
+            name = cat[1]
+            if name not in full_pages:
+                continue
+            self.next_open_category = (index + 1) % len(CATEGORIES)
+            offset = self.open_offsets.get(name, OPEN_PAGE_SIZE)
+            try:
+                size, extra = self._open_page(cat, now, offset)
+            except REMOTE_ERRORS as exc:
+                errors.append(f"{name} 第 {offset // OPEN_PAGE_SIZE + 1} 页 · {exc}")
+            else:
+                next_page = size >= OPEN_PAGE_SIZE and offset < LAST_OPEN_OFFSET
+                self.open_offsets[name] = offset + OPEN_PAGE_SIZE if next_page else OPEN_PAGE_SIZE
+                conditions = {m["condition"] for m in available[name]}
+                for m in extra:
+                    if m["condition"] not in conditions and owners.setdefault(m["event"], name) == name:
+                        available[name].append(m)
+                        conditions.add(m["condition"])
+                        extra_conditions.add(m["condition"])
+            break
+        self.discovery_errors = errors
+
+        def priority(market):
+            return (
+                not any(price_band(p) for p in market["indicative"]),
+                self.last_event_scan.get(market["event"], 0),
+                self.last_market_scan.get(market["condition"], 0),
+                market["condition"] not in extra_conditions,
+            )
+
         selected = []
         for candidates in available.values():
-            # Gamma is only a discovery hint. Always obtain both actual CLOB
-            # books before deciding; a parent's first child may be out of range.
-            def priority(market):
-                in_range = any(price_band(p) for p in market["indicative"])
-                return (
-                    not in_range,
-                    self.last_event_scan.get(market["event"], 0),
-                    self.last_market_scan.get(market["condition"], 0),
-                )
-
+            ranked = sorted(candidates, key=priority)
             chosen = {}
-            for market in sorted(candidates, key=priority):
-                chosen.setdefault(market["event"], market)
+            # Reserve two slots for the under-sampled 80–97 cent range and one
+            # for the expensive tail. Unused slots return to the rotation.
+            middle = [m for m in ranked if any(.80 <= p < .97 for p in m["indicative"])]
+            high = [m for m in ranked if any(.97 <= p < 1. for p in m["indicative"])]
+            for group, seats in ((middle, 2), (high, 1), (ranked, 4)):
+                count = 0
+                for m in group:
+                    if m["event"] in chosen:
+                        continue
+                    chosen[m["event"]] = m
+                    count += 1
+                    if count == seats or len(chosen) == 4:
+                        break
                 if len(chosen) == 4:
                     break
             selected.extend(chosen.values())
 
-        keys = {m["condition"] for group in available.values() for m in group}
-        self.last_event_scan = {k: v for k, v in self.last_event_scan.items() if k in owners}
-        self.last_market_scan = {k: v for k, v in self.last_market_scan.items() if k in keys}
-        for market in selected:
-            self.last_event_scan[market["event"]] = now
-            self.last_market_scan[market["condition"]] = now
+        # Later pages disappear between visits. Keep bounded recent identifiers
+        # so returning to a page also rotates its parents and eligible siblings.
+        for history, key in ((self.last_event_scan, "event"), (self.last_market_scan, "condition")):
+            for market in selected:
+                identifier = market[key]
+                history.pop(identifier, None)
+                history[identifier] = now
+            while len(history) > 2048:
+                del history[next(iter(history))]
         return selected
 
     def _enqueue(self, now, turn):
@@ -418,10 +481,15 @@ class IndependentEventFeed:
             if needs:
                 categories = {n["category"] for n in needs}
                 progress = dict(self.db.execute("SELECT key,value FROM event_state WHERE key LIKE 'focus-%'"))
-                recent = lambda cat: progress.get("focus-last-" + cat, 0)
+                def focus_priority(pair):
+                    index, name = pair
+                    group = [n for n in needs if n["category"] == name]
+                    gap = min(n.get("sample_gap", MIN_EVENTS) for n in group)
+                    return gap, progress.get("focus-last-" + name, 0), -sum(n["events"] for n in group), index
+
                 cat_index, focus = min(
                     ((i, name) for i, (_, name) in enumerate(CATEGORIES) if name in categories),
-                    key=lambda pair: (recent(pair[1]), -sum(n["events"] for n in needs if n["category"] == pair[1]), pair[0]),
+                    key=focus_priority,
                 )
                 cycle = progress.get("focus-turn-" + focus, 0)
                 local_pending = self.db.execute(
@@ -444,6 +512,8 @@ class IndependentEventFeed:
         targeted = []
         if focus:
             focus_needs = [n for n in needs if n["category"] == focus]
+            closest_gap = min(n.get("sample_gap", MIN_EVENTS) for n in focus_needs)
+            focus_needs = [n for n in focus_needs if n.get("sample_gap", MIN_EVENTS) == closest_gap]
             available = self.db.execute(
                 "SELECT * FROM event_jobs WHERE category=? AND done=0 ORDER BY last_run,rowid", (focus,)
             ).fetchall()
@@ -529,9 +599,21 @@ class IndependentEventFeed:
         else:
             allowed = True
             reason = "历史同类事件胜率下限超过含费买价 0.2 个百分点"
+        required = minimum_samples(entry_price) if price and horizon else None
+        if not allowed and price and horizon:
+            if required is None and 0 < float(entry_price) < 1:
+                reason = "含费买价加 0.2 个百分点已达到 100%，即使全部胜出也无法超过门槛"
+            elif required is not None and required > n:
+                if required > FOCUS_SAMPLE_LIMIT:
+                    reason += f"。按此含费价即使历史全胜也需超过 {FOCUS_SAMPLE_LIMIT:,} 个独立事件"
+                else:
+                    reason += f"。按此含费价即使历史全胜也需 {required} 个独立事件，现有 {n}，至少还差 {required-n} 个"
+        display_count = required if required is not None and required <= FOCUS_SAMPLE_LIMIT else None
         return {
             "allowed": allowed,
             "reason": reason,
+            "all_win_min_samples": display_count,
+            "all_win_sample_gap": max(0, display_count - n) if display_count is not None else None,
             "n": n,
             "wins": wins,
             "weeks": weeks,

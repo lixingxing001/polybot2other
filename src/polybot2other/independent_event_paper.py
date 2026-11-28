@@ -13,7 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
 
-from .independent_event_feed import EDGE, MIN_EVENTS, MIN_WEEKS, horizon_band
+from .event_price_benchmark import DELAY_MS, DEADLINE_MS
+from .independent_event_feed import EDGE, FOCUS_SAMPLE_LIMIT, MIN_EVENTS, MIN_WEEKS, horizon_band, minimum_samples
 from .independent_event_ledger import STRATEGY, EventLedger
 
 ERRORS = (OSError, HTTPException, ValueError, TypeError, LookupError, ArithmeticError, RuntimeError)
@@ -48,12 +49,13 @@ class EventWorker:
             "poll_seconds": poll_seconds,
         }
         self.book_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="event-book")
+        self.benchmark_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="event-price-control")
         self.discovery_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="event-markets")
         self.history_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="event-history")
         self.settle_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="event-settle")
 
     def close(self):
-        for pool in (self.book_pool, self.discovery_pool, self.history_pool, self.settle_pool):
+        for pool in (self.book_pool, self.benchmark_pool, self.discovery_pool, self.history_pool, self.settle_pool):
             pool.shutdown(wait=True, cancel_futures=True)
 
     def _submit(self, key, pool, fn, args, now, interval):
@@ -90,14 +92,28 @@ class EventWorker:
             k: r for k, r in self.sample_requests.items()
             if 0 <= now - r["at"] <= 20 * 60_000 and r["horizon_band"] == horizon_band(r["end"] - now // 1000)
         }
-        groups = {}
+        groups, gaps = {}, {}
         for r in self.sample_requests.values():
-            if r["n"] >= MIN_EVENTS and r["weeks"] >= MIN_WEEKS:
+            price = r.get("effective_price")
+            required = minimum_samples(price) if price is not None else MIN_EVENTS
+            # FIFO still covers every category; only spend focused requests on
+            # prices for which the strict edge is mathematically attainable.
+            if required is None or required > FOCUS_SAMPLE_LIMIT:
+                continue
+            gap = max(required - r["n"], MIN_WEEKS - r["weeks"], 0)
+            if not gap:
                 continue
             key = r["category"], r["side"], r["price_band"], r["horizon_band"]
             groups.setdefault(key, set()).add(r["event"])
-        return [dict(zip(("category", "side", "price_band", "horizon_band"), key), events=len(events))
-                for key, events in sorted(groups.items())]
+            if price is not None:
+                gaps[key] = min(gaps.get(key, gap), gap)
+        needs = []
+        for key, events in sorted(groups.items()):
+            record = dict(zip(("category", "side", "price_band", "horizon_band"), key), events=len(events))
+            if key in gaps:
+                record["sample_gap"] = gaps[key]
+            needs.append(record)
+        return sorted(needs, key=lambda r: r.get("sample_gap", MIN_EVENTS))
 
     def _drain(self):
         for key, (future, args, cycle) in list(self.tasks.items()):
@@ -118,6 +134,8 @@ class EventWorker:
                                        history_focus=getattr(self.feed, "history_focus", {}))
                 elif kind == "book":
                     self._decide(args, now, cycle, result)
+                elif kind == "benchmark":
+                    self.ledger.benchmark.read_book(*args, result, now)
                 elif kind == "settle":
                     if result is not None:
                         self.ledger.settle(args[0], result, now)
@@ -128,6 +146,7 @@ class EventWorker:
                     "discover": "发现市场",
                     "history": "校准样本",
                     "book": "盘口或概率",
+                    "benchmark": "基准确认盘口",
                     "settle": "官方结果",
                 }[kind]
                 error = f"{label} · {str(exc)[:125] or type(exc).__name__}"
@@ -137,6 +156,9 @@ class EventWorker:
                     self.errors[key] = error
                 if kind == "book":
                     self._decide(args, now, cycle, None, error)
+                elif kind == "benchmark":
+                    self.ledger.benchmark.read_book(*args, None, now, error)
+                    self.errors.pop(key, None)
                 if kind in {"discover", "history"}:
                     self.next_due[key] = min(self.next_due[key], now + 15_000)
 
@@ -157,12 +179,28 @@ class EventWorker:
                 for token in m["tokens"]:
                     keys[("book", cond, token)] = (m, token)
         due_forecasts = {m["condition"]: m for m in self.ledger.forecasts_due(now // 1000)}
+        urgent = {}
+        for row in self.ledger.benchmark.active():
+            m = json.loads(row["market"])
+            cond, token = row["condition"], row["token"]
+            key = ("benchmark", cond, token)
+            if row["state"] == "PENDING":
+                if now > row["first_ms"] + DEADLINE_MS:
+                    self.ledger.benchmark.expire(now)
+                elif now >= row["first_ms"] + DELAY_MS:
+                    keys[key] = (m, token)
+                    urgent[key] = row["first_ms"]
+            elif now >= m["end"] * 1000:
+                due_forecasts[cond] = m
+            elif cond not in available:
+                keys[key] = (m, token)
         for cond, m in (due_forecasts | held).items():
             keys[("settle", cond)] = (m,)
         # Farm out each order-book read separately so that a slow market never
         # makes a faster market's already-returned quote look current.
         for kind, cap, pool, method, period in (
             ("book", 6, self.book_pool, self.feed.book, self.poll * 1000),
+            ("benchmark", 3, self.benchmark_pool, self.feed.book, self.poll * 1000),
             ("settle", 2, self.settle_pool, self.feed.resolution, 45_000),
         ):
             free = cap - sum(key[0] == kind for key in self.tasks)
@@ -172,13 +210,13 @@ class EventWorker:
                     for k in keys
                     if k[0] == kind and k not in self.tasks and now >= self.next_due.get(k, 0)
                 ),
-                key=lambda k: (self.next_due.get(k, 0), k[1] not in held, k),
+                key=lambda k: (k not in urgent, urgent.get(k, 0), self.next_due.get(k, 0), k[1] not in held, k),
             )
             for key in candidates[: max(0, free)]:
                 self._submit(key, pool, method, keys[key], now,
                              300_000 if kind == "settle" and key[1] not in held else period)
         for key in list(self.next_due):
-            if key[0] in {"book", "settle"} and key not in keys and key not in self.tasks:
+            if key[0] in {"book", "settle", "benchmark"} and key not in keys and key not in self.tasks:
                 self.next_due.pop(key, None)
                 self.errors.pop(key, None)
                 self.latest_decisions.pop(key, None)
@@ -230,7 +268,7 @@ class EventWorker:
         )
         ongoing = {
             kind: sum(key[0] == kind for key in self.tasks)
-            for kind in ("discover", "history", "book", "settle")
+            for kind in ("discover", "history", "book", "settle", "benchmark")
         }
         return {
             **self.ledger.snapshot(now),
