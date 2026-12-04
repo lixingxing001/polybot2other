@@ -1,0 +1,19 @@
+{
+  "calendar_utc": {
+    "calibration": ["2026-11-25T00:00:00", "2026-11-27T00:00:00"],
+    "test": ["2026-11-27T00:00:00", "2026-11-30T12:00:00"],
+    "additional": ["2026-11-30T12:00:00", "2026-11-30T16:00:00"]
+  },
+  "contracts": "Every BTC 15-minute market and its last 5-minute market. Both use the same Chainlink USD 60s closing TWAP and Up wins equality. Compare actual published openings observed by the signal. Buy lower strike Up and upper strike Down; equal strikes are allowed.",
+  "cash_usd": 1000,
+  "max_pair_spend_including_fees_usd": 20,
+  "one_attempt_per_pair": true,
+  "strict": "At each second with 8..295 seconds left, require combined all-in asks of at most $0.99 per pair.",
+  "middle": "Every 5 seconds with 15..120 seconds left, estimate probability of a close in [lower, upper) from historical standardized forecast errors at the same horizon. Use the smaller one-sided 95% Wilson lower bound from each of two training days, minimum 50 distinct past markets per day per horizon, no testing-period labels. Require combined all-in asks <= 1 + this probability - 0.03. No acceptance on unavailable model.",
+  "forecast": "Use the repository's Chainlink spot/partial-window integration and trailing 30-minute volatility, with only prices received at the decision. Normalize residuals by its remaining dollar standard deviation.",
+  "intents": "Two independent FOK orders for equal integer shares at the originally visible best asks. Quantity is the minimum affordable at both limits after per-market taker fees, current visible depth participation, and available cash. Enforce both venue minimum shares and $1 per leg. No rebates.",
+  "base": {"latency_seconds": 1, "depth_fraction": 0.5},
+  "stress": {"latency_seconds": 3, "depth_fraction": 0.25},
+  "execution": "Check each leg exactly at arrival on the second grid. Walk new and already received sell depth up to the original limit. Reject verified insufficient size or price; missing or unrefreshed depth stays unknown. A lone observed fill is held to official settlement. Report the PnL on verified fills and the pessimistic bound when every possible losing unknown fills at its full limit. Reserve worst case spend until both official closes plus 60 seconds. Measure realized drawdown on receipt-time contract cash flows.",
+  "report": "All periods, both rules and both execution cases including zero fills. Assess distinct simultaneous markets, single legs, unknown outcomes, realized drawdown and dependence on highest-profit day. Any candidate for paper observation must be positive on the time holdout in both execution cases including the missing-leg lower bound, survive removing its best day, and have at least 30 filled pairs of contracts (rounds with an executed leg). No deployment to funded accounts."
+}

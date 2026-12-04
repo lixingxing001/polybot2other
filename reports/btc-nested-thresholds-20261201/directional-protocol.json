@@ -1,0 +1,6 @@
+{
+  "basis": "In the November two-limit holdout, 9 of 12 single-leg fills in the 1s setting were the 15m contract. Their combined net was +38.43 USD. The 5m instrument supplies a same-close price comparison. This is a directional hypothesis.",
+  "frozen_before": "No October cross-duration account result had been calculated or examined.",
+  "trigger": "At the first moment when the original strict 99-cent basket could be submitted, buy only its designated 15m token, even if the other order would subsequently have filled. Use its original ask as the fill-or-kill limit. Use whole shares up to 20 USD including the actual fee and the selected depth fraction. Never use the future 5m fill or 15m direction outcome to choose entries. Hold to public settlement.",
+  "checks": "Use the original November comparison strictly as development; assess the untouched-for-this-hypothesis 288 October pairs with contemporaneous fees, at 1s/50% and 3s/25%. Report the November 30 additional period and the continuous descriptive full archive separately. The directional strategy has no guaranteed payout."
+}

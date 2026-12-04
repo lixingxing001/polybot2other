@@ -1,0 +1,106 @@
+{
+  "strategy_id": "BTC_TWAP_LEAD_R2_PAPER_V1",
+  "rows": [
+    {
+      "entries": 21,
+      "early_exits": 2,
+      "settled": 20,
+      "realized": 5.97896,
+      "fees": 5.60434,
+      "max_realized_drawdown": 58.663019999999996,
+      "period": "11/24–26 开发（北京）",
+      "scenario": "基础"
+    },
+    {
+      "entries": 2,
+      "early_exits": 0,
+      "settled": 2,
+      "realized": -6.59381,
+      "fees": 0.27621,
+      "max_realized_drawdown": 6.59381,
+      "period": "11/24–26 开发（北京）",
+      "scenario": "压力"
+    },
+    {
+      "entries": 22,
+      "early_exits": 3,
+      "settled": 19,
+      "realized": 147.0393,
+      "fees": 5.8053,
+      "max_realized_drawdown": 49.518920000000016,
+      "period": "11/27–28 留出（北京）",
+      "scenario": "基础"
+    },
+    {
+      "entries": 5,
+      "early_exits": 0,
+      "settled": 5,
+      "realized": 85.26402,
+      "fees": 0.98958,
+      "max_realized_drawdown": 9.61272,
+      "period": "11/27–28 留出（北京）",
+      "scenario": "压力"
+    },
+    {
+      "entries": 2,
+      "early_exits": 2,
+      "settled": 2,
+      "realized": 38.52421,
+      "fees": 0.82409,
+      "max_realized_drawdown": 2.51458,
+      "period": "10/18 全天（UTC）",
+      "scenario": "基础"
+    },
+    {
+      "entries": 0,
+      "early_exits": 0,
+      "settled": 0,
+      "realized": 0.0,
+      "fees": 0.0,
+      "max_realized_drawdown": 0,
+      "period": "10/18 全天（UTC）",
+      "scenario": "压力"
+    },
+    {
+      "entries": 22,
+      "early_exits": 4,
+      "settled": 18,
+      "realized": -50.26532,
+      "fees": 0.88259,
+      "max_realized_drawdown": 71.34264999999999,
+      "period": "10/29–31 三个完整日（UTC）",
+      "scenario": "基础"
+    },
+    {
+      "entries": 2,
+      "early_exits": 1,
+      "settled": 1,
+      "realized": -12.80396,
+      "fees": 0.10996,
+      "max_realized_drawdown": 12.80396,
+      "period": "10/29–31 三个完整日（UTC）",
+      "scenario": "压力"
+    },
+    {
+      "entries": 0,
+      "early_exits": 0,
+      "settled": 0,
+      "realized": 0.0,
+      "fees": 0.0,
+      "max_realized_drawdown": 0,
+      "period": "11/28 23:50–11/29 02:50 追加历史（北京）",
+      "scenario": "基础"
+    },
+    {
+      "entries": 0,
+      "early_exits": 0,
+      "settled": 0,
+      "realized": 0.0,
+      "fees": 0.0,
+      "max_realized_drawdown": 0,
+      "period": "11/28 23:50–11/29 02:50 追加历史（北京）",
+      "scenario": "压力"
+    }
+  ],
+  "note": "每段独立从 $1,000 开始，每场含费最多 $10。历史秒线按收盘后 0.5 秒或 1.5 秒可见计，前向账户按实际接收时钟判断。压力情景需等至少 6 秒，最多取一档可见量的 25%。11/27 基础赚 $160.73，次日亏 $13.69。10 月三个完整日共 864 场，其中 719 场有可核对的开盘价和双边盘口。追加的三小时历史窗口有 34 场取得双边行情和模型，7 个基础入场意向均未成交。"
+}

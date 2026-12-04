@@ -1,0 +1,327 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+const source = fs.readFileSync(path.join(__dirname, "../src/polybot2other/static/tsamam-copy.js"), "utf8");
+const liveUrl = "/api/tsamam-copy/live";
+const turn = () => new Promise(setImmediate);
+const reply = (data, ok = true) => ({ok, json: async () => data});
+const state = (enabled, revision = 3) => ({
+  mode: "LIVE_COPY", orders_enabled: enabled, revision, control_token: "mock-test-token",
+  wallet_ready: true, address: "test", execution: {order_count: 0, pending_count: 0}
+});
+
+function setup() {
+  class Element {
+    constructor(tag) { this.tag = tag; this.handlers = {}; this.attrs = {}; this.dataset = {}; this.disabled = false; this.children = []; }
+    addEventListener(key, cb) { this.handlers[key] = cb; }
+    setAttribute(key, val) { this.attrs[key] = val; }
+    removeAttribute(key) { delete this.attrs[key]; }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    createTHead() { const head = new Element("thead"); this.append(head); return head; }
+    createTBody() { const body = new Element("tbody"); this.append(body); return body; }
+    insertRow() { const row = new Element("tr"); this.append(row); return row; }
+    insertCell() { const td = new Element("td"); this.append(td); return td; }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+  }
+  const nodes = new Map(), requests = [], timers = new Map(), confirms = [];
+  const document = {
+    getElementById(key) {
+      if (!nodes.has(key)) nodes.set(key, new Element());
+      return nodes.get(key);
+    },
+    createElement(tag) { return new Element(tag); }
+  };
+  let answer = true;
+  const window = {confirm(message) { confirms.push(message); return answer; }};
+  vm.runInNewContext(source, {
+    window, document, Node:Element, AbortController, clearTimeout: id => timers.delete(id),
+    setTimeout(fn, ms) { const id = {}; timers.set(id, {fn, ms}); return id; },
+    fetch(url, options) { return new Promise((resolve, reject) => requests.push({url, options, resolve, reject})); }
+  });
+  const button = nodes.get("copy-live-toggle");
+  const reads = () => requests.filter(r => r.url === liveUrl);
+  const writes = () => requests.filter(r => r.options.method === "POST");
+  const click = () => button.handlers.click();
+  const cycle = (period = 10000) => {
+    const [id, timer] = [...timers].find(([, t]) => t.ms === period);
+    timers.delete(id); timer.fn();
+  };
+  window.CopyPaper.setVisible(true);
+  const paperReads = () => requests.filter(r => r.url === "/api/tsamam-copy");
+  return {button, nodes, reads, paperReads, writes, click, cycle, timers, confirms, answer: value => { answer = value; }};
+}
+
+test("only confirmed activation sends one strategy-scoped write with the server revision", async () => {
+  const ui = setup();
+  assert.equal(ui.button.disabled, true);
+  ui.reads()[0].resolve(reply(state(false)));
+  await turn();
+  assert.equal(ui.button.attrs["aria-checked"], "false");
+  assert.equal(ui.button.textContent, "开启实盘跟单");
+  ui.answer(false); await ui.click();
+  assert.equal(ui.writes().length, 0);
+  ui.cycle();
+  const oldRead = ui.reads().at(-1);
+  ui.answer(true);
+  const changing = ui.click();
+  assert.equal(oldRead.options.signal.aborted, true);
+  await ui.click();
+  assert.equal(ui.writes().length, 1);
+  const post = ui.writes()[0];
+  assert.equal(post.url, liveUrl + "/settings");
+  assert.equal(post.options.headers["X-Live-Control"], "mock-test-token");
+  assert.deepEqual(JSON.parse(post.options.body), {enabled: true, revision: 3});
+  post.resolve(reply(state(true, 4)));
+  await changing;
+  oldRead.resolve(reply(state(false)));
+  await turn();
+  assert.equal(ui.button.attrs["aria-checked"], "true");
+  assert.equal(ui.button.textContent, "关闭实盘跟单");
+  assert.equal(ui.confirms.length, 2);
+});
+
+test("a stale ON snapshot still allows stopping, never requires enable confirmation", async () => {
+  const ui = setup();
+  ui.reads()[0].resolve(reply({...state(true), wallet_ready: false, reason: "等待钱包核对"}));
+  await turn();
+  ui.cycle();
+  ui.reads().at(-1).reject(Error("offline"));
+  await turn();
+  assert.equal(ui.button.disabled, false);
+  assert.match(ui.nodes.get("copy-live-execution").textContent, /上次读取时已开启/);
+  const stopping = ui.click();
+  assert.equal(ui.confirms.length, 0);
+  assert.deepEqual(JSON.parse(ui.writes()[0].options.body), {enabled: false, revision: 3});
+  ui.writes()[0].resolve(reply({error: "设置已更新，请刷新"}, false));
+  await stopping;
+  assert.match(ui.nodes.get("copy-live-feedback").textContent, /设置已更新/);
+  ui.reads().at(-1).resolve(reply(state(false, 4)));
+  await turn();
+  assert.equal(ui.button.attrs["aria-checked"], "false");
+  assert.equal(ui.writes().length, 1);
+});
+
+test("an uncertain enable only rereads status and never resubmits automatically", async () => {
+  const ui = setup();
+  ui.reads()[0].resolve(reply(state(false)));
+  await turn();
+  const changing = ui.click();
+  ui.writes()[0].reject(Error("timeout")); await changing;
+  assert.equal(ui.button.attrs["aria-checked"], undefined);
+  ui.reads().at(-1).resolve(reply(state(true, 4))); await turn();
+  assert.equal(ui.button.attrs["aria-checked"], "true");
+  assert.equal(ui.nodes.get("copy-live-feedback").textContent, "");
+  assert.equal(ui.writes().length, 1);
+});
+
+test("activation and wallet card explain the real-wallet cap, limits and first-buy minimum", async () => {
+  const ui = setup();
+  ui.reads()[0].resolve(reply({...state(false), cash: 749725, budget_basis: 749725,
+    capital_ceiling: 100_000_000, limits: {deploy: 599780}, leader_equity: 39_000_000_000,
+    latest_buy: {leader_notional: 93_386_160, target: 1416}}));
+  await turn();
+  const plan = ui.nodes.get("copy-live-plan").textContent;
+  ui.answer(false); await ui.click();
+  for (const text of [plan, ui.confirms[0]]) {
+    assert.match(text, /本金上限 \$100，累计净亏损会调低上限/);
+    assert.match(text, /钱包余额与上限中的较小值/);
+    assert.match(text, /预留 20%，单一市场最多 10%，相关方向合计最多 25%/);
+    assert.match(text, /首次实盘买入.*剩余额度内.*最小可成交单/);
+    assert.match(text, /已有实盘买入成交后，后续买入按比例/);
+    assert.match(text, /关闭后停止跟买和跟卖，保留已有持仓/);
+  }
+  const preview = ui.nodes.get("copy-live-example").textContent;
+  assert.match(preview, /当前跟单本金 \$0\.749725/);
+  assert.match(preview, /按当前比例试算 \$0\.001416/);
+  assert.match(preview, /新协议（V2）市场会跳过/);
+  assert.equal(ui.writes().length, 0);
+});
+
+test("a response without budget fields still shows the strategy cap and labels the $100 example", async () => {
+  const ui = setup();
+  ui.reads()[0].resolve(reply({...state(false), limits: {deploy: 599780}, leader_equity: 39_000_000_000,
+    per_hundred: 1516}));
+  await turn();
+  assert.match(ui.nodes.get("copy-live-plan").textContent, /本金上限 \$100/);
+  assert.match(ui.nodes.get("copy-live-example").textContent, /买入 \$100 时，按当前比例试算 \$0\.001516/);
+});
+
+const position = {token:"123", title:"比赛胜负", outcome:"Yes", qty:10_000_000, basis:4_000_000,
+  floating_pnl:1_200_000, mark_at:1_799_993_600};
+const held = (positions = [position], extra = {}) => ({...state(false), execution:{positions, pending_count:0, ...extra}});
+const quote = () => ({quote_id:"q1", token:"123", title:position.title, outcome:"Yes", held_qty:10_000_000,
+  qty:8_000_000, limit_price:525_000, gross:4_200_000, fee:70_000, net:4_130_000, basis:3_200_000,
+  pnl:930_000, expires_at:Date.now()/1000+25});
+function walk(el) { return [el, ...el.children.flatMap(walk)]; }
+function positionButton(ui) { return walk(ui.nodes.get("copy-live-holdings")).find(el => el.tag === "button"); }
+const saleButton = (ui, name) => ui.nodes.get("copy-sell-" + name);
+async function startQuote(ui) {
+  ui.reads()[0].resolve(reply(held())); await turn();
+  await positionButton(ui).handlers.click();
+  const request = ui.writes().at(-1);
+  assert.equal(request.url, liveUrl + "/sell/preview");
+  assert.deepEqual(JSON.parse(request.options.body), {token:"123"});
+  assert.equal(request.options.headers["X-Live-Control"], "mock-test-token");
+  assert.equal(saleButton(ui,"dialog").open,true);
+  assert.equal(saleButton(ui,"confirm").disabled,true);
+  return request;
+}
+
+test("only an actual live position has an exit action, missing floating PnL remains unknown", async () => {
+  const ui = setup();
+  ui.reads()[0].resolve(reply(held([]))); await turn();
+  assert.equal(positionButton(ui),undefined);
+  assert.match(walk(ui.nodes.get("copy-live-holdings")).map(n=>n.textContent).join(" "),/暂无 Tsamam 实盘跟单持仓/);
+  ui.cycle(); ui.reads().at(-1).resolve(reply(held([{...position,floating_pnl:null,mark_at:null}]))); await turn();
+  assert.equal(positionButton(ui).disabled,false);
+  const cells=walk(ui.nodes.get("copy-live-holdings"));
+  assert.equal(cells.find(n=>n.tag==="strong").textContent,"—");
+  assert.ok(cells.some(n=>n.textContent==="暂无最新买价"));
+});
+
+test("partial manual sell preview on an auto-OFF wallet displays fee, PnL and limit, cancel sends no order", async () => {
+  const ui = setup(), req = await startQuote(ui);
+  req.resolve(reply(quote())); await turn();
+  const figures = saleButton(ui,"figures").children.map(n => n.textContent);
+  assert.deepEqual(figures, ["持仓份额","10 份","本次委托卖出","8 份","最低卖价","52.5¢","本次份额成本","$3.2",
+    "预计卖出手续费","$0.07","预计扣费收入","$4.13","预计本次盈亏","+$0.93"]);
+  assert.equal(saleButton(ui,"confirm").disabled,false);
+  saleButton(ui,"cancel").handlers.click();
+  await saleButton(ui,"confirm").handlers.click();
+  assert.equal(saleButton(ui,"dialog").open,false);
+  assert.equal(ui.writes().length,1);
+});
+
+test("changed holdings invalidate an open quote, and stale or mismatched quote cannot be submitted", async () => {
+  const ui = setup(), req = await startQuote(ui);
+  req.resolve(reply(quote())); await turn();
+  ui.cycle();
+  ui.reads().at(-1).resolve(reply(held([{...position,qty:7_000_000}]))); await turn();
+  assert.equal(saleButton(ui,"confirm").disabled,true);
+  await saleButton(ui,"confirm").handlers.click();
+  assert.equal(ui.writes().length,1);
+  const refreshing=saleButton(ui,"refresh").handlers.click();
+  ui.writes().at(-1).resolve(reply({...quote(), expires_at:0}));
+  await refreshing;
+  assert.equal(saleButton(ui,"confirm").disabled,true);
+  assert.equal(ui.writes().filter(r=>r.url.endsWith("/confirm")).length,0);
+});
+
+test("quote cannot be reused by a double click; a lost confirm response only rereads the durable order", async () => {
+  const ui = setup(), req = await startQuote(ui);
+  req.resolve(reply(quote())); await turn();
+  const sending=saleButton(ui,"confirm").handlers.click();
+  await saleButton(ui,"confirm").handlers.click();
+  const sends=ui.writes().filter(r=>r.url.endsWith("/confirm"));
+  assert.equal(sends.length,1);
+  assert.deepEqual(JSON.parse(sends[0].options.body),{quote_id:"q1"});
+  assert.equal(sends[0].options.headers["X-Live-Control"],"mock-test-token");
+  sends[0].reject(Error("connection lost")); await sending;
+  assert.match(saleButton(ui,"feedback").textContent,/尚未确认/);
+  ui.reads().at(-1).resolve(reply(held([], {last_manual_sell:{quote_id:"q1",token:"123",title:position.title,
+    outcome:"Yes",state:"FILLED",qty:8_000_000,net:4_130_000}}))); await turn();
+  assert.match(saleButton(ui,"result").textContent,/已成交 8 份，扣费收入 \$4\.13/);
+  assert.equal(saleButton(ui,"feedback").textContent,"");
+  assert.equal(ui.writes().length,2);
+});
+
+test("cancelling a preview while the read is pending discards late results", async () => {
+  const ui=setup(), req=await startQuote(ui);
+  saleButton(ui,"cancel").handlers.click();
+  req.resolve(reply(quote())); await turn();
+  assert.equal(saleButton(ui,"dialog").open,false);
+  assert.equal(saleButton(ui,"confirm").disabled,true);
+  assert.equal(ui.writes().length,1);
+});
+
+const paperPosition = {token:"987654321012345678901234567890", title:"模拟测试", outcome:"No",
+  shares:10_000_000, basis:4_000_000, mark:525000, mark_at:Date.now()};
+const paperState = (holdings = [paperPosition], extra = {}) => ({
+  strategy:"TSAMAM_COPY_PAPER_V1", mode:"PAPER_ONLY", paper_control_token:"paper-test-only",
+  as_of:Date.now()/1000, start:1, last_poll:Date.now()/1000, account:{}, counts:{}, rules:{},
+  recent:[], groups:[], holdings, fills:[], history:[], ...extra
+});
+const paperQuote = () => ({...quote(), mode:"PAPER_ONLY", quote_id:"paper-quote", token:paperPosition.token,
+  title:paperPosition.title, outcome:paperPosition.outcome});
+const paperButton = ui => walk(ui.nodes.get("copy-holdings")).find(el => el.tag === "button");
+const textOf = el => walk(el).map(n => n.textContent).join(" ");
+
+async function startPaperQuote(ui) {
+  ui.paperReads()[0].resolve(reply(paperState())); await turn();
+  const b = paperButton(ui);
+  assert.equal(b.textContent,"模拟卖出");
+  assert.equal(b.disabled,false);
+  b.handlers.click();
+  const req = ui.writes().at(-1);
+  assert.equal(req.url,"/api/tsamam-copy/paper/sell/preview");
+  assert.deepEqual(JSON.parse(req.options.body),{token:paperPosition.token});
+  assert.equal(req.options.headers["X-Paper-Control"],"paper-test-only");
+  assert.equal(req.options.headers["X-Live-Control"], undefined);
+  assert.match(saleButton(ui,"title").textContent,/模拟持仓/);
+  assert.equal(saleButton(ui,"confirm").textContent,"确认模拟卖出");
+  return req;
+}
+
+test("paper sale previews independently of a disconnected wallet; paper fill refreshes PnL, holdings and history", async () => {
+  const ui = setup(), req = await startPaperQuote(ui), q = paperQuote();
+  req.resolve(reply(q)); await turn();
+  ui.reads()[0].reject(Error("wallet offline")); await turn();
+  assert.equal(saleButton(ui,"confirm").disabled,false);
+  const figures = textOf(saleButton(ui,"figures"));
+  for (const value of ["10 份","8 份","52.5¢","$0.07","$4.13","+$0.93"]) assert.ok(figures.includes(value));
+  const confirming = saleButton(ui,"confirm").handlers.click();
+  await saleButton(ui,"confirm").handlers.click();
+  const [confirm] = ui.writes().filter(r => r.url.endsWith("/confirm"));
+  assert.equal(ui.writes().length,2);
+  assert.equal(confirm.url,"/api/tsamam-copy/paper/sell/confirm");
+  assert.equal(confirm.options.headers["X-Paper-Control"],"paper-test-only");
+  assert.equal(confirm.options.headers["X-Live-Control"],undefined);
+  assert.deepEqual(JSON.parse(confirm.options.body),{quote_id:q.quote_id});
+  const receipt = {...q, state:"FILLED", pnl:900_000, net:4_100_000};
+  confirm.resolve(reply(receipt)); await confirming;
+  assert.match(ui.nodes.get("copy-paper-sell-result").textContent,/扣费收入 \$4\.1.*已实现盈亏 \+\$0\.9/);
+  assert.equal(ui.paperReads().length,2);
+  const fill = {title:q.title, outcome:q.outcome, side:"MANUAL_SELL", ms:Date.now(),
+    price:q.limit_price, qty:q.qty, gross:q.gross, fee:q.fee, pnl:receipt.pnl};
+  ui.paperReads()[1].resolve(reply(paperState([{...paperPosition,shares:2_000_000,basis:800_000}],
+    {fills:[fill],last_manual_sell:receipt,account:{equity:100_900_000,realized:900_000},rules:{initial:100_000_000}})));
+  await turn();
+  assert.match(textOf(ui.nodes.get("copy-holdings")),/\$0\.8\s+2\s/);
+  assert.match(textOf(ui.nodes.get("copy-fills")),/手动模拟卖出.*\+\$0\.90/);
+  assert.match(textOf(ui.nodes.get("copy-metrics")),/已实现盈亏 \+\$0\.90/);
+  assert.ok(ui.writes().every(r => r.url.includes("/paper/sell/")));
+});
+
+test("paper changes invalidate only paper quote, cancel and expired quotes never place an order", async () => {
+  const ui = setup(), req = await startPaperQuote(ui);
+  req.resolve(reply(paperQuote())); await turn();
+  ui.cycle(2500); ui.paperReads().at(-1).resolve(reply(paperState([{...paperPosition,shares:8_000_000}]))); await turn();
+  assert.equal(saleButton(ui,"confirm").disabled,true);
+  const again = saleButton(ui,"refresh").handlers.click();
+  ui.writes().at(-1).resolve(reply({...paperQuote(),held_qty:8_000_000,expires_at:0})); await again;
+  assert.equal(saleButton(ui,"confirm").disabled,true);
+  saleButton(ui,"cancel").handlers.click(); await saleButton(ui,"confirm").handlers.click();
+  assert.equal(ui.writes().length,2);
+  assert.ok(ui.writes().every(r => r.url.endsWith("/paper/sell/preview")));
+});
+
+test("lost paper response reconciles from paper ledger, and paper reads cannot invalidate a live quote", async () => {
+  const ui = setup(), req = await startPaperQuote(ui), q = paperQuote();
+  req.resolve(reply(q)); await turn();
+  const sending = saleButton(ui,"confirm").handlers.click();
+  ui.writes().at(-1).reject(Error("connection lost")); await sending;
+  assert.match(ui.nodes.get("copy-paper-sell-feedback").textContent,/尚未确认/);
+  const live = await startQuote(ui); live.resolve(reply(quote())); await turn();
+  ui.paperReads().at(-1).resolve(reply(paperState([], {last_manual_sell:{...q,state:"FILLED"}}))); await turn();
+  assert.equal(saleButton(ui,"confirm").disabled,false);
+  assert.match(ui.nodes.get("copy-paper-sell-result").textContent,/已实现盈亏 \+\$0\.93/);
+  assert.equal(ui.nodes.get("copy-paper-sell-feedback").textContent,"");
+  assert.equal(paperButton(ui),undefined);
+  assert.equal(ui.writes().filter(r=>r.url.endsWith("/confirm")).length,1);
+  assert.equal(live.options.headers["X-Paper-Control"],undefined);
+});

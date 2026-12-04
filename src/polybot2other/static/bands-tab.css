@@ -1,0 +1,15 @@
+body[data-page="bands"] .top-actions { display: none; }
+#bands-page { min-width: 0; }
+#bands-page .panel { padding: 16px; min-width: 0; }
+#bands-page .panel-head { margin: 0 0 10px; }
+#bands-page p { line-height: 1.55; margin: 8px 0; }
+#bands-page .bands-note { color: var(--muted); font-size: .875rem; }
+#bands-page .table-wrap { overflow-x: auto; margin-top: 10px; }
+#bands-page table { width: 100%; font-variant-numeric: tabular-nums; }
+#bands-page th, #bands-page td { white-space: nowrap; padding: 9px 12px; text-align: right; }
+#bands-page th:first-child, #bands-page td:first-child { text-align: left; padding-left: 0; }
+#bands-page details { margin-top: 12px; }
+#bands-page summary { cursor: pointer; font-weight: 600; }
+#bands-page a { color: var(--accent, #74b9fc); }
+#bands-page .loss { color: var(--red); }
+#bands-page .gain { color: var(--green); }

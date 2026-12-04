@@ -1,0 +1,43 @@
+name: edgepulse-twap-lead
+services:
+  twap-lead:
+    profiles: ["retired"]
+    container_name: edgepulse-twap-lead
+    image: ${TWAP_LEAD_IMAGE:-edgepulse:twap-lead-v1}
+    build:
+      context: ../..
+      dockerfile: deploy/twap-lead/Dockerfile
+    init: true
+    restart: "no"
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 160m
+    cpus: 0.35
+    pids_limit: 48
+    environment:
+      POLYBOT2OTHER_LIVE_TRADING_RUNTIME_ENABLED: "false"
+      POLYBOT2OTHER_ENV_FILE: /dev/null
+    volumes:
+      - type: bind
+        source: ${TWAP_LEAD_DATA_DIR:-/opt/edgepulse/twap-lead/data}
+        target: /twap-data
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TWAP_LEAD_STATUS_DIR:-/opt/edgepulse/data/twap-lead-public}
+        target: /public
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TWAP_MARKET_SOURCE:-/opt/edgepulse/first-strong-paper/projected-market}
+        target: /market-source
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,time; d=json.load(open('/public/status.json')); assert d['strategy_id']=='BTC_TWAP_LEAD_R2_PAPER_V1' and d['mode']=='PAPER_ONLY' and 0<=time.time()-d['as_of']<=30"]
+      start_period: 30s
+      interval: 15s
+      timeout: 4s
+      retries: 3
+    logging:
+      options: {max-size: 5m, max-file: "2"}

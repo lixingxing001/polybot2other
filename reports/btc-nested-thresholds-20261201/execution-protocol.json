@@ -1,0 +1,8 @@
+{
+  "frozen_after": "November strict rule had 13 confirmed trading rounds but only 1 fully matched round at the 1s setting.",
+  "independent_check_utc": ["2026-10-29T00:00:00", "2026-11-01T00:00:00"],
+  "check": "Every coincident 5m/15m expiry in these three earlier days, not previously replayed as cross-duration pairs. No fitted November probabilities enter either arm. Read the actual October fees.",
+  "arms": ["original strict 99 cents", "same strict trigger with two marketable limits"],
+  "limits": "When the original strict rule can submit, allocate half of its remaining after-fee room below $0.99 to each limit and round each down to a legal tick. Continue to cap the two limits together at $0.99 per share pair and $20 per basket. Keep visible quantity and original share count as ceilings. No signal retries after submission.",
+  "comparison": "Report both versions at 1s/50% and 3s/25% depth, identical 1000 USD starting cash in each run. Report actual matched-pair profits separately from single legs and unknowns. The November comparison for the revised execution is development; October is its independent assessment. The revised limits are not tuned after seeing October."
+}
