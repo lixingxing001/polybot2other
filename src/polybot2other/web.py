@@ -9,6 +9,7 @@ from http.client import HTTPConnection, HTTPException
 import ipaddress
 import json
 import mimetypes
+import secrets
 import signal
 import sys
 import threading
@@ -40,9 +41,7 @@ from .storage import PAPER_ORDER_STATUS_FILTERS, TradeStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 COMPRESSIBLE_READ_ENDPOINTS = {
-    "/api/tail-r1/intraday", "/api/tail-r1/intraday/decision",
     "/api/kelly-r1", "/api/kelly-r1/view", "/api/kelly-r1/observer",
-    "/api/split-r1", "/api/james-paper",
     "/api/status", "/api/exit-settle-paper", "/api/strategy-league", "/api/paper-growth", "/api/forecast-paper", "/api/forecast-comparison",
     "/api/strategy-experiments", "/api/orders", "/api/equity-curve", "/api/first-strong-paper",
 }
@@ -74,6 +73,7 @@ class DashboardServer(ThreadingHTTPServer):
     def __init__(self, server_address, handler_class, bot: PaperTradingBot) -> None:
         super().__init__(server_address, handler_class)
         self.bot = bot
+        self.tsamam_paper_control_token = secrets.token_urlsafe(32)
         self.paper_growth = PaperGrowthMonitor(bot)
         self.strategy_league_report = StrategyLeagueReport(bot)
         self.exit_settle_paper = ExitSettlePaper(bot)
@@ -244,24 +244,131 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
         self._send_json(payload, include_body)
 
+    def _tsamam_live_preview(self, include_body=True, *, write=False):
+        from .copy_live import mark_positions, read_leader, snapshot
+
+        try:
+            runner = self._managed_live_runner(write=write)
+        except PermissionError as exc:
+            return self._send_error_json(HTTPStatus.FORBIDDEN, str(exc), include_body)
+        except ValueError as exc:
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc), include_body)
+        worker = runner.copy_live
+        if worker is None:
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "跟单实盘服务尚未连接", include_body)
+        if write:
+            try:
+                command = self._read_json_body()
+                if (set(command) != {"enabled", "revision"} or type(command["enabled"]) is not bool
+                        or type(command["revision"]) is not int or command["revision"] < 0):
+                    raise ValueError("跟单开关参数无效")
+            except (ValueError, UnicodeError) as exc:
+                return self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            try:
+                worker.set_enabled(command["enabled"], expected_revision=command["revision"])
+            except (ValueError, RuntimeError) as exc:
+                return self._send_error_json(HTTPStatus.CONFLICT, str(exc))
+        leader = read_leader("/api/status")
+        execution = worker.status()
+        if include_body and execution.get("positions"):
+            mark_positions(runner.exchange, execution["positions"])
+        execution["block_reason"] = runner._access_block(require_wallet=True, require_btc_feed=False)
+        view = snapshot(runner, leader, time.time(), execution=execution)
+        self._send_json({**view, "mode": "LIVE_COPY", "orders_enabled": execution["orders_enabled"],
+                         "revision": execution["revision"], "execution": execution,
+                         "control_token": runner.control_token}, include_body)
+
+    def _tsamam_manual_sell(self, *, confirm):
+        try:
+            runner = self._managed_live_runner(write=True)
+        except PermissionError as exc:
+            return self._send_error_json(HTTPStatus.FORBIDDEN, str(exc))
+        except ValueError as exc:
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
+        worker = runner.copy_live
+        if worker is None:
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "跟单实盘服务尚未连接")
+        field = "quote_id" if confirm else "token"
+        try:
+            body = self._read_json_body()
+            value = body.get(field)
+            if (set(body) != {field} or not isinstance(value, str) or not value.isascii()
+                    or not 0 < len(value) <= 128 or value.strip() != value
+                    or (not confirm and (not value.isdecimal() or int(value) >= 2**256))):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            return self._send_error_json(HTTPStatus.BAD_REQUEST, "卖出请求参数无效")
+        try:
+            result = worker.manual_sell_confirm(value) if confirm else worker.manual_sell_preview(value)
+        except ValueError as exc:
+            return self._send_error_json(HTTPStatus.CONFLICT, str(exc))
+        except Exception:
+            message = "卖出状态暂时无法核实，请查看实盘委托记录" if confirm else "暂时无法取得卖出报价，请稍后重试"
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, message)
+        self._send_json(result)
+
+    def _local_paper_control(self):
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        try:
+            addr = urllib.parse.urlsplit("http://" + host)
+            return (ipaddress.ip_address(self.client_address[0]).is_loopback
+                    and addr.hostname in {"127.0.0.1", "localhost", "::1"}
+                    and not (addr.username or addr.password or addr.path or addr.query or addr.fragment)
+                    and (origin is None or origin in {"http://" + host, "https://" + host})
+                    and self.headers.get("Sec-Fetch-Site") not in {"same-site", "cross-site"})
+        except ValueError:
+            return False
+
+    def _tsamam_paper_sell(self, confirm):
+        provided = self.headers.get("X-Paper-Control", "")
+        expected = self.server.tsamam_paper_control_token
+        if (not self._local_paper_control() or self.headers.get_content_type() != "application/json"
+                or not provided.isascii() or not hmac.compare_digest(provided, expected)):
+            return self._send_error_json(HTTPStatus.FORBIDDEN, "请从本机跟单页操作模拟持仓")
+        field = "quote_id" if confirm else "token"
+        try:
+            payload = self._read_json_body()
+            value = payload.get(field)
+            if (set(payload) != {field} or not isinstance(value, str) or not value.isascii()
+                    or (confirm and (len(value) != 32 or any(c not in "0123456789abcdef" for c in value)))
+                    or (not confirm and (not 1 <= len(value) <= 78 or not value.isdecimal() or int(value) >= 2**256))):
+                raise ValueError
+        except (UnicodeError, ValueError):
+            return self._send_error_json(HTTPStatus.BAD_REQUEST, "模拟卖出请求参数无效")
+        path = "/api/manual-sell/confirm" if confirm else "/api/manual-sell/preview"
+        port = self._public_paper_routes["/api/tsamam-copy"][1]
+        conn = HTTPConnection("127.0.0.1", port, timeout=12)
+        try:
+            conn.request("POST", path, body=json_bytes({field: value}), headers={
+                "Content-Type": "application/json", "X-Paper-Action": "manual-sell",
+            })
+            response = conn.getresponse()
+            raw = response.read(16385)
+            if len(raw) > 16384:
+                raise ValueError
+            result = json.loads(raw)
+            if not isinstance(result, dict):
+                raise ValueError
+            if response.status in {400, 403, 404, 409, 503} and isinstance(result.get("error"), str):
+                return self._send_error_json(HTTPStatus(response.status), result["error"])
+            if response.status != 200 or result.get("mode") != "PAPER_ONLY":
+                raise ValueError
+        except (OSError, HTTPException, ValueError):
+            message = "模拟卖出结果暂未核实，请查看模拟成交记录" if confirm else "模拟报价暂不可用"
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, message)
+        finally:
+            conn.close()
+        self._send_json(result)
+
     def _public_paper_snapshot(self, include_body=True):
         parsed = urllib.parse.urlparse(self.path)
         route = parsed.path
         expected, port, path = self._public_paper_routes[route]
-        is_decision = route == "/api/tail-r1/intraday/decision"
-        if is_decision:
-            values = urllib.parse.parse_qs(parsed.query, keep_blank_values=True).get("cut", [])
-            slot = values[0] if len(values) == 1 else ""
-            if not (0 < len(slot) <= 11 and slot.isascii() and slot.isdigit() and int(slot) > 0
-                    and int(slot) % 300 == 0):
-                return self._send_error_json(HTTPStatus.BAD_REQUEST, "判断时间无效", include_body)
-            path += "/" + str(int(slot))
         conn = HTTPConnection("127.0.0.1", port, timeout=2)
         try:
             conn.request("GET", path)
             response = conn.getresponse()
-            if is_decision and response.status == 404:
-                return self._send_error_json(HTTPStatus.NOT_FOUND, "没有该轮判断记录", include_body)
             if response.status != 200:
                 raise ValueError("runner unavailable")
             if route == "/api/kelly-r1/view":
@@ -279,20 +386,17 @@ class Handler(BaseHTTPRequestHandler):
                 key = "strategy_id" if route == "/api/kelly-r1" else "strategy"
                 if data.get(key) != expected or data.get("mode") != "PAPER_ONLY":
                     raise ValueError("unexpected Paper account")
-                if is_decision and data.get("cut") != int(slot):
-                    raise ValueError("unexpected decision time")
         except (OSError, HTTPException, ValueError, AttributeError):
-            label = "凯利" if route.startswith("/api/kelly-r1") else (
-                "跟单" if route == "/api/tsamam-copy" else "尾部策略"
-            )
+            label = "跟单" if route == "/api/tsamam-copy" else "凯利"
             self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, label + "模拟服务暂不可用", include_body)
             return
         finally:
             conn.close()
+        if route == "/api/tsamam-copy" and self._local_paper_control():
+            data["paper_control_token"] = self.server.tsamam_paper_control_token
         self._send_json(data, include_body)
 
     _paper_limit_folders = {
-        "/api/split-r1/settings": "split-paper-public",
         "/api/kelly-r1/settings": "kelly-observer-public",
     }
 
@@ -320,30 +424,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "暂时无法读写该模拟策略的额度配置", include_body)
         self._send_json({"limit_usd": float(value), "min_usd": float(MIN_LIMIT), "max_usd": float(MAX_LIMIT)}, include_body)
 
-    _paper_snapshot_files = {
-        "/api/split-r1": ("split-paper-public", "ARCSINE_SPLIT_PAPER_V2", ("direction", "split"), "双边拆仓"),
-        "/api/james-paper": ("event-value-public", "EVENT_VALUE_PAPER_V2", ("event",), "高概率事件"),
-    }
-
-    def _read_paper_snapshot(self, route, include_body=True):
-        folder, strategy, arms, label = self._paper_snapshot_files[route]
-        path = Path(self.server.bot.settings.db_path).parent / folder / "status.json"
-        try:
-            limit = 512 * 1024
-            with path.open("rb") as stream:
-                body = stream.read(limit + 1)
-            if len(body) > limit:
-                raise ValueError("oversized Paper snapshot")
-            data = json.loads(body)
-            if (data["strategy_id"] != strategy or data["mode"] != "PAPER_ONLY"
-                    or tuple(sorted(a["id"] for a in data["accounts"])) != arms
-                    or not isinstance(data["health"], dict)):
-                raise ValueError("unexpected Paper snapshot")
-            data["stale"] = not 0 <= time.time() - data["as_of"] <= 30
-        except (KeyError, OSError, TypeError, ValueError):
-            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, f"暂时读不到{label}模拟账本", include_body)
-        self._send_json(data, include_body)
-
     def _kelly_observer_snapshot(self, include_body=True):
         path = Path(self.server.bot.settings.db_path).parent / "kelly-observer-public" / "status.json"
         try:
@@ -365,17 +445,13 @@ class Handler(BaseHTTPRequestHandler):
         "/api/kelly-r1": ("KELLY_R1_PAPER_V1", 8799, "/api/status"),
         "/api/kelly-r1/view": ("KELLY_R1_PAPER_V1", 8799, "/fragment"),
         "/api/tsamam-copy": ("TSAMAM_COPY_PAPER_V1", 8798, "/api/status"),
-        "/api/tail-r1": ("TAIL_R1_DAILY_PAPER_V1", 8795, "/api/status"),
-        "/api/tail-r1/quotes": ("TAIL_R1_DAILY_PAPER_V1", 8795, "/api/quotes"),
-        "/api/tail-r1/monthly": ("TAIL_R1_MONTHLY_TOUCH_PAPER_V1", 8796, "/api/status"),
-        "/api/tail-r1/intraday": ("TAIL_R1_DAILY_5M_PAPER_V1", 8797, "/api/status"),
-        "/api/tail-r1/intraday/decision": ("TAIL_R1_DAILY_5M_PAPER_V1", 8797, "/api/decision"),
-        "/api/tail-r1/intraday/quotes": ("TAIL_R1_DAILY_5M_PAPER_V1", 8797, "/api/quotes"),
     }
 
     def do_HEAD(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == "/api/tsamam-copy/live":
+            return self._tsamam_live_preview(include_body=False)
         query = urllib.parse.parse_qs(parsed.query)
         if path in self._public_paper_routes:
             return self._public_paper_snapshot(include_body=False)
@@ -383,8 +459,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._kelly_observer_snapshot(include_body=False)
         if path in self._paper_limit_folders:
             return self._paper_limit(path, include_body=False)
-        if path in self._paper_snapshot_files:
-            return self._read_paper_snapshot(path, include_body=False)
         if path == "/api/first-strong-paper":
             return self._first_strong_snapshot(include_body=False)
         if path == "/strategy-review.html":
@@ -487,6 +561,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == "/api/tsamam-copy/live":
+            return self._tsamam_live_preview()
         query = urllib.parse.parse_qs(parsed.query)
         if path in self._public_paper_routes:
             return self._public_paper_snapshot()
@@ -494,17 +570,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._kelly_observer_snapshot()
         if path in self._paper_limit_folders:
             return self._paper_limit(path)
-        if path in self._paper_snapshot_files:
-            return self._read_paper_snapshot(path)
-        if path == "/api/tail-r1/live":
-            try:
-                runner = self._managed_live_runner()
-                self._send_json({**runner.tail.snapshot(), "control_token": runner.control_token})
-            except PermissionError as exc:
-                self._send_error_json(HTTPStatus.FORBIDDEN, str(exc))
-            except ValueError as exc:
-                self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
-            return
         if path == "/api/first-strong-paper":
             return self._first_strong_snapshot()
         if path == "/api/managed-live":
@@ -779,6 +844,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+        if self.path == "/api/tsamam-copy/paper/sell/preview":
+            return self._tsamam_paper_sell(False)
+        if self.path == "/api/tsamam-copy/paper/sell/confirm":
+            return self._tsamam_paper_sell(True)
+        if self.path == "/api/tsamam-copy/live/sell/preview":
+            return self._tsamam_manual_sell(confirm=False)
+        if self.path == "/api/tsamam-copy/live/sell/confirm":
+            return self._tsamam_manual_sell(confirm=True)
+        if self.path == "/api/tsamam-copy/live/settings":
+            return self._tsamam_live_preview(write=True)
         if self.path in self._paper_limit_folders:
             return self._paper_limit(self.path, write=True)
         if self.path == "/api/tick":
@@ -807,15 +882,6 @@ class Handler(BaseHTTPRequestHandler):
                 payload = self._read_json_body()
                 paused = _read_bool(payload, "paused")
                 self._send_json(self.server.bot.set_paper_trading_paused(paused))
-            except ValueError as exc:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-            return
-        if self.path == "/api/tail-r1/live/settings":
-            try:
-                runner = self._managed_live_runner(write=True)
-                self._send_json(runner.tail.configure(self._read_json_body()))
-            except PermissionError as exc:
-                self._send_error_json(HTTPStatus.FORBIDDEN, str(exc))
             except ValueError as exc:
                 self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
             return
@@ -1607,10 +1673,18 @@ def _status_text(value: Any) -> str:
     return str(value or "").strip()
 
 
-def build_app(settings: Settings | None = None) -> tuple[DashboardServer, PaperTradingBot]:
-    settings = settings or load_settings()
+def _dashboard_bot(settings: Settings) -> PaperTradingBot:
     store = TradeStore(settings.db_path, settings.initial_balance)
     bot = PaperTradingBot(settings, store)
+    if bot.managed_live is not None:
+        from .copy_live import read_leader
+        from .copy_live_worker import CopyLiveWorker
+        bot.managed_live.copy_live = CopyLiveWorker(bot.managed_live, read_leader)
+    return bot
+
+
+def build_app(settings: Settings | None = None) -> tuple[DashboardServer, PaperTradingBot]:
+    bot = _dashboard_bot(settings or load_settings())
     server = DashboardServer(("127.0.0.1", 8787), Handler, bot)
     return server, bot
 
@@ -1621,9 +1695,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8787)
     args = parser.parse_args(argv)
 
-    settings = load_settings()
-    store = TradeStore(settings.db_path, settings.initial_balance)
-    bot = PaperTradingBot(settings, store)
+    bot = _dashboard_bot(load_settings())
     server = DashboardServer((args.host, args.port), Handler, bot)
     stop_event = threading.Event()
     from .service_continuity import ServiceContinuity

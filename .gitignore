@@ -22,3 +22,6 @@ logs/
 /reports/**
 !/reports/**/
 !/reports/**/*.py
+
+# Frozen inputs for the BTC 5m/15m replay.
+!/reports/btc-nested-thresholds-20261201/*protocol.json

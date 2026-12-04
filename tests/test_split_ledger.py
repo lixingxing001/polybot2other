@@ -665,3 +665,119 @@ def test_reupgrade_recovers_rollback_buys_and_shadow_outcomes_from_settled_ledge
                 "SELECT slug,side,at_ms,settled_ms FROM direction_candidates ORDER BY slug")))
             assert candidates == [(M["slug"], "Up", at, M["end"]*1000),
                                   (later["slug"], "Down", later["start"]*1000+1000, later["end"]*1000)]
+
+
+@pytest.mark.parametrize(("token", "outcome"), [("u", "Down"), ("d", "Up")])
+def test_wallet_only_resume_obeys_receipt_budget_and_survives_restart(tmp_path, token, outcome):
+    from polybot2other.split_ledger import WalletFollowLedger
+
+    path = tmp_path / "wallet.sqlite"
+    ms = START * 1000
+    signal = {**event("fresh", ms + 100, side="SELL", token=token, px=.5, size=18),
+              "observed_ms": ms + 200}
+    tape = [{**event("earlier", ms - 1100, side="SELL", token=token, px=.5, size=18),
+             "observed_ms": ms + 50}, signal, signal]
+    with closing(WalletFollowLedger(path, start_ms=ms)) as obj:
+        obj.set_paper_limit(6)
+        obj.process(M, books(ms + 150, bid=.46, ask=.48, depth=50),
+                    tape, ms + 210)
+        snap = obj.snapshot(ms + 210)
+        assert snap["fills"] == [] and [r["action"] for r in snap["recent"]] == ["SIGNAL"]
+    with closing(WalletFollowLedger(path, start_ms=ms + 300)) as obj:
+        obj.set_paper_limit(9)
+        obj.process(M, books(ms + 400, bid=.46, ask=.48, depth=50), tape, ms + 400)
+        obj.process(M, books(ms + 600, bid=.46, ask=.48, depth=50), tape, ms + 600)
+        snap = obj.snapshot(ms + 600)
+        assert snap["resumed_ms"] == ms and [a["id"] for a in snap["accounts"]] == ["copy"]
+        [buy] = snap["fills"]
+        assert buy["action"] == "BUY" and buy["side"] == outcome and buy["budget_usd"] == 6
+        assert buy["fee"] > 0 and 5.99 < buy["amount"] <= 6 and buy["shares"] <= 18
+        assert buy["observation_delay_ms"] == 100 and buy["delay_ms"] == 300
+        assert obj.settle(M["slug"], outcome, M["end"] * 1000)
+        assert not obj.settle(M["slug"], outcome, M["end"] * 1000 + 1)
+        [a] = obj.snapshot(M["end"] * 1000)["accounts"]
+        assert a["fills"] == 1 and a["settled_events"] == 1 and a["realized"] == round(buy["shares"] - buy["amount"], 6)
+
+
+def test_wallet_net_flow_uses_asof_two_seconds_and_distinct_transactions():
+    from polybot2other.split_ledger import wallet_flow
+    at = START*1000+4000
+    first = {**event("buy", at-1200, token="u", size=20, px=.45), "tx":"tx1"}
+    second = {**event("sale", at-100, side="SELL", token="d", size=12, px=.52), "tx":"tx2"}
+    future = event("future", at+1, side="SELL", token="u", size=1000)
+    assert wallet_flow(M,[first,first],at)["reason"]
+    assert wallet_flow(M,[first,{**second,"at_ms":at-1100}],at)["reason"]
+    assert wallet_flow(M,[first,{**second,"tx":"tx1"}],at)["reason"]
+    assert wallet_flow(M,[first,{**second,"observed_ms":at+1}],at)["reason"]
+    flow = wallet_flow(M,[second,first,first,future],at)
+    assert flow["side"] == "Up" and flow["up"] == 32_000_000 and not flow["reason"]
+    assert flow["anchor"] == 480_000 and flow["quantity"] == 12_000_000
+    other = event("opposite",at-50, side="SELL", token="u", size=20)
+    assert wallet_flow(M,[first,second,other],at)["reason"]
+    assert wallet_flow(M,[first,second,{**other,"size":12}],at)["reason"]
+
+
+def test_cash_shortfall_tracks_one_executable_quote_through_official_settlement(tmp_path):
+    from polybot2other.split_ledger import WalletFollowLedger
+    now = START*1000+2500
+    records = [event("one",now-2200,side="SELL",size=20,px=.5),
+               event("two",now-1100,side="SELL",size=20,px=.5)]
+    with closing(WalletFollowLedger(tmp_path/"paper.db", start_ms=BOOT)) as ledger:
+        ledger.db.execute("UPDATE accounts SET cash=920 WHERE arm='copy'")
+        ledger.db.commit()
+        ledger.process(M,books(now,ask=.48,bid=.46,depth=50),records,now)
+        ledger.process(M,books(now+100,ask=.48,bid=.46,depth=50),records,now+100)
+        snap=ledger.snapshot(now+100)
+        assert snap["accounts"][0]["cash"] == .00092 and not snap["fills"] and not snap["positions"]
+        assert snap["net_flow"]["quotes"] == 1 and snap["net_flow"]["settled"] == 0
+        assert "现金不足" in snap["recent"][0]["reason"] and ledger.unsettled() == [M]
+        ledger.settle(M["slug"],"Down",M["end"]*1000)
+        assert not ledger.settle(M["slug"],"Down",M["end"]*1000+200)
+        done=ledger.snapshot(M["end"]*1000+200)
+        assert done["net_flow"]["settled"] == 1 and done["net_flow"]["quote_pnl"] > 0
+        assert not done["settlements"] and done["accounts"][0]["cash"] == .00092
+
+
+def test_wallet_pending_requires_complete_tape_and_rechecks_reversal(tmp_path):
+    from polybot2other.split_ledger import WalletFollowLedger
+    now=START*1000+2500
+    records=[event("one",now-2200,side="SELL",size=20,px=.5),
+             event("two",now-1100,side="SELL",size=20,px=.5)]
+    with closing(WalletFollowLedger(tmp_path/"pending.db", start_ms=BOOT)) as ledger:
+        ledger.process(M,{},records,now)
+        assert ledger.db.execute("SELECT count(*) FROM pending").fetchone()[0]==1
+        ledger.process(M,books(now+50),None,now+50)
+        assert not ledger.snapshot(now+50)["fills"]
+        records.append(event("reversal",now+70,token="u",side="BUY",size=40,px=.49))
+        ledger.process(M,books(now+90),records,now+90)
+        assert ledger.db.execute("SELECT count(*) FROM pending").fetchone()[0]==0
+        assert not ledger.snapshot(now+90)["fills"]
+
+
+def test_promoting_wallet_preserves_old_book_and_only_settles_retired_positions(tmp_path):
+    from polybot2other.split_ledger import WalletFollowLedger
+
+    path = tmp_path / "split.sqlite"
+    at = START * 1000
+    with closing(SplitLedger(path, start_ms=BOOT)) as old:
+        old.process(M, books(BOOT, depth=100), [], None, BOOT)
+        old.process(M, books(at, bid=.2, ask=.3, depth=100), [], reference(at, 90), at)
+        with old.db:
+            old.db.execute("INSERT INTO accounts VALUES('copy',117531600)")
+        assert old.db.execute("SELECT count(*) FROM holdings WHERE qty>0").fetchone()[0] >= 2
+        prev = [tuple(r) for r in old.db.execute("SELECT * FROM holdings ORDER BY arm,side")]
+        original_log = [tuple(r) for r in old.db.execute("SELECT * FROM log ORDER BY id")]
+    with closing(WalletFollowLedger(path, start_ms=at + 1)) as obj:
+        assert [tuple(r) for r in obj.db.execute("SELECT * FROM holdings ORDER BY arm,side")] == prev
+        assert not obj.db.execute("SELECT 1 FROM orders").fetchone()
+        new = {**M, "slug": "new", "condition": "C2", "start": START+300, "end": START+600}
+        obj.process(new, books(at+100, depth=100), [], at+100)
+        assert not obj.db.execute("SELECT 1 FROM holdings WHERE slug='new'").fetchone()
+        before = obj.snapshot(at+100)
+        assert before["accounts"][0]["cash"] == 117.5316 and before["positions"] == []
+        assert before["fills"] == before["recent"] == before["settlements"] == []
+        assert obj.unsettled() == [M]
+        assert obj.settle(M["slug"], "Up", M["end"] * 1000)
+        assert obj.snapshot(M["end"] * 1000)["accounts"] == before["accounts"]
+        assert not obj.unsettled()
+        assert [tuple(r) for r in obj.db.execute("SELECT * FROM log ORDER BY id LIMIT ?", (len(original_log),))] == original_log

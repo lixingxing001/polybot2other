@@ -90,6 +90,33 @@ def test_validation_can_degrade_and_stop_using_probability(model):
     assert not p["validation"]["passed"]
 
 
+def test_price_residual_uses_current_quote_and_old_predictions_never_validate_new_rule(model):
+    import json
+    from polybot2other.kelly_model import LEGACY_VERSION, POLICY_VERSION
+    m,clock=model
+    for i in range(91):
+        add(m,clock,i,won=i%4 != 0)
+    with m.conn:
+        m.conn.execute("""UPDATE kelly_probability_observations SET prediction_json =
+            json_set(prediction_json,'$.policy_version',?)""",(LEGACY_VERSION,))
+        old=json.dumps({**POLICY,"version":LEGACY_VERSION},sort_keys=True,ensure_ascii=False,separators=(",",":"))
+        m.conn.execute("UPDATE kelly_probability_identity SET policy_json=?",(old,))
+    baseline=m.get("r90")
+    clock[0]+=1
+    other=KellyModel(m.path,clock=lambda:clock[0])
+    try:
+        low=other.predict("Up",.9,200,clock[0],quote_cost=.45)
+        high=other.predict("Up",.9,200,clock[0],quote_cost=.65)
+        assert high["price_estimate"]-low["price_estimate"] == pytest.approx(.2)
+        assert high["training"]["markets"]==91 and high["price_validation"]["markets"]==0
+        assert high["bucket_validation"]["markets"]==31
+        assert high["estimator"]=="bucket" and high["p_est"]==low["p_est"] and high["ready"]
+        assert high["policy_version"]==POLICY_VERSION and other.get("r90")==baseline
+        assert other.conn.execute("SELECT policy_json FROM kelly_probability_identity").fetchone()[0]==old
+    finally:
+        other.close()
+
+
 def test_labels_only_become_known_at_actual_receipt_and_strict_cutoff(model):
     m, clock = model
     m.observe("r", "Up", .7, 200, clock[0], clock[0]+200, .6)

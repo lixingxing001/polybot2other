@@ -1,6 +1,7 @@
 name: edgepulse-tail-r1
 services:
   tail-r1:
+    profiles: ["retired"]
     build:
       context: ../..
       dockerfile: deploy/tail-r1-paper/Dockerfile
@@ -8,7 +9,7 @@ services:
     container_name: edgepulse-tail-r1-paper
     command: ["python", "-m", "polybot2other.tail_paper", "--data-dir", "/tail-data"]
     network_mode: host
-    restart: unless-stopped
+    restart: "no"
     init: true
     user: "10001:10001"
     read_only: true

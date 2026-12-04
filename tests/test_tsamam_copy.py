@@ -1,10 +1,11 @@
 import sqlite3
+from contextlib import closing
 from decimal import Decimal
 
 import pytest
 
 from polybot2other import copy_market
-from polybot2other.copy_ledger import DEPLOY, MICRO_TTL, RESERVE, SCALE, CopyLedger
+from polybot2other.copy_ledger import MICRO_TTL, SCALE, SCHEMA, CopyLedger
 from polybot2other.copy_market import fee_for, risk_group, signals, units
 
 START = 1_790_000_000
@@ -35,8 +36,8 @@ def portfolio(at=0, positions=None):
     return {
         "started": START + at,
         "at": START + at,
-        "cash": units(7000),
-        "marked": units(1000),
+        "cash": units(70000),
+        "marked": units(10000),
         "positions": positions or [],
     }
 
@@ -52,6 +53,18 @@ def ledger(tmp_path):
 
 def signal(db, key):
     return db.db.execute("SELECT * FROM signals WHERE key=?", (str(key),)).fetchone()
+
+
+def test_live_input_preserves_source_order_and_pre_sale_shares_independent_of_paper(ledger):
+    buys = [event(str(i)) for i in range(85)]
+    sell = event("sell", side="SELL", at=2, cash=50)
+    ledger.observe(buys + [sell], (START+3)*1000)
+    data = CopyLedger.live_inputs(ledger.path, START+3)
+    assert [s["key"] for s in data["recent"]] == [s["key"] for s in buys + [sell]]
+    assert data["recent"][-1]["leader_before"] == sum(s["size"] for s in buys)
+    assert data["recent"][-1]["cond"] == sell["cond"]
+    assert not {"filled", "wanted", "planned", "state"} & data["recent"][-1].keys()
+    assert CopyLedger.live_inputs(ledger.path, START+100)["recent"] == []
 
 
 def book(sec=2, px=0.05, shown=2000, bid=0.049, timestamp=None):
@@ -71,7 +84,7 @@ def observe(db, rows, sec=1):
 
 def test_bootstrap_historical_reference_and_restart(ledger):
     assert signal(ledger, "old")["state"] == "HISTORY"
-    assert ledger.snapshot(ledger.path, START)["account"]["cash"] == units(100)
+    assert ledger.snapshot(ledger.path, START)["account"]["cash"] == units(1000)
     r = event("dup")
     observe(ledger, [r, r])
     ledger.book("1", book(), ZERO_FEE)
@@ -83,9 +96,55 @@ def test_bootstrap_historical_reference_and_restart(ledger):
         assert s["counts"]["executions"] == 1 and s["counts"]["tracked"] == 1
         assert s["holdings"][0]["shares"] == units(20) and s["account"][
             "cash"
-        ] == units(99)
+        ] == units(999)
     finally:
         obj.db.close()
+
+
+def test_legacy_account_funded_once_with_positions_and_pending_orders(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript(SCHEMA)
+        conn.execute("INSERT INTO wallet VALUES(1,?)", (units(100),))
+        conn.commit()
+    old = CopyLedger(path)
+    try:
+        old.portfolio(dict(portfolio(), cash=units(7000), marked=units(1000)))
+        observe(old, [event("history", at=-10)], 0)
+        observe(old, [event("held"), event("loss", token="2"), event("waiting", token="3")])
+        old.book("1", book(), ZERO_FEE)
+        old.book("2", book(), ZERO_FEE)
+        old.settle("2", 0, (START + 3) * 1000)
+        before = old.snapshot(path, START + 3)
+        assert before["account"]["realized"] == -units(1)
+        assert before["account"]["basis"] == before["account"]["reserved"] == units(1)
+        assert before["rules"]["initial"] == units(100)
+    finally:
+        old.db.close()
+
+    for _ in range(2):
+        upgraded = CopyLedger(path, init=True)
+        try:
+            after = upgraded.snapshot(path, START + 3)
+            for key in ("history", "fills", "recent", "holdings", "counts", "start"):
+                assert after[key] == before[key]
+            for key in ("cash", "equity"):
+                assert after["account"][key] - before["account"][key] == units(900)
+            for key in ("realized", "reserved", "basis"):
+                assert after["account"][key] == before["account"][key]
+            assert after["account"]["equity"] - after["rules"]["initial"] == (
+                before["account"]["equity"] - before["rules"]["initial"]
+            )
+            assert after["rules"]["initial"] == units(1000)
+        finally:
+            upgraded.db.close()
+    worker = CopyLedger(path)
+    try:
+        observe(worker, [event("new", token="4", at=4)], 4)
+        assert signal(worker, "new")["planned"] == units(10)
+        assert signal(worker, "waiting")["planned"] == units(1)
+    finally:
+        worker.db.close()
 
 
 def test_late_or_unpriced_events_do_not_execute(ledger):
@@ -97,22 +156,22 @@ def test_late_or_unpriced_events_do_not_execute(ledger):
 
 def test_simultaneous_allocations_and_cash_floor(ledger):
     rows = [
-        event(i, token=str(i), cash=5000, group="BTC·看跌" if i < 5 else str(i))
+        event(i, token=str(i), cash=50000, group="BTC·看跌" if i < 5 else str(i))
         for i in range(14)
     ]
     observe(ledger, rows)
     amounts = [signal(ledger, i)["remaining"] for i in range(14)]
     assert (
-        sum(amounts) <= DEPLOY
-        and sum(amounts[:5]) <= units(25)
-        and max(amounts) <= units(10)
+        sum(amounts) == units(800)
+        and sum(amounts[:5]) <= units(250)
+        and max(amounts) <= units(100)
     )
     assert max(amounts[:5]) - min(amounts[:5]) <= 1
     assert all(n > 0 for n in amounts)
     for r in rows:
         ledger.book(r["token"], book(), ZERO_FEE)
     d = ledger.snapshot(ledger.path, START + 2)
-    assert d["account"]["cash"] >= RESERVE and d["account"]["available"] <= 1
+    assert d["account"]["cash"] >= units(200) and d["account"]["available"] <= 1
     assert d["account"]["realized"] == 0
 
 
@@ -120,11 +179,11 @@ def test_per_market_both_outcomes_share_limit(ledger):
     observe(
         ledger,
         [
-            event(1, token="1", cond="shared", cash=3000),
-            event(2, token="2", cond="shared", cash=3000, group="BTC·看涨"),
+            event(1, token="1", cond="shared", cash=30000),
+            event(2, token="2", cond="shared", cash=30000, group="BTC·看涨"),
         ],
     )
-    assert signal(ledger, 1)["remaining"] == signal(ledger, 2)["remaining"] == units(5)
+    assert signal(ledger, 1)["remaining"] == signal(ledger, 2)["remaining"] == units(50)
 
 
 def test_micro_signals_pool_with_fresh_eligible_fill(ledger):
@@ -170,7 +229,7 @@ def test_sell_fraction_baseline_partial_and_closed_market(ledger):
     ledger.settle("1", 0, (START + 30) * 1000)
     ledger.settle("1", 0, (START + 31) * 1000)
     s = ledger.snapshot(ledger.path, START + 31)
-    assert not s["holdings"] and s["account"]["cash"] == units(98.5)
+    assert not s["holdings"] and s["account"]["cash"] == units(998.5)
     assert s["account"]["realized"] == -units(1.5)
     assert len(s["fills"]) == 3
 
@@ -268,7 +327,7 @@ def test_quote_state_rolls_back_on_failed_fill(ledger):
         BEGIN SELECT RAISE(ABORT,'test'); END""")
     with pytest.raises(sqlite3.IntegrityError):
         ledger.book("1", book(), ZERO_FEE)
-    assert ledger.db.execute("SELECT cash FROM wallet").fetchone()[0] == units(100)
+    assert ledger.db.execute("SELECT cash FROM wallet").fetchone()[0] == units(1000)
     assert signal(ledger, 1)["filled"] == 0 and not ledger.holdings()
 
 
@@ -291,9 +350,9 @@ def test_winning_official_settlement_releases_cost_and_credits_once(ledger):
     ledger.settle("1", SCALE, (START + 130) * 1000)
     ledger.settle("1", SCALE, (START + 131) * 1000)
     result = ledger.snapshot(ledger.path, START + 131)
-    assert result["account"]["equity"] == units(119)
+    assert result["account"]["equity"] == units(1019)
     assert result["account"]["realized"] == units(19)
-    assert result["account"]["available"] == DEPLOY
+    assert result["account"]["available"] == units(800)
     assert len(result["fills"]) == 2
 
 

@@ -57,6 +57,7 @@ class ManagedLiveAccounts:
         self._last_tick_at=0.;self._tick_wait="等待实盘策略首次检查";self._execution_statuses={}
         self._reconcile_retry_after={}
         self.tail = TailLive(self)
+        self.copy_live = None
         self._wallet_wake=threading.Event();self._refresh_after=0.
         self.control_token=secrets.token_urlsafe(32)
         self.process_lock=LiveProcessLock(self.path/"wallet-orders.lock")
@@ -109,12 +110,17 @@ class ManagedLiveAccounts:
         if not self._market_paused:self.feed.start()
         self._threads=[threading.Thread(target=fn,name=name,daemon=True) for fn,name in
                        ((self._wallet_loop,"live-wallet"),(self._trading_loop,"live-strategies"),
-                        (self._reconcile_loop,"live-reconcile"),(self._valuation_loop,"live-valuation"),
-                        (self.tail.run,"live-tail"))]
+                        (self._reconcile_loop,"live-reconcile"),(self._valuation_loop,"live-valuation"))]
+        if not error and self.tail.needs_cleanup():
+            self._threads.append(threading.Thread(target=self.tail.run, name="live-tail", daemon=True))
         for worker in self._threads:worker.start()
+        if self.copy_live is not None and not error:
+            self.copy_live.start()
 
     def stop(self):
         self._stop.set();self._wallet_wake.set();self.feed.stop()
+        if self.copy_live is not None:
+            self.copy_live.stop()
         for worker in self._threads:
             if worker is not threading.current_thread():worker.join(timeout=3)
         if not any(t.is_alive() and t.name in ("live-strategies","live-tail") for t in self._threads):
@@ -146,10 +152,14 @@ class ManagedLiveAccounts:
             wallet=dict(self.wallet);external=list(self.open_orders)
         if not wallet.get("ready") or wallet.get("balance") is None:return 0.
         with self.store.lock:
-            own={r[0] for r in self.store.conn.execute("SELECT external_id FROM orders")}
-            own.update(r[0] for r in self.store.conn.execute("SELECT ack_id FROM orders WHERE ack_id IS NOT NULL"))
-        external_reserved=sum(x["remaining"]*x["price"] for x in external if x["side"].upper()=="BUY" and x["id"] not in own)
+            own={r[0].lower() for r in self.store.conn.execute("SELECT external_id FROM orders WHERE external_id IS NOT NULL")}
+            own.update(r[0].lower() for r in self.store.conn.execute("SELECT ack_id FROM orders WHERE ack_id IS NOT NULL"))
         reserved=self.store.reserved_cash(wallet.get("read_started_at",0))
+        if self.copy_live is not None:
+            copy_reserved, copy_orders = self.copy_live.reservations(wallet.get("read_started_at", 0))
+            reserved += copy_reserved
+            own.update(copy_orders)
+        external_reserved=sum(x["remaining"]*x["price"] for x in external if x["side"].upper()=="BUY" and x["id"].lower() not in own)
         return round(max(0,wallet["balance"]-external_reserved-reserved),6)
 
     def update_settings(self, payload):

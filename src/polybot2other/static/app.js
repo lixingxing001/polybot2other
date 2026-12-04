@@ -1,3 +1,112 @@
+// Keep the page selection when a strategy refreshes its table or replaces the entire panel.
+function mountLedgerPagination(root) {
+  const perPage = 10;
+  const listSelector = [
+    "tbody", "#tail-live-history", "#paper-execution-events", "#managed-execution-events",
+    "#managed-quarantine-status ul", "#live-terminal-lines", "#market-llm-terminal-lines",
+    ".market-candidate-list", ".market-recommendation-list", "#polymarket-incident-list",
+  ].join(",");
+  const existingPagers = new Set(["recent-orders", "recent-trades", "sample-recent-v7"]);
+  const pages = new Map();
+  const active = new Map();
+
+  function tableSignature(table) {
+    return table.tHead?.textContent || "";
+  }
+
+  function keyFor(list) {
+    if (list.id) return list.id;
+    const owner = list.closest('[id]:not([id=""])') || root;
+    const family = list.closest("[data-family]");
+    const scope = family || owner;
+    if (list.tagName !== "TBODY") return [owner.id, list.className, list.tagName].join("/");
+    const table = list.parentElement;
+    const heading = tableSignature(table);
+    const peers = [...scope.querySelectorAll("table")].filter(other => tableSignature(other) === heading);
+    return [owner.id, family?.dataset.family, heading, peers.indexOf(table)].join("/");
+  }
+
+  function createControls(key, list) {
+    const nav = document.createElement("nav");
+    nav.className = "ledger-pager";
+    nav.setAttribute("aria-label", (list.closest("[aria-label]")?.getAttribute("aria-label") || "记录") + "分页");
+    const info = document.createElement("span");
+    const button = (label, step) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      b.addEventListener("click", () => {
+        pages.set(key, (pages.get(key) || 1) + step);
+        render(active.get(key).list);
+      });
+      return b;
+    };
+    const prev = button("上一页", -1), next = button("下一页", 1);
+    nav.append(prev, info, next);
+    return {nav, prev, info, next, list};
+  }
+
+  function render(list) {
+    if (existingPagers.has(list.id) || !root.contains(list)) return;
+    const isTable = list.tagName === "TBODY";
+    const rows = [...list.children];
+    // The expandable detail belongs on the same page as its strategy.
+    const detailSelector = ".experiment-detail-row, .order-detail-row";
+    const total = rows.filter(row => !row.matches(detailSelector)).length;
+    if (total <= perPage && !pages.size) return;
+    const key = keyFor(list);
+    if (total <= perPage && !pages.has(key)) return;
+    const count = Math.max(1, Math.ceil(total / perPage));
+    const page = Math.max(1, Math.min(pages.get(key) || 1, count));
+    pages.set(key, page);
+    let index = -1;
+    for (const row of rows) {
+      if (!row.matches(detailSelector)) index++;
+      row.toggleAttribute("data-page-hidden", index >= 0 && Math.floor(index / perPage) !== page - 1);
+    }
+    list.toggleAttribute("data-paged", count > 1);
+    if (count === 1) {
+      active.get(key)?.nav.remove();
+      active.delete(key);
+      return;
+    }
+    const controls = active.get(key) || createControls(key, list);
+    controls.list = list;
+    active.set(key, controls);
+    const label = "第 " + page + " / " + count + " 页 · 共 " + total + " 条";
+    if (controls.info.textContent !== label) controls.info.textContent = label;
+    controls.prev.disabled = page === 1;
+    controls.next.disabled = page === count;
+    const table = isTable ? list.parentElement : null;
+    const wrapper = table?.parentElement;
+    const anchor = wrapper?.matches(".table-wrap, .split-scroll, .james-scroll, .copy-scroller, .table-scroll, .scroll")
+      ? wrapper : (table || list);
+    if (anchor.nextElementSibling !== controls.nav) anchor.after(controls.nav);
+  }
+
+  const observer = new MutationObserver(changes => {
+    const dirty = new Set();
+    for (const change of changes) {
+      const parent = change.target;
+      if (parent.nodeType !== 1 || parent.closest(".ledger-pager")) continue;
+      if (parent.matches(listSelector)) dirty.add(parent);
+      for (const added of change.addedNodes) {
+        if (added.nodeType !== 1 || added.matches(".ledger-pager")) continue;
+        if (added.matches(listSelector)) dirty.add(added);
+        added.querySelectorAll(listSelector).forEach(list => dirty.add(list));
+      }
+    }
+    dirty.forEach(render);
+    for (const [key, item] of active) {
+      if (root.contains(item.list)) continue;
+      item.nav.remove();
+      active.delete(key);
+    }
+  });
+  observer.observe(root, {childList: true, subtree: true});
+  root.querySelectorAll(listSelector).forEach(render);
+}
+
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const number = new Intl.NumberFormat("en-US", { maximumFractionDigits: 4 });
 
@@ -194,7 +303,7 @@ const FIELD_STORAGE_KEYS = {
   recent: "polybot2other:recent-trade-fields",
   marketPaperOrder: "polybot2other:market-paper-order-fields:v2",
 };
-const APP_PAGE_KEYS = new Set(["bot", "tail", "copy", "kelly", "split", "james", "status"]);
+const APP_PAGE_KEYS = new Set(["bot", "copy", "kelly", "status"]);
 const SAMPLE_VERSION_STORAGE_KEY = "polybot2other:sample-version:v12";
 const SAMPLE_DEFAULT_VERSION = "V12";
 const SAMPLE_VERSION_KEYS = ["V12", "V11", "V10", "V9", "V8", "V7", "V6", "V5", "V4"];
@@ -1999,7 +2108,12 @@ function normalizeAppPage(value) {
 }
 
 function locationAppPage() {
-  return normalizeAppPage(window.location.hash || "bot");
+  const hash = window.location.hash;
+  const page = normalizeAppPage(hash);
+  if (hash && hash !== `#${page}`) {
+    window.history.replaceState({ page }, "", `#${page}`);
+  }
+  return page;
 }
 
 function setActiveAppPage(page, options = {}) {
@@ -2015,11 +2129,8 @@ function setActiveAppPage(page, options = {}) {
     ["bot", ids.botPage],
     ["market", ids.marketPage],
     ["samples", ids.samplePage],
-    ["tail", document.getElementById("tail-page")],
     ["copy", document.getElementById("copy-page")],
     ["kelly", document.getElementById("kelly-page")],
-    ["split", document.getElementById("split-page")],
-    ["james", document.getElementById("james-page")],
     ["status", ids.statusPage],
   ]) {
     if (!element) continue;
@@ -2029,11 +2140,8 @@ function setActiveAppPage(page, options = {}) {
     element.setAttribute("aria-hidden", selected ? "false" : "true");
   }
   document.body.dataset.page = nextPage;
-  window.TailPaper?.setVisible(nextPage === "tail");
   window.CopyPaper?.setVisible(nextPage === "copy");
   window.KellyPaper?.setVisible(nextPage === "kelly");
-  window.SplitPaper?.setVisible(nextPage === "split");
-  window.JamesPaper?.setVisible(nextPage === "james");
   if (options.syncHash !== false) {
     const hash = `#${nextPage}`;
     if (window.location.hash !== hash) {
@@ -2041,7 +2149,7 @@ function setActiveAppPage(page, options = {}) {
     }
   }
   if (nextPage === "bot" && latestStatus) {
-    window.setTimeout(() => renderAll(latestStatus, { force: true, forceChart: true }), 210);
+    renderAll(latestStatus, { force: true, forceChart: true });
   }
   if (nextPage === "samples" && latestStatus) {
     window.setTimeout(() => renderSampleProgress(latestStatus.runtime || {}, { force: true }), 120);
@@ -6647,6 +6755,11 @@ function renderAll(data = latestStatus, options = {}) {
 
 function renderAllNow(data = latestStatus, options = {}) {
   if (!data) return;
+  if (activeAppPage === "copy" || activeAppPage === "kelly" || activeAppPage === "status") {
+    // These pages render their own data. Only the common runtime controls use the BTC snapshot.
+    renderRuntime(data.runtime);
+    return;
+  }
   refreshExitSettlePaper();
   if (activeAppPage === "bot") window.FirstStrongPaper?.refresh();
   window.ManagedLiveUI?.render(data);
@@ -7391,6 +7504,7 @@ document.addEventListener("mouseup", scheduleProtectedLiveCopyFlush);
 document.addEventListener("pointerup", scheduleProtectedTableFlush);
 document.addEventListener("pointerup", scheduleProtectedLiveCopyFlush);
 
+mountLedgerPagination(document);
 initFieldOptions();
 setRecentLoading(true);
 maintainStatusConnection();

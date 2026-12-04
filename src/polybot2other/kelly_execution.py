@@ -300,6 +300,12 @@ class KellyExecution(MainR1Execution):
                     available = min(limit, risk["available_cash"], risk["remaining_risk_budget"])
                     risk = {**risk, "frozen_template_budget": risk["budget"], "paper_limit": limit,
                             "budget": _floor_cash(available)}
+                if opportunity.get("entry_policy") and risk["allowed"]:
+                    from .kelly_entry import POLICY, visible_budget
+                    if opportunity["entry_policy"] != POLICY:
+                        raise ValueError("回调入场规则版本无效")
+                    depth_budget = visible_budget(frame.quotes[signal.side], ceiling)
+                    risk = {**risk, "visible_budget": depth_budget, "budget": min(risk["budget"], depth_budget)}
                 details["risk"] = risk
                 if self.bot.paper_trading_paused:
                     raise _PolicySkip("已暂停新增风险，已有订单继续处理")
@@ -382,6 +388,24 @@ class KellyExecution(MainR1Execution):
                 attempt = self.store.conn.execute("SELECT status FROM kelly_opportunities WHERE opportunity_id=?", (ident,)).fetchone()
             if attempt and attempt["status"] == "EVALUATING":
                 self._save_attempt(ident, "SUBMITTED", payload["r1_decision"], row["order_id"])
+
+    def _arrive(self, order):
+        # Request a new public receipt inside the original matching window.
+        # Older campaigns and orders retain their recorded arrival behavior.
+        from .kelly_entry import POLICY
+        opportunity = order.get("r1_decision", {}).get("opportunity", {})
+        request = getattr(self.feed, "request_arrival_book", None)
+        arrival = order["submitted_at"] + order["arrival_delay"]
+        deadline = arrival + self.policy.max_poll_lateness_seconds
+        now = self.clock()
+        if request and opportunity.get("entry_monitor_policy") == POLICY and arrival <= now < deadline:
+            frame = self.frame_reader()
+            if frame.market and frame.market.round_id == order["round_id"] and now < frame.market.ends_at:
+                side = order["side"]
+                if frame.quote_error(side, now) or frame.quotes[side]["received_ms"] < arrival*1000:
+                    request(frame.market, side, deadline)
+                    return
+        return super()._arrive(order)
 
     def _observe_buy_arrival(self, order, now, book, consumed, fill):
         super()._observe_buy_arrival(order, now, book, consumed, fill)

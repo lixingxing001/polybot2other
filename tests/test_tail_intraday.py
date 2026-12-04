@@ -421,38 +421,6 @@ def test_formal_scan_persists_each_strike_and_old_rows_keep_original_evidence(tm
     assert "strikes" not in snap["decisions"][0]
 
 
-def test_proxy_reads_fixed_intraday_history_path_and_checks_returned_slot():
-    import io
-    import json
-    from email.message import Message
-    from http import HTTPStatus
-    from unittest.mock import Mock, patch
-    from polybot2other.web import Handler
-
-    handler=object.__new__(Handler)
-    handler._send_json=Mock(); handler._send_error_json=Mock()
-    path="/api/tail-r1/intraday/decision"
-    with patch("polybot2other.web.HTTPConnection") as connect:
-        for query in ("","?cut=-300",f"?cut={CUT+1}",f"?cut={CUT}&cut={CUT+300}","?cut=/api/status"):
-            handler.path=path+query
-            handler._public_paper_snapshot()
-            assert handler._send_error_json.call_args.args[0]==HTTPStatus.BAD_REQUEST
-        connect.assert_not_called()
-        handler.path=f"{path}?cut={CUT}"
-        conn=connect.return_value
-        for returned in (CUT+300,CUT):
-            payload={"cut":returned,"mode":"PAPER_ONLY","strategy":"TAIL_R1_DAILY_5M_PAPER_V1"}
-            response=io.BytesIO(json.dumps(payload).encode())
-            response.headers=Message();response.status=200
-            conn.getresponse.return_value=response
-            handler._public_paper_snapshot()
-            conn.request.assert_called_with("GET",f"/api/decision/{CUT}")
-            if returned==CUT:
-                handler._send_json.assert_called_once_with(payload,True)
-            else:
-                assert handler._send_error_json.call_args.args[0]==HTTPStatus.SERVICE_UNAVAILABLE
-
-
 @pytest.mark.parametrize("after", ["buy", "stale", "moved", "thin", "late", "fee", "future"])
 def test_direct_comparison_prices_real_arrival_and_keeps_separate_wallet(tmp_path, monkeypatch, after):
     from decimal import Decimal

@@ -17,7 +17,10 @@ import threading
 import time
 
 from . import main_r1_paper as r1
+from .kelly_entry import POLICY as ENTRY_POLICY, EntryWatches, plan_watch, review_watch
+from .main_r1_feed import R1TrialFeed
 from .main_r1_execution import _fee_safe_ceiling
+from .managed_live_client import number
 from .optimized_main import StrictTwapMarketClient
 from .paper_execution import ExecutionPolicy, buy_terms, checked_info, sweep_book
 from .strategy import RealBtcFiveMinuteStrategy
@@ -28,6 +31,56 @@ KEY = "KELLY_R1_PAPER_V1"
 LABEL = "KELLY-R1 · 凯利稳健版"
 ACCOUNTS = {"fixed": ("固定小仓位", None), "kelly_010": ("0.1 凯利", .1), "kelly_025": ("0.25 凯利", .25)}
 LOG = logging.getLogger(__name__)
+
+
+class KellyPublicExchange(r1.PublicExchange):
+    """Read public V1/V2 order books for the three simulated wallets."""
+
+    def observation_book(self, token_id):
+        response = self._reader.http.get(self._reader.settings.clob_url.rstrip("/") + "/book",
+                                         params={"token_id": token_id})
+        received = time.time()*1000
+        response.raise_for_status()
+        raw = response.json()
+        if raw.get("version") not in (None, "", "ctf", "v1", "v2") or str(raw["asset_id"]) != str(token_id):
+            raise ValueError("模拟盘口版本或代币不匹配")
+        stamp = number(raw["timestamp"])
+        if not 0 <= received-stamp <= 3000:
+            raise ValueError("模拟盘口已过期")
+        tick, minimum = str(raw["tick_size"]), number(raw["min_order_size"])
+        if tick not in {"0.1", "0.01", "0.001", "0.0001"} or minimum <= 0:
+            raise ValueError("模拟盘口交易规则无效")
+        book = {"token_id": str(token_id), "condition_id": raw["market"], "source_ms": stamp,
+                "received_ms": received, "updated_at_ms": stamp, "min_order_size": minimum, "tick_size": tick}
+        for side in ("bids", "asks"):
+            if not isinstance(raw[side], list):
+                raise ValueError("模拟盘口缺少档位")
+            levels = {}
+            for level in raw[side]:
+                price, size = number(level["price"]), number(level["size"])
+                if not 0 < price < 1 or price in levels:
+                    raise ValueError("模拟盘口档位价格无效")
+                if size:
+                    levels[price] = size
+            book[side] = [{"price": p, "size": levels[p]} for p in sorted(levels, reverse=side=="bids")]
+        bid = book["best_bid"] = book["bids"][0]["price"] if book["bids"] else None
+        ask = book["best_ask"] = book["asks"][0]["price"] if book["asks"] else None
+        if ask is not None and bid is not None and bid >= ask:
+            raise ValueError("模拟盘口买卖交叉")
+        return book
+
+    def rest_book(self, token_id):
+        book = self.observation_book(token_id)
+        if not book["bids"] or not book["asks"]:
+            raise ValueError("模拟交易需要双边盘口")
+        return book
+
+
+class KellyFeed(R1TrialFeed):
+    def publish(self, market, quotes):
+        matching = {side: book for side, book in quotes.items()
+                    if not book.get("condition_id") or book["condition_id"] == market.condition_id}
+        return super().publish(market, matching)
 
 
 def validate_config(value):
@@ -49,9 +102,9 @@ def build_settings(config, root):
 def fingerprint():
     result = r1.runtime_fingerprint()
     directory = Path(__file__).parent
-    result["source_sha256"].update({"src/polybot2other/"+p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                                  for p in directory.glob("kelly_*.py")})
-    for filename in ("paper_kelly_budget_policy.py", "split_settings.py"):
+    # The observer runs in a separate image and never enters the three formal wallets' decisions.
+    for filename in ("kelly_paper.py", "kelly_model.py", "kelly_execution.py", "kelly_web.py",
+                     "paper_kelly_budget_policy.py", "split_settings.py", "kelly_entry.py", "main_r1_feed.py"):
         result["source_sha256"]["src/polybot2other/" + filename] = hashlib.sha256(
             (directory / filename).read_bytes()).hexdigest()
     return result
@@ -62,7 +115,7 @@ def campaign(root, config, now):
     frozen = {"config": validate_config(config), "runtime": fingerprint(), "model_policy": POLICY_VERSION,
               "execution_policy": r1.POLICY, "risk_template": r1.RISK_TEMPLATE,
               "accounts": {k: {"label": v[0], "fraction": v[1]} for k, v in ACCOUNTS.items()},
-              "signal_family": "MAIN", "opportunity_policy": "first-qualified-main-frame-per-market-v1"}
+              "signal_family": "MAIN", "opportunity_policy": "first-main-signal-with-spot-confirmed-pullback-v3"}
     digest = hashlib.sha256(json.dumps(frozen, sort_keys=True, allow_nan=False).encode()).hexdigest()
     path = root / "campaign.json"
     if path.exists():
@@ -90,7 +143,7 @@ def campaign(root, config, now):
 
 class KellyRunner:
     def __init__(self, source, data_dir, config, *, clock=time.time,
-                 feed_factory=r1.r1_trial_feed, exchange_factory=r1.PublicExchange,
+                 feed_factory=KellyFeed, exchange_factory=KellyPublicExchange,
                  engine_factory=None, model_factory=None, resolver_factory=StrictTwapMarketClient,
                  limit_file=Path("/paper-settings/settings.json")):
         from .kelly_execution import KellyExecution, KEY_FIXED, KEY_010, KEY_025
@@ -116,6 +169,7 @@ class KellyRunner:
             self.feed = feed_factory(self.source, self.exchange)
             self.resolver = resolver_factory(self.settings, self.feed.references)
             self.model = (model_factory or KellyModel)(self.root/"probabilities.sqlite3", clock=clock)
+            self.watches = EntryWatches(self.model)
             engine_factory = engine_factory or KellyExecution
             for name, ident in zip(ACCOUNTS, (KEY_FIXED, KEY_010, KEY_025)):
                 path = self.root/name/"paper.sqlite3"
@@ -141,13 +195,18 @@ class KellyRunner:
     def _drive_once(self):
         raw = self.feed.capture()
         now = self.clock()
+        self.watches.expire(now)
+        self.watches.dispatch(self._submit)
+        self.last_step = now
         if not r1.common_inputs_ready(raw, now):
+            if raw.market and raw.market.started_at <= now < raw.market.ends_at and hasattr(self.feed, "refresh_missing"):
+                self.feed.refresh_missing(raw, now)
             self.last_signal = {"side": "NO_TRADE", "reason": raw.error or "等待完整新鲜的参考价与双侧盘口"}
             return
         if now < self.run["start_at"] or raw.market.started_at < self.run["start_at"]:
             return
-        if self.model.get(raw.market.round_id) is not None:
-            # One immutable common opportunity per market; restart never creates a later replacement.
+        watch = self.watches.waiting(raw.market.round_id)
+        if not watch and self.model.get(raw.market.round_id) is not None:
             return
         info = checked_info(self.exchange.market_info(raw.market))
         first = self.engines["fixed"]
@@ -155,6 +214,21 @@ class KellyRunner:
         now = self.clock()
         if (not r1.common_inputs_ready(frame, now) or frame.market.round_id != raw.market.round_id
                 or frame.market.started_at < self.run["start_at"]):
+            return
+        if watch:
+            status, reason, opportunity = review_watch(watch, frame, info, self.settings, now)
+            self.last_signal = {"side": watch["origin"]["side"], "reason": reason}
+            if opportunity is not None:
+                try:
+                    opportunity["paper_limit"] = min(opportunity["paper_limit"], float(read_paper_limit(self.limit_file)))
+                except (OSError, ValueError):
+                    return
+            if status != "WAITING":
+                self.watches.finish(frame.market.round_id, status, now, frame=frame, info=info, opportunity=opportunity)
+                self.watches.dispatch(self._submit)
+            return
+        end = frame.market.ends_at
+        if not end-self.settings.max_time_left_seconds <= frame.observed_at < end-self.settings.min_time_left_seconds:
             return
         main = self.run["config"]["base_main"]
         signal = self.signal_engine.signal(frame.strategy_input(),
@@ -187,7 +261,7 @@ class KellyRunner:
         opportunity = {"opportunity_id": frame.market.round_id, "round_id": frame.market.round_id,
             "side": signal.side, "raw_score": signal.confidence, "signal": asdict(signal),
             "snapshot_id": frame.snapshot_id, "decision_at": frame.observed_at,
-            "ceiling": ceiling, "quote_cost": cost, "probability": probability}
+            "ceiling": ceiling, "quote_cost": cost, "probability": probability, "entry_monitor_policy": ENTRY_POLICY}
         # Read once so all three accounts size the same opportunity under the
         # same all-in cap even if the user saves another value mid-submission.
         try:
@@ -196,14 +270,26 @@ class KellyRunner:
             opportunity["paper_limit_error"] = True
         with self.lock:
             self.latest_opportunity = deepcopy(opportunity)
+        watch = plan_watch(opportunity, frame, info, self.settings, self.clock())
+        if watch:
+            self.watches.begin(watch)
+            return
+        self._submit(frame, info, opportunity)
+
+    def _submit(self, frame, info, opportunity):
+        with self.lock:
+            self.latest_opportunity = deepcopy(opportunity)
+        completed = True
         for name, engine in self.engines.items():
             try:
                 engine.submit_opportunity(frame, info, opportunity)
                 self.errors.pop(name, None)
             except Exception as exc:
+                completed = False
                 self.errors[name] = type(exc).__name__
                 LOG.error("Kelly %s opportunity failed (%s)", name, type(exc).__name__)
         self.last_step = self.clock()
+        return completed
 
     def _drive(self):
         while not self.stop.is_set():
@@ -310,6 +396,7 @@ class KellyRunner:
             candidates = [dict(r) for r in self.model.conn.execute(
                 "SELECT round_id,ends_at,outcome,prediction_json FROM kelly_probability_observations ORDER BY ends_at")]
         eligible = [r for r in candidates if json.loads(r["prediction_json"]).get("ready")]
+        completed_watches = self.watches.terminal_skips()
         arms = {}
         for name, engine in self.engines.items():
             with engine.store._lock:
@@ -328,6 +415,9 @@ class KellyRunner:
             for name, (attempts, phases, trades) in arms.items():
                 attempt = attempts.get(row["round_id"])
                 if attempt is None:
+                    if row["round_id"] in completed_watches and row["round_id"] not in trades:
+                        results[name] = {"pnl": 0., "cost": 0., "entered": False}
+                        continue
                     break
                 trade = trades.get(row["round_id"])
                 phase = phases.get(attempt["order_id"])
@@ -378,7 +468,7 @@ class KellyRunner:
             "errors": dict(self.errors), "feed": {"ready": ready, "error": frame.error,
                 "round_id": getattr(frame.market, "round_id", None), "last_error": self.feed.last_error},
             "last_signal": deepcopy(self.last_signal), "model": model, "latest_opportunity": opportunity,
-            "accounts": accounts, "comparison": self._comparison()}
+            "accounts": accounts, "comparison": self._comparison(), "entry_watch": self.watches.snapshot()}
 
     def close(self):
         if self._closed:

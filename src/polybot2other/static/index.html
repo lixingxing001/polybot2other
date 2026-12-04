@@ -5,12 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>EdgePulse</title>
     <link rel="icon" type="image/svg+xml" href="/static/edgepulse.svg">
-    <link rel="stylesheet" href="/static/styles.css?v=20261126-kelly">
-    <link rel="stylesheet" href="/static/tsamam-copy.css?v=2">
-    <link rel="stylesheet" href="/static/split-tab.css?v=4">
-    <link rel="stylesheet" href="/static/james-tab.css?v=2">
+    <link rel="stylesheet" href="/static/styles.css?v=20261203-scroll">
+    <link rel="stylesheet" href="/static/tsamam-copy.css?v=5">
     <link rel="stylesheet" href="/static/paper-limit.css?v=1">
-    <link rel="stylesheet" href="/static/tail-r1.css?v=7">
     <link rel="stylesheet" href="/static/paper-growth.css?v=20261119-league">
   </head>
   <body>
@@ -27,11 +24,8 @@
           <button id="nav-bot" class="app-nav-item is-active" type="button" data-nav-page="bot" aria-current="page">BTC</button>
           <button id="nav-market" class="app-nav-item retired-feature" type="button" data-nav-page="market">市场</button>
           <button id="nav-samples" class="app-nav-item retired-feature" type="button" data-nav-page="samples">样本</button>
-          <button id="nav-tail" class="app-nav-item" type="button" data-nav-page="tail">尾部策略</button>
           <button id="nav-copy" class="app-nav-item" type="button" data-nav-page="copy">跟单</button>
           <button id="nav-kelly" class="app-nav-item" type="button" data-nav-page="kelly">凯利策略</button>
-          <button id="nav-split" class="app-nav-item" type="button" data-nav-page="split">双边拆仓</button>
-          <button id="nav-james" class="app-nav-item" type="button" data-nav-page="james">高概率事件</button>
           <button id="nav-status" class="app-nav-item" type="button" data-nav-page="status">状态</button>
         </nav>
         <div class="top-actions" role="group" aria-label="运行状态与操作">
@@ -358,9 +352,9 @@
       </section>
 
       <section id="managed-live-tables" class="table-stack" hidden>
-        <div class="panel"><div class="panel-head"><h2>真实持仓 · <span id="managed-position-account"></span></h2><span id="managed-position-count"></span></div><div class="table-wrap managed-table-scroll" tabindex="0" aria-label="交易表格，默认显示 15 行，可滚动查看"><table class="trade-table"><thead><tr><th>市场 / 方向</th><th>买入均价</th><th>买入成本</th><th>剩余份额</th><th>退出估值</th><th>浮动盈亏</th><th>操作</th></tr></thead><tbody id="managed-positions"></tbody></table></div></div>
-        <div class="panel"><div class="panel-head"><h2>真实订单</h2><span>默认 15 行，表内滚动 · 最近 50 条及全部待核对订单</span></div><div class="table-wrap managed-table-scroll" tabindex="0" aria-label="交易表格，默认显示 15 行，可滚动查看"><table class="trade-table"><thead><tr><th>时间</th><th>操作 / 方向</th><th>状态</th><th>含费预算 / 卖出份额</th><th>已确认份额</th><th>成交均价</th><th>成交金额</th><th>手续费</th><th>官方订单</th></tr></thead><tbody id="managed-orders"></tbody></table></div></div>
-        <div class="panel"><div class="panel-head"><h2>实盘交易记录</h2><span>默认 15 行，表内滚动 · 最近 50 笔</span></div><div class="table-wrap managed-table-scroll" tabindex="0" aria-label="交易表格，默认显示 15 行，可滚动查看"><table class="trade-table"><thead><tr><th>开仓时间</th><th>市场 / 方向</th><th>状态</th><th>买入均价</th><th>卖出 / 结算价</th><th>实际买入成本</th><th>已结算盈亏</th><th>待领取收益</th></tr></thead><tbody id="managed-history"></tbody></table></div><p class="managed-wallet-note"><span class="managed-money--buy">蓝色：买入</span> · <span class="managed-money--sell">青色：卖出</span> · <span class="managed-money--fee">黄色：费用 / 待领取</span> · <span class="positive">绿色：盈利</span> · <span class="negative">红色：亏损</span>。均价不含手续费，买入成本含手续费；卖出均价与官方结算价分别展示。盈亏按官方已确认成交与市场费率核算。待领取收益属于已结算资产，不等同于可用现金；请在 Polymarket 完成领取。钱包余额与总资产为共享口径，持仓与盈亏按当前策略统计。</p></div>
+        <div class="panel"><div class="panel-head"><h2>真实持仓 · <span id="managed-position-account"></span></h2><span id="managed-position-count"></span></div><div class="table-wrap managed-table-scroll" tabindex="0" aria-label="交易表格，可横向滚动"><table class="trade-table"><thead><tr><th>市场 / 方向</th><th>买入均价</th><th>买入成本</th><th>剩余份额</th><th>退出估值</th><th>浮动盈亏</th><th>操作</th></tr></thead><tbody id="managed-positions"></tbody></table></div></div>
+        <div class="panel"><div class="panel-head"><h2>真实订单</h2><span>最近 50 条及全部待核对订单</span></div><div class="table-wrap managed-table-scroll" tabindex="0" aria-label="交易表格，可横向滚动"><table class="trade-table"><thead><tr><th>时间</th><th>操作 / 方向</th><th>状态</th><th>含费预算 / 卖出份额</th><th>已确认份额</th><th>成交均价</th><th>成交金额</th><th>手续费</th><th>官方订单</th></tr></thead><tbody id="managed-orders"></tbody></table></div></div>
+        <div class="panel"><div class="panel-head"><h2>实盘交易记录</h2><span>最近 50 笔</span></div><div class="table-wrap managed-table-scroll" tabindex="0" aria-label="交易表格，可横向滚动"><table class="trade-table"><thead><tr><th>开仓时间</th><th>市场 / 方向</th><th>状态</th><th>买入均价</th><th>卖出 / 结算价</th><th>实际买入成本</th><th>已结算盈亏</th><th>待领取收益</th></tr></thead><tbody id="managed-history"></tbody></table></div><p class="managed-wallet-note"><span class="managed-money--buy">蓝色：买入</span> · <span class="managed-money--sell">青色：卖出</span> · <span class="managed-money--fee">黄色：费用 / 待领取</span> · <span class="positive">绿色：盈利</span> · <span class="negative">红色：亏损</span>。均价不含手续费，买入成本含手续费；卖出均价与官方结算价分别展示。盈亏按官方已确认成交与市场费率核算。待领取收益属于已结算资产，不等同于可用现金；请在 Polymarket 完成领取。钱包余额与总资产为共享口径，持仓与盈亏按当前策略统计。</p></div>
       </section>
       <section class="table-stack" id="paper-table-stack">
         <div class="panel">
@@ -741,62 +735,50 @@
           </div>
         </section>
       </section>
-      <section id="tail-page" class="app-page is-hidden" data-page="tail" aria-labelledby="nav-tail" aria-hidden="true">
-        <section class="panel tail-panel" id="tail-month-panel" aria-labelledby="tail-month-title">
-          <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 独立模拟盘</div>
-            <h2 id="tail-month-title">BTC 月度触价</h2></div>
-            <button id="tail-month-refresh" type="button">刷新月度数据</button></div>
-          <div id="tail-month-content"><p role="status">正在读取月度模拟盘…</p></div>
-        </section>
-        <section class="panel tail-panel" id="tail-intraday-panel" aria-labelledby="tail-intraday-title">
-          <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 日度模拟盘</div><h2 id="tail-intraday-title">BTC 日度看跌 · 每 5 分钟判断</h2></div>
-            <button id="tail-intraday-refresh" type="button">刷新模拟记录</button></div>
-          <div id="tail-intraday-quotes" class="tail-quotes"></div>
-          <div id="tail-intraday-content"><p role="status">正在读取五分钟判断记录…</p></div>
-        </section>
-        <section class="panel tail-panel" id="tail-live-panel" aria-labelledby="tail-live-title">
-          <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 真实钱包</div><h2 id="tail-live-title">日度看跌实盘</h2></div>
-            <strong id="tail-live-status" role="status">正在连接</strong></div>
-          <form id="tail-live-form" class="tail-live-controls">
-            <label>退出方式<select id="tail-live-mode" disabled><option value="hold">持有到官方结算</option><option value="recover">翻倍先收回本金，剩余持有到结算</option></select></label>
-            <label>每期最多投入（美元）<input id="tail-live-budget" type="number" min="1" max="30" step="0.01" value="5" required disabled></label>
-            <button id="tail-live-save" type="submit" disabled>保存设置</button>
-            <button id="tail-live-toggle" type="button" disabled>开启实盘新开仓</button>
-          </form>
-          <p id="tail-live-wallet"></p><p id="tail-live-note"></p><p id="tail-live-feedback" role="status"></p>
-          <p class="subtle">每期最多挂一笔，15 分钟有效。关闭新开仓会撤回还在排队的买单。已成交的份额按开仓时选定的方式退出。</p>
-          <details><summary>实盘判断与持仓记录</summary><div id="tail-live-history"></div></details>
-        </section>
-        <section class="panel tail-panel">
-          <div class="panel-head"><div><div class="eyebrow">TAIL-R1 · 原版模拟盘 · 到期前 24 小时判断一次</div><h2>BTC 日度看跌</h2></div>
-            <button id="tail-refresh" type="button">更新数据</button></div>
-          <section class="tail-activity" id="tail-activity" data-tone="wait" aria-label="模拟盘运行状态">
-            <p class="tail-activity-state"><span aria-hidden="true"></span><strong id="tail-state" role="status">正在连接模拟盘</strong></p>
-            <p id="tail-state-detail">正在读取服务器状态。</p>
-            <dl class="tail-activity-evidence">
-              <div><dt>最近后台心跳</dt><dd id="tail-heartbeat">—</dd><dd id="tail-heartbeat-age">—</dd></div>
-              <div><dt>最近成功扫描行情</dt><dd id="tail-scan">—</dd><dd id="tail-scan-detail">—</dd></div>
-              <div><dt>本期正式判断（北京时间）</dt><dd id="tail-cut">—</dd><dd id="tail-countdown">—</dd></div>
-            </dl>
-          </section>
-          <div id="tail-daily-quotes" class="tail-quotes"></div>
-          <div id="tail-content"><p role="status">正在读取独立模拟账本…</p></div>
-        </section>
-      </section>
       <section id="copy-page" class="app-page is-hidden" data-page="copy" aria-labelledby="nav-copy" aria-hidden="true">
+        <section class="panel copy-overview" aria-labelledby="copy-live-title">
+          <div class="panel-head"><h2 id="copy-live-title">Tsamam 跟单 · 实盘钱包</h2>
+            <button type="button" id="copy-live-toggle" disabled>正在读取实盘开关</button></div>
+          <div class="copy-monitor"><strong id="copy-live-status" role="status">正在读取真实钱包</strong><span id="copy-live-clock"></span></div>
+          <div id="copy-live-metrics" class="copy-metrics"></div>
+          <div class="copy-rules"><p id="copy-live-execution" role="status"></p>
+            <p id="copy-live-feedback" role="status"></p><p id="copy-live-plan"></p><p id="copy-live-example"></p></div>
+        </section>
+        <section class="panel copy-panel" aria-labelledby="copy-live-holdings-title">
+          <div class="panel-head"><h2 id="copy-live-holdings-title">我的实盘跟单持仓</h2></div>
+          <div id="copy-live-holdings"><p class="copy-empty">正在核对实盘持仓…</p></div>
+          <p id="copy-sell-result" class="copy-sell-notice" role="status"></p>
+          <p id="copy-sell-feedback" class="copy-sell-notice" role="status"></p>
+        </section>
+        <dialog id="copy-sell-dialog" aria-labelledby="copy-sell-title">
+          <h2 id="copy-sell-title">手动卖出实盘持仓</h2>
+          <p id="copy-sell-market"></p>
+          <dl id="copy-sell-figures"></dl>
+          <p id="copy-sell-status" role="status"></p>
+          <div class="copy-sell-actions">
+            <button type="button" id="copy-sell-cancel" autofocus>取消</button>
+            <button type="button" id="copy-sell-refresh" hidden>重新报价</button>
+            <button type="button" id="copy-sell-confirm" disabled>确认卖出</button>
+          </div>
+        </dialog>
         <section class="panel copy-overview">
-          <div class="panel-head"><div><div class="eyebrow">独立模拟盘 · 起始 $100</div><h2>Tsamam 跟单</h2></div>
+          <div class="panel-head"><div><div id="copy-capital" class="eyebrow">独立模拟盘</div><h2>Tsamam 跟单</h2></div>
             <a class="report-link" href="https://polymarket.com/@tsamam" target="_blank" rel="noopener noreferrer">查看对方账户 ↗</a></div>
           <div class="copy-monitor"><strong id="copy-status" role="status">正在读取跟单状态</strong><span id="copy-clock"></span></div>
           <div id="copy-metrics" class="copy-metrics"></div>
-          <details class="copy-rules"><summary>这 $100 怎么分配</summary>
-            <p>保留 $20 现金。每笔按「对方买入金额 × $80 ÷ 对方总资产」计算，同一市场最多 $10，同一风险组最多 $25。同批买单按比例分配剩余额度，手续费和待买金额都占用额度。</p>
+          <details class="copy-rules"><summary>跟单资金怎么分配</summary>
+            <p id="copy-allocation">正在读取资金分配规则。</p>
             <p>同一合约的小单最多累计 24 小时。只有对方在最近 90 秒内有同方向新成交才尝试撮合。用当时盘口最优价、可用份额和该市场费率计算，最多接受比对方差 5% 且不超过 0.5 美分。对方卖出时按其减仓比例卖出模拟持仓。</p>
             <p>跟踪公开买卖成交。启动前的持仓、尚未成交的挂单，以及拆分、合并或转账都不会产生模拟买单。剩余持仓按官方结果兑付。</p>
           </details>
         </section>
         <section class="panel copy-panel"><div class="panel-head"><h2>新成交与跟单结果</h2><span id="copy-counts"></span></div><div id="copy-decisions"></div></section>
-        <section class="panel copy-panel"><div class="panel-head"><h2>我的模拟持仓</h2><span id="copy-exposure"></span></div><div id="copy-holdings"></div></section>
+        <section class="panel copy-panel">
+          <div class="panel-head"><h2>我的模拟持仓</h2><span id="copy-exposure"></span></div>
+          <div id="copy-holdings"></div>
+          <p id="copy-paper-sell-result" class="copy-sell-notice" role="status"></p>
+          <p id="copy-paper-sell-feedback" class="copy-sell-notice" role="status"></p>
+        </section>
         <section class="panel copy-panel"><div class="panel-head"><h2>我的成交与结算</h2></div><div id="copy-fills"></div></section>
         <section class="panel copy-panel"><div class="panel-head"><h2>对方当前持仓</h2><span id="copy-source-time"></span></div><div id="copy-source"></div></section>
         <section class="panel copy-panel"><div class="panel-head"><h2>启动前的公开成交</h2><span>仅供参考</span></div><div id="copy-history"></div></section>
@@ -815,82 +797,6 @@
           </form>
         </div>
         <div id="kelly-content"></div>
-      </section>
-
-      <section id="split-page" class="app-page is-hidden" data-page="split" aria-labelledby="nav-split" aria-hidden="true">
-        <section class="panel">
-          <div class="panel-head"><div><div class="eyebrow">BTC 5 分钟涨跌 · 独立模拟盘</div><h2>双边拆仓</h2></div>
-            <span id="split-status" role="status">正在读取模拟盘</span></div>
-          <p class="split-note" id="split-market">等待当前市场行情。</p>
-          <dl class="split-feed" id="split-feed"></dl>
-          <p class="split-note" id="split-health-detail" hidden></p>
-          <form id="split-limit-form" class="paper-limit-form">
-            <label for="split-limit-input">每个新市场的模拟额度（美元）</label>
-            <div class="paper-limit-fields"><input id="split-limit-input" type="number" min="0.01" max="100" step="0.01" placeholder="10.00" required>
-              <button id="split-limit-save" type="submit">保存额度</button><span id="split-limit-current" class="paper-limit-current">正在读取已设额度</span></div>
-            <p>两组共用此设置，各自使用独立资金。每个市场在首次观察时锁定额度。</p>
-            <p id="split-limit-feedback" class="paper-limit-feedback" role="status" aria-live="polite"></p>
-          </form>
-        </section>
-        <div id="split-accounts" class="split-accounts" aria-label="模拟账户对照"></div>
-        <section class="panel">
-          <div class="panel-head"><h2>自主方向 · 各场最近一次判断</h2></div>
-          <div id="split-direction-last" class="split-note" role="status">正在读取方向判断。</div>
-          <div id="split-directions" class="split-scroll"></div>
-        </section>
-        <section class="panel">
-          <div class="panel-head"><h2>逐场结算对照</h2></div>
-          <div id="split-research" class="split-scroll"><p class="split-empty">正在读取累计结果。</p></div>
-          <details class="split-history"><summary>最近各场结算明细</summary>
-            <div id="split-settlements" class="split-scroll"><p class="split-empty">正在读取逐场结算。</p></div>
-          </details>
-        </section>
-        <section class="panel">
-          <div class="panel-head"><h2>当前模拟持仓</h2></div>
-          <div id="split-positions" class="split-scroll"><p class="split-empty">正在读取持仓记录。</p></div>
-        </section>
-        <section class="panel">
-          <div class="panel-head"><h2>模拟成交与结算</h2></div>
-          <div id="split-fills" class="split-scroll"><p class="split-empty">正在读取成交依据。</p></div>
-        </section>
-        <section class="panel">
-          <div class="panel-head"><h2>最近判断与挂单</h2></div>
-          <div id="split-decisions" class="split-scroll"><p class="split-empty">正在读取判断记录。</p></div>
-        </section>
-        <section class="panel">
-          <div class="panel-head"><h2>旧跟单组归档</h2></div>
-          <p class="split-note">旧跟单组已停止新增模拟买入，剩余持仓继续按官方结果结算。</p>
-          <dl id="split-archive-account" class="split-feed"></dl>
-          <details class="split-history"><summary>查看旧组的持仓、成交与结算</summary>
-            <h3 class="split-subhead">归档持仓</h3><div id="split-archive-positions" class="split-scroll"></div>
-            <h3 class="split-subhead">归档成交与判断</h3><div id="split-archive-recent" class="split-scroll"></div>
-            <h3 class="split-subhead">归档逐场结算</h3><div id="split-archive-settlements" class="split-scroll"></div>
-          </details>
-        </section>
-      </section>
-
-      <section id="james-page" class="app-page is-hidden" data-page="james" aria-labelledby="nav-james" aria-hidden="true">
-        <section class="panel james-overview">
-          <div class="panel-head"><div><div class="eyebrow">公开事件市场 · 两组各 $100 模拟资金</div><h2>高概率事件</h2></div>
-            <strong id="james-status" role="status">正在读取模拟盘</strong></div>
-          <p class="james-note">严格组扫描 80¢ 至不足 $1 的事件，用历史胜率下限与含费成本比较。高价基准按 80¢ 至不足 97¢ 的首次可交易报价独立尝试。两组均持有至官方结算。</p>
-          <dl id="james-health" class="james-health"></dl>
-          <p id="james-errors" class="james-note james-warn" hidden></p>
-        </section>
-        <section class="panel"><div class="panel-head"><h2>严格组 · 当前市场的入场条件</h2><span class="subtle" id="james-window-time"></span></div>
-          <div id="james-window" class="james-observation">等待后台完成首轮判断。</div></section>
-        <section class="panel"><div class="panel-head"><h2>严格组 · 最近一次判断</h2><span id="james-counts" class="subtle"></span></div>
-          <div id="james-observation" class="james-observation">正在读取判断记录。</div></section>
-        <div id="james-accounts" class="james-accounts" aria-label="独立模拟账户"></div>
-        <section class="panel"><div class="panel-head"><h2>严格组 · 市场判断与历史依据</h2></div>
-          <p class="james-note">历史样本来自同类别、同 Yes/No 方向、同价格档和同剩余期限档的其他已结算事件。每个父事件只计一次，至少覆盖 20 个事件和 3 个 UTC 自然周，再计算单侧 95% Wilson 胜率下限。</p>
-          <div class="james-scroll" id="james-recent"><p class="james-note">正在读取判断与取价依据。</p></div></section>
-        <section class="panel"><div class="panel-head"><h2>严格组 · 当前模拟持仓</h2></div>
-          <div class="james-scroll" id="james-positions"><p class="james-note">正在读取持仓。</p></div></section>
-        <section class="panel"><div class="panel-head"><h2>严格组 · 模拟买入记录</h2></div>
-          <div class="james-scroll" id="james-fills"><p class="james-note">正在读取买入成交。</p></div></section>
-        <section class="panel"><div class="panel-head"><h2>严格组 · 官方结算与盈亏</h2></div>
-          <div class="james-scroll" id="james-settlements"><p class="james-note">正在读取结算。</p></div></section>
       </section>
 
       <section id="status-page" class="app-page is-hidden" data-page="status" aria-labelledby="nav-status" aria-hidden="true">
@@ -944,15 +850,9 @@
     <script src="/static/strategy-league.js?v=20261122-settle"></script>
     <script src="/static/forecast-observations.js?v=20261119-forward"></script>
     <script src="/static/paper-growth.js?v=20261122-settle"></script>
-    <script src="/static/tail-live.js?v=1"></script>
-    <script src="/static/tail-month.js?v=1"></script>
-    <script src="/static/tail-intraday.js?v=2"></script>
-    <script src="/static/tail-r1.js?v=5"></script>
-    <script src="/static/tsamam-copy.js?v=2"></script>
-    <script src="/static/paper-limit.js?v=1"></script>
-    <script src="/static/kelly-tab.js?v=3"></script>
-    <script src="/static/split-tab.js?v=4"></script>
-    <script src="/static/james-tab.js?v=2"></script>
-    <script src="/static/app.js?v=20261128-james"></script>
+    <script src="/static/tsamam-copy.js?v=8"></script>
+    <script src="/static/paper-limit.js?v=2"></script>
+    <script src="/static/kelly-tab.js?v=4"></script>
+    <script src="/static/app.js?v=20261203-scroll"></script>
   </body>
 </html>

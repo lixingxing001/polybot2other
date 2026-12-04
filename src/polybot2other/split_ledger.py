@@ -25,7 +25,6 @@ SIDES = ("Up", "Down")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts(arm TEXT PRIMARY KEY,cash INTEGER NOT NULL CHECK(cash>=0));
-INSERT OR IGNORE INTO accounts VALUES('split',100000000),('direction',100000000);
 CREATE TABLE IF NOT EXISTS markets(
  slug TEXT PRIMARY KEY,cond TEXT NOT NULL UNIQUE,start INTEGER NOT NULL,end INTEGER NOT NULL,
  up TEXT NOT NULL,down TEXT NOT NULL,winner TEXT);
@@ -58,6 +57,10 @@ CREATE INDEX IF NOT EXISTS held_market ON holdings(slug);
 CREATE TABLE IF NOT EXISTS copy_evidence(
  slug TEXT,key TEXT,at_ms INTEGER,observed_ms INTEGER,leader_px INTEGER,
  PRIMARY KEY(slug,key));
+CREATE TABLE IF NOT EXISTS copy_flow_quotes(
+ slug TEXT PRIMARY KEY,key TEXT NOT NULL,side TEXT NOT NULL,at_ms INTEGER NOT NULL,
+ observed_ms INTEGER NOT NULL,quoted_ms INTEGER NOT NULL,anchor INTEGER NOT NULL,
+ qty INTEGER NOT NULL,gross INTEGER NOT NULL,fee INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS results(
  slug TEXT,arm TEXT,settled_ms INTEGER,pnl INTEGER,fees INTEGER,fills INTEGER,
  PRIMARY KEY(slug,arm));
@@ -132,16 +135,67 @@ def _at(row):
     return int(row["at_ms"]) if row.get("at_ms") is not None else int(row["at"]) * 1000
 
 
+def wallet_flow(market, records, now):
+    """Net change in Up-minus-Down shares visible at one decision, never inventory inferred from a sale."""
+    totals = {side: 0 for side in SIDES}
+    seconds = {side: set() for side in SIDES}
+    transactions = {side: set() for side in SIDES}
+    latest, last_receipt, batch = -1, 0, []
+    seen = set()
+    for r in records:
+        at = _at(r)
+        observed = r.get("observed_ms", now)
+        if not (market["start"] - 300) * 1000 <= at <= observed <= now or at >= market["end"] * 1000:
+            continue
+        if not r.get("key") or r["key"] in seen or r["token"] not in (market["up"], market["down"]):
+            continue
+        seen.add(r["key"])
+        price, qty = units(r["price"]), units(r["size"])
+        if r["side"] not in ("BUY", "SELL") or not 0 < price <= SCALE or qty <= 0:
+            continue
+        buy = r["side"] == "BUY"
+        side = "Up" if (r["token"] == market["up"]) == buy else "Down"
+        last_receipt = max(last_receipt, observed)
+        totals[side] += qty
+        seconds[side].add(at // 1000)
+        transactions[side].add(r.get("tx") or r["key"])
+        if at // 1000 > latest:
+            latest, batch = at // 1000, []
+        if at // 1000 == latest:
+            batch.append((side, qty, price if buy else SCALE - price, at))
+    if not batch:
+        return None
+    side, other = ("Up", "Down") if totals["Up"] >= totals["Down"] else ("Down", "Up")
+    aligned = [r for r in batch if r[0] == side]
+    volume = sum(r[1] for r in aligned)
+    change = volume - sum(r[1] for r in batch if r[0] == other)
+    net = totals[side] - totals[other]
+    if not net or totals[side] < 2 * totals[other]:
+        reason = "两边成交相抵，同向份额未达反向的两倍"
+    elif len(seconds[side]) < 2 or len(transactions[side]) < 2:
+        reason = "等待不同秒的第二笔独立同向成交"
+    elif change <= 0:
+        reason = "最新一秒的净成交没有继续增加该方向敞口"
+    else:
+        reason = None
+    return {"key": f"flow:{latest}", "at": max(r[3] for r in batch), "observed": last_receipt,
+            "side": side, "up": totals["Up"], "down": totals["Down"], "reason": reason,
+            "anchor": sum(r[1] * r[2] for r in aligned) // volume if volume else 0,
+            "quantity": min(net, max(0, change))}
+
+
 def _queue(book):
     # Lower asks compete for lower-price trades, not for our place in the 80¢ queue.
     return sum(q for p, q in book["asks"] if p == LIMIT)
 
 
-def _buy_fills(book, budget, ceiling):
+def _buy_fills(book, budget, ceiling, quantity=None):
     fills = []
     for px, size in book["asks"]:
         if px > ceiling:
             break
+        if quantity is not None:
+            size = min(size, quantity)
         qty = min(size, affordable(budget, px, book["fee"])) // LOT * LOT
         if not qty:
             continue
@@ -150,6 +204,10 @@ def _buy_fills(book, budget, ceiling):
             break
         fills.append((qty, gross, fee))
         budget -= gross + fee
+        if quantity is not None:
+            quantity -= qty
+            if quantity < LOT:
+                break
     return fills
 
 
@@ -218,11 +276,6 @@ class SplitLedger:
             self.calibration_from = int(self.db.execute(
                 "SELECT v FROM meta WHERE k='calibration_from_start'").fetchone()[0])
 
-            # Legacy wallet intentions have no cash reserved. Expire them once; open holdings still settle.
-            for pending in self.db.execute("SELECT * FROM pending").fetchall():
-                self._log("copy", pending["slug"], self.boot, "SKIP", "旧跟单组已停止新增",
-                          side=pending["side"], key=pending["key"])
-            self.db.execute("DELETE FROM pending")
             if self.db.execute(
                 "INSERT OR IGNORE INTO meta VALUES('event_results_v1','1')"
             ).rowcount:
@@ -230,17 +283,28 @@ class SplitLedger:
                     "SELECT slug FROM markets WHERE winner IS NOT NULL"
                 ).fetchall():
                     self.db.execute(CLOSE_RESULT, (row["slug"],))
-            # A previous worker can make buys or settle markets during a rollback.
-            # Preserve previously selected signals and attach only recorded settlement times.
-            self.db.execute("""INSERT OR IGNORE INTO direction_candidates
-                SELECT l.slug,l.side,4*(l.gross+l.fee)/l.qty,l.at_ms,NULL
-                FROM log l WHERE l.arm='direction' AND l.action='BUY' AND l.qty>0
-                AND NOT EXISTS(SELECT 1 FROM direction_candidates c WHERE c.slug=l.slug)
-                ORDER BY l.id""")
-            self.db.execute("""UPDATE direction_candidates AS c SET settled_ms=e.settled_ms
-                FROM (SELECT r.slug,max(r.settled_ms) AS settled_ms FROM results r JOIN markets m USING(slug)
-                      WHERE m.winner IS NOT NULL AND r.settled_ms>=m.end*1000 GROUP BY r.slug) AS e
-                WHERE e.slug=c.slug AND c.settled_ms IS NULL AND e.settled_ms>=c.at_ms""")
+            self._configure_accounts()
+
+    def _configure_accounts(self):
+        self.db.executemany("INSERT OR IGNORE INTO accounts VALUES(?,?)",
+                            [(arm, INITIAL) for arm in ("split", "direction")])
+        # Legacy wallet intentions have no cash reserved. Expire them once; open holdings still settle.
+        for pending in self.db.execute("SELECT * FROM pending").fetchall():
+            self._log("copy", pending["slug"], self.boot, "SKIP", "旧跟单组已停止新增",
+                      side=pending["side"], key=pending["key"])
+        self.db.execute("DELETE FROM pending")
+
+        # A previous worker can make buys or settle markets during a rollback.
+        # Preserve previously selected signals and attach only recorded settlement times.
+        self.db.execute("""INSERT OR IGNORE INTO direction_candidates
+            SELECT l.slug,l.side,4*(l.gross+l.fee)/l.qty,l.at_ms,NULL
+            FROM log l WHERE l.arm='direction' AND l.action='BUY' AND l.qty>0
+            AND NOT EXISTS(SELECT 1 FROM direction_candidates c WHERE c.slug=l.slug)
+            ORDER BY l.id""")
+        self.db.execute("""UPDATE direction_candidates AS c SET settled_ms=e.settled_ms
+            FROM (SELECT r.slug,max(r.settled_ms) AS settled_ms FROM results r JOIN markets m USING(slug)
+                  WHERE m.winner IS NOT NULL AND r.settled_ms>=m.end*1000 GROUP BY r.slug) AS e
+            WHERE e.slug=c.slug AND c.settled_ms IS NULL AND e.settled_ms>=c.at_ms""")
 
     def close(self):
         self.db.close()
@@ -604,7 +668,7 @@ class SplitLedger:
         self.db.execute("INSERT OR REPLACE INTO direction_decisions VALUES(?,?,?,?)",
                         (slug, now, row["action"], json.dumps(row, allow_nan=False)))
 
-    def process(self, market, books, tape, direction, now_ms):
+    def _prepare_market(self, market, books, now_ms):
         if market["end"] != market["start"] + 300 or market["up"] == market["down"]:
             raise ValueError("需要 BTC 五分钟涨跌市场及两个不同的份额标识")
         expected = (
@@ -623,38 +687,45 @@ class SplitLedger:
         normalized = {
             side: _book(books.get(market[side.lower()]), now_ms) for side in SIDES
         }
+        self.db.execute(
+            "INSERT OR IGNORE INTO markets VALUES(?,?,?,?,?,?,NULL)",
+            (slug, *expected),
+        )
+        row = self.db.execute(
+            "SELECT cond,start,end,up,down,winner FROM markets WHERE slug=?",
+            (slug,),
+        ).fetchone()
+        if row is None or tuple(row)[:5] != expected:
+            raise ValueError("市场标识发生冲突")
+        if row["winner"] is not None:
+            return
+        self.db.execute(
+            """INSERT OR IGNORE INTO market_budgets SELECT ?,CAST(v AS INTEGER)
+                           FROM meta WHERE k='paper_limit_micros'""",
+            (slug,),
+        )
+        stake = self.db.execute(
+            "SELECT amount FROM market_budgets WHERE slug=?", (slug,)
+        ).fetchone()[0]
+        for side, book in normalized.items():
+            self.db.execute(
+                """INSERT INTO marks VALUES(?,?,?,?) ON CONFLICT(slug,side) DO UPDATE
+                    SET bid=excluded.bid,source_ms=excluded.source_ms WHERE excluded.source_ms>=marks.source_ms""",
+                (
+                    slug,
+                    side,
+                    book["bids"][0][0] if book else None,
+                    book["source"] if book else now_ms,
+                ),
+            )
+        return normalized, stake
+
+    def process(self, market, books, tape, direction, now_ms):
         with self.db:
-            self.db.execute(
-                "INSERT OR IGNORE INTO markets VALUES(?,?,?,?,?,?,NULL)",
-                (slug, *expected),
-            )
-            row = self.db.execute(
-                "SELECT cond,start,end,up,down,winner FROM markets WHERE slug=?",
-                (slug,),
-            ).fetchone()
-            if row is None or tuple(row)[:5] != expected:
-                raise ValueError("市场标识发生冲突")
-            if row["winner"] is not None:
+            prepared = self._prepare_market(market, books, now_ms)
+            if prepared is None:
                 return
-            self.db.execute(
-                """INSERT OR IGNORE INTO market_budgets SELECT ?,CAST(v AS INTEGER)
-                               FROM meta WHERE k='paper_limit_micros'""",
-                (slug,),
-            )
-            stake = self.db.execute(
-                "SELECT amount FROM market_budgets WHERE slug=?", (slug,)
-            ).fetchone()[0]
-            for side, book in normalized.items():
-                self.db.execute(
-                    """INSERT INTO marks VALUES(?,?,?,?) ON CONFLICT(slug,side) DO UPDATE
-                        SET bid=excluded.bid,source_ms=excluded.source_ms WHERE excluded.source_ms>=marks.source_ms""",
-                    (
-                        slug,
-                        side,
-                        book["bids"][0][0] if book else None,
-                        book["source"] if book else now_ms,
-                    ),
-                )
+            normalized, stake = prepared
             for missed in self.db.execute(
                 "SELECT w.* FROM waiting w JOIN markets m USING(slug) WHERE m.start*1000<=?",
                 (now_ms,),
@@ -681,13 +752,14 @@ class SplitLedger:
             if direction is not None:
                 self._direction(market, normalized, direction, now_ms, stake)
 
-    def unsettled(self):
+    def unsettled(self, *, include_candidates=True, include_flow_quotes=False):
         return [
             dict(r)
             for r in self.db.execute("""SELECT slug,cond AS 'condition',start,end,up,down
             FROM markets WHERE winner IS NULL AND (EXISTS(SELECT 1 FROM holdings h WHERE h.slug=markets.slug)
-                OR EXISTS(SELECT 1 FROM direction_candidates c WHERE c.slug=markets.slug))
-            ORDER BY end""")
+                OR (? AND EXISTS(SELECT 1 FROM direction_candidates c WHERE c.slug=markets.slug))
+                OR (? AND EXISTS(SELECT 1 FROM copy_flow_quotes q WHERE q.slug=markets.slug)))
+            ORDER BY end""", (include_candidates, include_flow_quotes))
         ]
 
     def settle(self, slug, winner, now_ms):
@@ -748,11 +820,12 @@ class SplitLedger:
         finally:
             self.db.rollback()
 
-    def _snapshot(self, now):
+    def _snapshot(self, now, *, copy_only=False):
         positions, accounts = [], []
         for h in self.db.execute("""SELECT h.*,m.winner,m.end,b.amount AS budget,k.bid,k.source_ms,o.remaining FROM holdings h
                 JOIN markets m USING(slug) JOIN market_budgets b USING(slug) LEFT JOIN marks k USING(slug,side) LEFT JOIN orders o
-                ON h.arm='split' AND o.slug=h.slug AND o.side=h.side WHERE h.qty>0"""):
+                ON h.arm='split' AND o.slug=h.slug AND o.side=h.side WHERE h.qty>0
+                AND (NOT ? OR h.arm='copy')""", (copy_only,)):
             bid = (
                 h["bid"]
                 if (
@@ -781,7 +854,7 @@ class SplitLedger:
                     else 0,
                 }
             )
-        for row in self.db.execute("SELECT * FROM accounts ORDER BY arm DESC"):
+        for row in self.db.execute("SELECT * FROM accounts WHERE NOT ? OR arm='copy' ORDER BY arm DESC", (copy_only,)):
             arm, cash = row["arm"], row["cash"] / SCALE
             held = [p for p in positions if p["arm"] == arm]
             basis = round(sum(p["basis"] for p in held), 6)
@@ -801,23 +874,28 @@ class SplitLedger:
             ).fetchone()
             decisions = self.db.execute("""SELECT count(*), count(*) FILTER (WHERE action='SKIP')
                 FROM direction_decisions""").fetchone() if arm == "direction" else None
-            policy_results = self.db.execute(
-                """SELECT count(*),coalesce(sum(pnl),0) FROM results JOIN markets USING(slug)
-                   WHERE arm=? AND start>=?""", (arm, self.risk_from),
-            ).fetchone()
-            forward = self.db.execute(
-                """SELECT count(*),coalesce(sum(pnl),0) FROM results JOIN markets USING(slug)
-                   WHERE arm=? AND start>=?""", (arm, self.calibration_from),
-            ).fetchone()
-            accounts.append(
-                {
-                    "id": arm,
+            policy = {}
+            if arm != "copy":
+                policy_results = self.db.execute(
+                    """SELECT count(*),coalesce(sum(pnl),0) FROM results JOIN markets USING(slug)
+                       WHERE arm=? AND start>=?""", (arm, self.risk_from),
+                ).fetchone()
+                forward = self.db.execute(
+                    """SELECT count(*),coalesce(sum(pnl),0) FROM results JOIN markets USING(slug)
+                       WHERE arm=? AND start>=?""", (arm, self.calibration_from),
+                ).fetchone()
+                policy = {
                     "risk_from_start": self.risk_from,
                     "risk_settled": policy_results[0],
                     "risk_pnl": policy_results[1] / SCALE,
                     "calibration_from_start": self.calibration_from,
                     "calibration_settled": forward[0],
                     "calibration_pnl": forward[1] / SCALE,
+                }
+            accounts.append(
+                {
+                    "id": arm,
+                    **policy,
                     "initial": INITIAL / SCALE,
                     "cash": cash,
                     "exposure": basis,
@@ -852,13 +930,22 @@ class SplitLedger:
             ]
         meta = dict(self.db.execute("SELECT k,v FROM meta"))
         limit = int(meta["paper_limit_micros"])
+        common = {
+            "started_ms": int(meta["started"]),
+            "settings": {"limit_usd": limit / SCALE},
+            "health": json.loads(meta.get("health", "{}")),
+            "mode": "PAPER_ONLY",
+        }
+        if copy_only:
+            return {**common, "resumed_ms": int(meta["copy_resumed_ms"]), "accounts": accounts,
+                    "positions": positions, "settlements": settlements(True),
+                    "fills": self._recent(archive=True, fills=True),
+                    "recent": self._recent(archive=True, fills=False)}
         for item in accounts:
             if item["id"] == "split":
                 item["current_split_budget"] = self._split_budget(limit, now) / SCALE
         return {
-            "started_ms": int(meta["started"]),
-            "settings": {"limit_usd": limit / SCALE},
-            "health": json.loads(meta.get("health", "{}")),
+            **common,
             "accounts": [a for a in accounts if a["id"] != "copy"],
             "positions": [p for p in positions if p["arm"] != "copy"],
             "settlements": settlements(False),
@@ -868,15 +955,18 @@ class SplitLedger:
             "recent": self._recent(),
             "direction_decisions": [json.loads(r[0]) for r in self.db.execute(
                 "SELECT data FROM direction_decisions ORDER BY at_ms DESC LIMIT 100")],
-            "mode": "PAPER_ONLY",
         }
 
-    def _recent(self, archive=False):
+    def _recent(self, archive=False, fills=None):
         recent = []
-        for r in self.db.execute("""SELECT l.*,m.start,m.end,b.amount AS budget,x.at_ms AS wallet_ms,x.observed_ms,x.leader_px
+        for r in self.db.execute("""SELECT l.*,m.start,m.end,b.amount AS budget,
+                coalesce(x.at_ms,q.at_ms) AS wallet_ms,coalesce(x.observed_ms,q.observed_ms) AS observed_ms,
+                x.leader_px,q.anchor AS flow_anchor
                 FROM log l JOIN markets m USING(slug) JOIN market_budgets b USING(slug) LEFT JOIN copy_evidence x
                 ON l.slug=x.slug AND l.key=x.key AND l.action='BUY'
-                                   WHERE (l.arm='copy')=? ORDER BY l.at_ms DESC,l.id DESC LIMIT 100""", (archive,)):
+                LEFT JOIN copy_flow_quotes q ON l.slug=q.slug AND l.key=q.key AND l.action='BUY'
+                                   WHERE (l.arm='copy')=? AND (? IS NULL OR (l.action IN ('BUY','SELL','SETTLE'))=?)
+                ORDER BY l.at_ms DESC,l.id DESC LIMIT 100""", (archive, fills, fills)):
             recent.append(
                 {
                     "slug": r["slug"],
@@ -896,11 +986,11 @@ class SplitLedger:
                     "queue": r["queue"] / SCALE if r["queue"] is not None else None,
                 }
             )
-            if r["leader_px"] is not None:
-                expected_price = (SCALE - r["leader_px"]) / SCALE
+            if r["flow_anchor"] is not None or r["leader_px"] is not None:
+                expected_price = (r["flow_anchor"] if r["flow_anchor"] is not None else SCALE-r["leader_px"]) / SCALE
                 effective_price = (r["gross"] + r["fee"]) / r["qty"]
                 recent[-1].update(
-                    leader_price=r["leader_px"] / SCALE,
+                    leader_price=r["leader_px"] / SCALE if r["leader_px"] is not None else None,
                     expected_price=expected_price,
                     effective_price=effective_price,
                     price_gap=effective_price - expected_price,
@@ -908,3 +998,117 @@ class SplitLedger:
                     observation_delay_ms=r["observed_ms"] - r["wallet_ms"],
                 )
         return recent
+
+
+class WalletFollowLedger(SplitLedger):
+    """The running split tab uses the original wallet book. Retired holdings can still settle."""
+
+    def _configure_accounts(self):
+        self.db.execute("INSERT OR IGNORE INTO accounts VALUES('copy',?)", (INITIAL,))
+        first_resume = self.db.execute("INSERT OR IGNORE INTO meta VALUES('copy_resumed_ms',?)",
+                                       (str(self.boot),)).rowcount
+        for order in self.db.execute("SELECT slug,side,remaining FROM orders WHERE remaining>0"):
+            self._log("split", order["slug"], self.boot, "CANCEL", "拆分挂卖组停用，撤回剩余模拟卖单",
+                      side=order["side"], qty=order["remaining"])
+        self.db.execute("DELETE FROM orders")
+        self.db.execute("DELETE FROM recovery_quotes")
+        self.db.execute("DELETE FROM waiting")
+        new_rule = self.db.execute("INSERT OR IGNORE INTO meta VALUES('copy_flow_since_ms',?)",
+                                   (str(self.boot),)).rowcount
+        if not (first_resume or new_rule):
+            return
+        for row in self.db.execute("SELECT * FROM pending"):
+            self._log("copy", row["slug"], self.boot, "SKIP", "旧版单笔卖出信号到期，等待净方向确认",
+                      side=row["side"], key=row["key"])
+        self.db.execute("DELETE FROM pending")
+
+    def process(self, market, books, leader, now_ms):
+        with self.db:
+            expired = self.db.execute(
+                """SELECT p.* FROM pending p JOIN markets m USING(slug)
+                   WHERE m.end*1000<=? OR p.at_ms<?""", (now_ms, now_ms - TRADE_MAX_AGE_MS)
+            ).fetchall()
+            for row in expired:
+                self._log("copy", row["slug"], now_ms, "SKIP", "跟单信号已过期",
+                          side=row["side"], key=row["key"])
+                self.db.execute("DELETE FROM pending WHERE slug=? AND key=?", (row["slug"], row["key"]))
+            prepared = self._prepare_market(market, books, now_ms)
+            if prepared is not None:
+                normalized, stake = prepared
+                if leader is not None:
+                    self._copy(market, normalized, leader, now_ms, stake)
+
+    def unsettled(self):
+        return super().unsettled(include_candidates=False, include_flow_quotes=True)
+
+    def _snapshot(self, now):
+        data = super()._snapshot(now, copy_only=True)
+        checks = self.db.execute("""SELECT count(*),count(m.winner),
+            coalesce(sum(CASE m.winner WHEN q.side THEN q.qty WHEN 'Void' THEN q.qty/2
+              ELSE 0 END - q.gross - q.fee) FILTER (WHERE m.winner IS NOT NULL),0)
+            FROM copy_flow_quotes q JOIN markets m USING(slug)""").fetchone()
+        data["net_flow"] = {"since_ms": int(self.db.execute(
+            "SELECT v FROM meta WHERE k='copy_flow_since_ms'").fetchone()[0]),
+            "quotes": checks[0], "settled": checks[1], "quote_pnl": checks[2] / SCALE}
+        return data
+
+    def _copy(self, market, books, leader, now, stake):
+        slug = market["slug"]
+        if (self.db.execute("SELECT 1 FROM holdings WHERE arm='copy' AND slug=?", (slug,)).fetchone()
+                or self.db.execute("SELECT 1 FROM copy_flow_quotes WHERE slug=?", (slug,)).fetchone()):
+            return
+        flow = wallet_flow(market, leader, now)
+        signal = self.db.execute("SELECT * FROM pending WHERE slug=?", (slug,)).fetchone()
+        if signal and (not flow or flow["reason"] or flow["key"] != signal["key"] or flow["side"] != signal["side"]):
+            self._log("copy", slug, now, "SKIP", "钱包的最新净成交已改变，旧信号失效",
+                      side=signal["side"], key=signal["key"])
+            self.db.execute("DELETE FROM pending WHERE slug=?", (slug,))
+            signal = None
+        if not flow or now - flow["at"] > TRADE_MAX_AGE_MS:
+            return
+        key, side = flow["key"], flow["side"]
+        if signal is None:
+            if flow["at"] <= self.boot or self._seen(slug, "flow", key):
+                return
+            volumes = f"偏涨 {flow['up'] / SCALE:g} 份、偏跌 {flow['down'] / SCALE:g} 份"
+            if flow["reason"]:
+                self._log("copy", slug, now, "SKIP", f"{flow['reason']}（{volumes}）", key=key, side=side)
+                return
+            self.db.execute("INSERT INTO pending VALUES(?,?,?,?,?,?,?)",
+                            (slug, key, side, flow["anchor"], flow["quantity"], flow["at"], flow["observed"]))
+            self._log("copy", slug, flow["observed"], "SIGNAL", f"不同秒同向成交已确认（{volumes}）",
+                      side=side, key=key, px=flow["anchor"])
+            signal = self.db.execute("SELECT * FROM pending WHERE slug=?", (slug,)).fetchone()
+        # Late prints can tighten a pending intent, never increase its size or ceiling.
+        anchor, quantity = min(signal["px"], flow["anchor"]), min(signal["qty"], flow["quantity"])
+        if (anchor, quantity) != (signal["px"], signal["qty"]):
+            self.db.execute("UPDATE pending SET px=?,qty=?,seen_ms=? WHERE slug=? AND key=?",
+                            (anchor, quantity, flow["observed"], slug, key))
+        seen = flow["observed"] if (anchor, quantity) != (signal["px"], signal["qty"]) else signal["seen_ms"]
+        book = books[side]
+        if book is None or book["received"] < seen or book["source"] < flow["at"]:
+            return
+        ceiling = min(SCALE, anchor + 10_000)
+        fills = _buy_fills(book, stake, ceiling, quantity=quantity)
+        qty, gross, fee = (sum(row[i] for row in fills) for i in range(3))
+        self.db.execute("DELETE FROM pending WHERE slug=?", (slug,))
+        if qty < book["minimum"] or gross < SCALE:
+            self._log("copy", slug, now, "SKIP", "确认后的盘口限价内份额或金额不足最低委托要求",
+                      side=side, key=key)
+            return
+        # One observable quote per market, even if the preserved account cannot afford it.
+        # This counterfactual never credits the wallet or creates a holding.
+        self.db.execute("INSERT INTO copy_flow_quotes VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (slug, key, side, flow["at"], seen, now, anchor, qty, gross, fee))
+        cash = self._cash("copy")
+        if gross + fee > cash:
+            fills = _buy_fills(book, cash, ceiling, quantity=quantity)
+            qty, gross, fee = (sum(row[i] for row in fills) for i in range(3))
+            if qty < book["minimum"] or gross < SCALE:
+                self._log("copy", slug, now, "SKIP", "账户可用现金不足最低委托金额，已记录可成交报价",
+                          side=side, key=key)
+                return
+        self._money("copy", -gross-fee)
+        self.db.execute("INSERT INTO holdings VALUES('copy',?,?,?,?)", (slug, side, qty, gross+fee))
+        self._log("copy", slug, now, "BUY", "按钱包净方向和可见限价内深度买入，持有至官方结算",
+                  side=side, px=gross*SCALE//qty, qty=qty, gross=gross, fee=fee, key=key)

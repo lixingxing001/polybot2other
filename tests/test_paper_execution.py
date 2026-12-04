@@ -285,6 +285,8 @@ class PaperExecutionWiringTests(unittest.TestCase):
             references=SimpleNamespace(points=lambda *a:[],snapshot=lambda *a:{},completed_openings=lambda *a:[])
             exchange=SimpleNamespace(market_info=Mock(side_effect=AssertionError('no metadata needed')),
                 rest_book=Mock(side_effect=AssertionError('no book needed')),
+                paper_market_info=Mock(side_effect=AssertionError('no paper metadata needed')),
+                paper_rest_book=Mock(side_effect=AssertionError('no paper book needed')),
                 prepare=Mock(side_effect=AssertionError('must never sign')),
                 submit=Mock(side_effect=AssertionError('must never submit')))
             manager=SimpleNamespace(store=live,exchange=exchange,market_input_snapshot=lambda:unavailable,
@@ -296,6 +298,12 @@ class PaperExecutionWiringTests(unittest.TestCase):
                 engines=bot.paper_execution_service.engines
                 self.assertEqual(set(engines),{'MAIN','MAIN_OPTIMIZED','MAIN_ADAPTIVE'})
                 for engine in engines.values():
+                    if engine.strategy_id == 'MAIN':
+                        self.assertIs(engine.info_reader,exchange.paper_market_info)
+                        self.assertIs(engine.market_book_reader,exchange.paper_rest_book)
+                    else:
+                        self.assertIs(engine.info_reader,exchange.market_info)
+                        self.assertIsNone(engine.market_book_reader)
                     self.assertIs(engine.bot.paper_execution,engine)
                     engine.decide();engine.poll()
                     self.assertEqual(engine.snapshot()['strategy_id'],engine.strategy_id)

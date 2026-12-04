@@ -108,7 +108,7 @@ class Observer:
             db.execute("""INSERT OR IGNORE INTO observer_budgets SELECT round_id,coalesce(
                 cast(round(json_extract(terms,'$.amount')*1000000) AS INTEGER),?) FROM observations""",
                 (LEGACY_STAKE*MICRO,))
-        self.control = PriceControl(db, clock())
+        self.control = PriceControl(db, source, clock())
         self.start = run["start_at"]
         self.source_read_at = None
 
@@ -131,7 +131,7 @@ class Observer:
     def capture(self):
         cursor = self.db.execute("SELECT cursor FROM run").fetchone()[0]
         rows = self.source.execute("""
-            SELECT rowid AS seq,round_id,decision_at,ends_at,side,snapshot_id,signal_family,provenance_json
+            SELECT rowid AS seq,round_id,decision_at,ends_at,side,snapshot_id,signal_family,provenance_json,quote_cost
             FROM kelly_probability_observations WHERE rowid>? ORDER BY rowid LIMIT 128
         """, (cursor,)).fetchall()
         self.source_read_at = self.clock()

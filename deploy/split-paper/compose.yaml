@@ -1,13 +1,14 @@
 name: edgepulse-split-paper
 services:
   split-paper:
+    profiles: ["retired"]
     container_name: edgepulse-split-paper
     image: ${SPLIT_IMAGE:-edgepulse:split-paper-v1}
     build:
       context: ../..
       dockerfile: deploy/split-paper/Dockerfile
     init: true
-    restart: unless-stopped
+    restart: "no"
     read_only: true
     user: "10001:10001"
     cap_drop: [ALL]
@@ -27,13 +28,8 @@ services:
         source: ${SPLIT_STATUS_DIR:-/opt/edgepulse/data/split-paper-public}
         target: /public
         bind: {create_host_path: false}
-      - type: bind
-        source: ${SPLIT_MARKET_SOURCE:-/opt/edgepulse/first-strong-paper/projected-market}
-        target: /market-source
-        read_only: true
-        bind: {create_host_path: false}
     healthcheck:
-      test: ["CMD", "python", "-c", "import json,time; d=json.load(open('/public/status.json')); assert d['strategy_id']=='ARCSINE_SPLIT_PAPER_V2' and d['mode']=='PAPER_ONLY' and 0<=time.time()-d['as_of']<=30"]
+      test: ["CMD", "python", "-c", "import json,time; d=json.load(open('/public/status.json')); assert d['strategy_id']=='ARCSINE_SPLIT_COPY_PAPER_V3' and [a['id'] for a in d['accounts']]==['copy'] and d['mode']=='PAPER_ONLY' and 0<=time.time()-d['as_of']<=30"]
       start_period: 30s
       interval: 15s
       timeout: 4s

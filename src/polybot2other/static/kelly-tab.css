@@ -62,3 +62,14 @@ pre { max-height: 440px; overflow: auto; margin: 0; white-space: pre-wrap; overf
 .observer tbody td:first-child, .observer tbody td:nth-child(3) { text-align: left; }
 .observer .table-scroll[hidden] { display: none; }
 @media (max-width: 700px) { .observer-metrics { grid-template-columns: repeat(3,minmax(0,1fr)); } }
+
+[data-page-hidden] { display: none !important; }
+.ledger-pager {
+  display: flex; justify-content: center; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 10px 12px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.ledger-pager button {
+  min-height: 32px; padding: 4px 12px; color: var(--text); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; font: inherit; cursor: pointer;
+}
+.ledger-pager button:disabled { opacity: .45; cursor: default; }

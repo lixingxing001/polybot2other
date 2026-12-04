@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import time
@@ -211,6 +212,40 @@ class OptimizedTests(unittest.TestCase):
         ):
             with self.subTest(label), patch.object(client, "_get_event_by_slug", return_value=response):
                 self.assertIsNone(client.get_resolution(slug))
+
+    def test_resolved_paper_positions_settle_once_without_price_metadata(self):
+        market = replace(self.market, condition_id="0xab")
+        self.store.upsert_round(market)
+        for side in ("Up", "Down"):
+            signal = Signal("BTC", side, .8, .5, 10, "two old positions")
+            self.store.place_trade(SimpleNamespace(market=market, signal=signal, stake_dollars=5))
+        bot = PaperTradingBot(self.settings, self.store)
+        client = StrictTwapMarketClient(self.settings, self.bot.references)
+        bot.bind_market_inputs(lambda: None, self.bot.references, client)
+        raw = {"slug": market.round_id, "closed": True, "umaResolutionStatus": "resolved",
+               "conditionId": "0xab", "clobTokenIds": '["down","up"]',
+               "outcomes": '["Down","Up"]', "outcomePrices": '["0","1"]'}
+        event = {"slug": market.round_id, "resolutionSource": "https://data.chain.link/streams/btc-usd-twap-60s-streams",
+                 "markets": [raw]}
+        position = self.store.open_trades()[0]
+        for change in ({"umaResolutionStatus": "proposed"}, {"conditionId": "other"},
+                       {"clobTokenIds": '["up","down"]'}, {"outcomePrices": '["0.0001","0.9999"]'}):
+            with self.subTest(change), patch.object(client, "_get_event_by_slug", return_value={**event, "markets": [{**raw, **change}]}):
+                self.assertIsNone(client.get_paper_position_resolution(position))
+        with patch.object(client, "_get_event_by_slug", return_value=event), patch.object(bot, "_broadcast_official_resolution") as broadcast:
+            self.assertIsNone(client.get_resolution(market.round_id))
+            cash = self.store.account()["cash_balance"]
+            win_shares = next(row["shares"] for row in self.store.open_trades() if row["side"] == "Up")
+            for _ in range(2):
+                bot._settle_due(market.ends_at + 200)
+            broadcast.assert_not_called()
+        self.assertEqual(self.store.open_trade_count("BTC"), 0)
+        self.assertAlmostEqual(self.store.account()["cash_balance"], cash + win_shares)
+        for row in self.store.recent_trades():
+            self.assertEqual(row["settlement_source"], "polymarket_official")
+            self.assertEqual(row["payout"], win_shares if row["side"] == "Up" else 0)
+            self.assertEqual(row["target_price"], market.target_price)
+            self.assertIsNone(row["final_price"])
 
     def test_existing_ledger_and_adaptive_remain_separate(self):
         base=TradeStore(self.root/"main.sqlite3",100)

@@ -1,7 +1,4 @@
-import json
-import time
 from http import HTTPStatus
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -9,32 +6,16 @@ import pytest
 from polybot2other.web import Handler
 
 
-@pytest.mark.parametrize("head", [False, True])
-@pytest.mark.parametrize(("route", "folder", "strategy", "arms"), [
-    ("/api/split-r1", "split-paper-public", "ARCSINE_SPLIT_PAPER_V2", ["direction", "split"]),
-    ("/api/james-paper", "event-value-public", "EVENT_VALUE_PAPER_V2", ["event"]),
+@pytest.mark.parametrize("method", ["do_HEAD", "do_GET", "do_POST"])
+@pytest.mark.parametrize("route", [
+    "/api/split-r1", "/api/split-r1/settings", "/api/twap-r1", "/api/twap-r2", "/api/twap-r2/settings",
+    "/api/james-paper", "/api/tail-r1", "/api/tail-r1/quotes", "/api/tail-r1/monthly",
+    "/api/tail-r1/intraday", "/api/tail-r1/intraday/decision?cut=300", "/api/tail-r1/intraday/quotes",
+    "/api/tail-r1/live", "/api/tail-r1/live/settings",
 ])
-def test_paper_route_only_reads_identified_snapshot(tmp_path, head, route, folder, strategy, arms):
-    h = object.__new__(Handler)
-    h.server = SimpleNamespace(bot=SimpleNamespace(settings=SimpleNamespace(db_path=tmp_path / "main.sqlite")))
-    h.path = route
-    h._send_json = Mock()
-    h._send_error_json = Mock()
-    send = h.do_HEAD if head else h.do_GET
-    dest = tmp_path / folder / "status.json"
-    dest.parent.mkdir()
-    data = {"mode": "PAPER_ONLY", "strategy_id": strategy,
-            "accounts": [{"id": key} for key in arms], "health": {}, "as_of": time.time()}
-    for invalid in (None, b"{}", json.dumps(dict(data, mode="LIVE")).encode(),
-                    json.dumps(dict(data, strategy_id="different-wallet")).encode(),
-                    json.dumps(dict(data, accounts=[{"id": "split"}])).encode(), b"x" * 524289):
-        if invalid is not None:
-            dest.write_bytes(invalid)
-        send()
-        assert h._send_error_json.call_args.args[0] == HTTPStatus.SERVICE_UNAVAILABLE
-        assert h._send_error_json.call_args.args[-1] is not head
-        h._send_json.assert_not_called()
-    for snapshot, stale in ((data, False), (dict(data, as_of=time.time() - 90), True)):
-        dest.write_text(json.dumps(snapshot))
-        send()
-        h._send_json.assert_called_with(dict(snapshot, stale=stale), not head)
+def test_retired_strategy_routes_have_no_read_or_write_entry(method, route):
+    handler = object.__new__(Handler)
+    handler.path = route
+    handler.send_error = Mock()
+    getattr(handler, method)()
+    handler.send_error.assert_called_once_with(HTTPStatus.NOT_FOUND, "Not Found")

@@ -1,13 +1,14 @@
 name: edgepulse-james-paper
 services:
   james-paper:
+    profiles: ["retired"]
     container_name: edgepulse-james-paper
     image: ${JAMES_IMAGE:-edgepulse:event-value-v2}
     build:
       context: ../..
       dockerfile: deploy/james-paper/Dockerfile
     init: true
-    restart: unless-stopped
+    restart: "no"
     read_only: true
     user: "10001:10001"
     cap_drop: [ALL]

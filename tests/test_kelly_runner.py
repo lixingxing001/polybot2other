@@ -420,3 +420,127 @@ def test_budget_bridge_only_accepts_exact_deployed_sources_and_seals_runtime(cas
     with pytest.raises(ValueError,match="Frozen"):
         policy.verify_upgrade(case.tmp,saved,wrong)
     assert seal.read_bytes()==original
+
+
+def arm_expensive_quote(case):
+    bot = case.build(ready=True, conservative=.5)
+    original = bot.model._prediction
+    bot.model._prediction = lambda *args, **kw: {**original(*args, **kw), "estimator": "bucket"}
+    case.clock.now = case.base+17
+    bot._drive_once()
+    assert bot.watches.snapshot()["waiting"] == 1
+    assert all(e.store.paper_order_count() == 0 for e in bot.engines.values())
+    return bot
+
+
+def replace_watch_book(instance, *, spot=100.1, ask=.39, size=1000, stale=False):
+    original = instance.feed.capture
+    def capture():
+        frame = original()
+        for side, book in frame.quotes.items():
+            if side == "Up":
+                book.update(best_bid=ask-.01, best_ask=ask, asks=[{"price": ask, "size": size}],
+                            bids=[{"price": ask-.01, "size": 1000.}])
+                if stale:
+                    book["received_ms"] -= 5000
+        frame.reference["latest"][SPOT]["price"] = spot
+        return frame
+    instance.feed.capture = capture
+
+
+def test_watched_pullback_survives_restart_fills_once_and_keeps_original_training_row(case):
+    bot = arm_expensive_quote(case)
+    origin = bot.model.get(case.round_id)
+    bot.close()
+    bot = case.build(ready=True)
+    replace_watch_book(bot, size=9.)
+    case.clock.now += 10
+    bot._drive_once()
+    bot._drive_once()
+    assert bot.watches.snapshot()["triggered"] == 1
+    for engine in bot.engines.values():
+        order, = engine.pending()
+        assert order["amount"] <= .39*9
+        assert order["r1_decision"]["opportunity"]["origin_decision_at"] == origin["decision_at"]
+    assert bot.model.get(case.round_id) == origin
+    case.clock.now += 1.2
+    bot._poll_once()
+    case.clock.now += 14
+    bot._poll_once()
+    assert all(e.store.open_trade_count() == 1 for e in bot.engines.values())
+
+
+@pytest.mark.parametrize("reason, advance, spot", [
+    ("REVERSED", 4, 99.9), ("REVERSED", 4, 99.99), ("REVERSED", 4, 100.0), ("EXPIRED", 61, 100.1)
+])
+def test_pullback_cancellation_is_terminal_and_creates_no_order(case, reason, advance, spot):
+    bot = arm_expensive_quote(case)
+    replace_watch_book(bot, spot=spot)
+    case.clock.now += advance
+    bot._drive_once()
+    assert bot.watches.snapshot()["latest"]["status"] == reason
+    bot._drive_once()
+    assert all(e.store.paper_order_count() == 0 for e in bot.engines.values())
+    assert bot.watches.terminal_skips() == {case.round_id}
+
+
+def test_watch_waits_for_fresh_quotes_and_never_uses_reduced_settings_as_larger_order(case):
+    bot = arm_expensive_quote(case)
+    capture = bot.feed.capture
+    replace_watch_book(bot, stale=True)
+    case.clock.now += 3
+    bot._drive_once()
+    assert bot.watches.snapshot()["waiting"] == 1
+    bot.feed.capture = capture
+    replace_watch_book(bot)
+    bot.limit_file.write_text('{"limit_usd": 3}')
+    case.clock.now += 3
+    bot._drive_once()
+    assert all(e.pending()[0]["amount"] <= 3 for e in bot.engines.values())
+
+
+def test_early_frame_leaves_round_open_for_valid_candidate(case):
+    bot = case.build()
+    case.clock.now = case.base+14.9
+    bot._drive_once()
+    assert not bot.model.get(case.round_id)
+    case.clock.now += .3
+    bot._drive_once()
+    assert bot.model.get(case.round_id)
+
+
+def test_new_order_requests_a_fresh_receipt_within_original_deadline(case):
+    bot = case.build(ready=True)
+    case.clock.now = case.base+17
+    bot._drive_once()
+    bot.feed.request_arrival_book = Mock()
+    bot.feed.lag = 4
+    case.clock.now += 1.1
+    bot._poll_once()
+    assert bot.feed.request_arrival_book.call_count == 3
+    assert all(e.pending()[0]["phase"] == "IN_FLIGHT" for e in bot.engines.values())
+    bot.feed.lag = .025
+    case.clock.now += .3
+    bot._poll_once()
+    assert all(e.pending()[0]["phase"] == "CONFIRMING" for e in bot.engines.values())
+
+
+def test_paper_v2_public_book_preserves_wire_age_empty_side_and_token_identity(case):
+    obj = object.__new__(runner.KellyPublicExchange)
+    obj._reader = Mock()
+    obj._reader.settings.clob_url = "https://example.test"
+    raw = {"version":"v2", "market":"condition", "asset_id":"abc", "timestamp":str(case.clock.now*1000-1500),
+           "tick_size":"0.01","min_order_size":"5", "bids":[],
+           "asks":[{"price":".44","size":"5"},{"price":".40","size":"10"}]}
+    obj._reader.http.get.return_value.json.return_value = raw
+    book = obj.observation_book("abc")
+    assert book["best_bid"] is None and book["best_ask"] == .40 and book["received_ms"]-book["source_ms"] == 1500
+    with pytest.raises(ValueError):
+        obj.rest_book("abc")
+    raw["bids"] = [{"price":".39","size":"5"}]
+    assert obj.rest_book("abc")["best_bid"] == .39
+    for wrong in ({"version":"future"}, {"asset_id":"wrong"}, {"timestamp":str(case.clock.now*1000-4000)},
+                  {"bids":[{"price":".45","size":"8"}]}):
+        obj._reader.http.get.return_value.json.return_value = {**raw, **wrong}
+        with pytest.raises(ValueError):
+            obj.rest_book("abc")

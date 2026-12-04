@@ -89,7 +89,7 @@ docker compose logs --tail=100 dashboard
 
 ```bash
 ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
-  -L 127.0.0.1:18791:127.0.0.1:8791 root@154.36.164.138
+  -L 127.0.0.1:18791:127.0.0.1:8791 root@154.36.164.194
 ```
 
 服务器上的 KELLY-R1 模拟盘复用这条隧道。打开主面板顶部的「凯利策略」即可查看采样进度、三个模拟账户和执行记录。[直接打开凯利策略](http://127.0.0.1:18791/#kelly)

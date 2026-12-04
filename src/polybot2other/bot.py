@@ -2649,9 +2649,10 @@ class PaperTradingBot:
 
     def _settle_due(self, now: float) -> None:
         open_trades = self.store.open_trades()
-        due_slugs = sorted({row["round_id"] for row in open_trades if row["symbol"] == "BTC" and row["ends_at"] <= now})
-        for slug in due_slugs:
-            resolution = self.polymarket.get_resolution(slug)
+        due = {row["round_id"]: row for row in open_trades if row["symbol"] == "BTC" and row["ends_at"] <= now}
+        position_resolver = getattr(self.polymarket, "get_paper_position_resolution", None)
+        for slug in sorted(due):
+            resolution = position_resolver(due[slug]) if position_resolver else self.polymarket.get_resolution(slug)
             if resolution and resolution.get("outcome") in {"Up", "Down"}:
                 final_price = _maybe_float(resolution.get("final_price"))
                 target_price = _maybe_float(resolution.get("target_price"))
@@ -2663,7 +2664,10 @@ class PaperTradingBot:
                     target_price=target_price,
                     settlement_source=SETTLEMENT_SOURCE_POLYMARKET,
                 )
-                self._broadcast_official_resolution(slug, str(resolution["outcome"]), now, final_price, target_price)
+                # The outcome-only path verifies the tokens of this Paper position.
+                # Other accounts continue to resolve with their existing rules.
+                if position_resolver is None or target_price is not None:
+                    self._broadcast_official_resolution(slug, str(resolution["outcome"]), now, final_price, target_price)
                 self._finalize_aggressive_edge_loss_replay(slug, str(resolution["outcome"]), now, final_price, target_price)
                 if final_price is None:
                     with self._lock:

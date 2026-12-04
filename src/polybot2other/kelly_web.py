@@ -131,7 +131,8 @@ def fragment(data):
         quote_cost = sizing.get("effective_cost")
         cards.append(f'''<article class="account-card"><div class="account-head"><span class="mini-label">独立模拟账户</span><h3>{_text(label)}</h3></div>
           <div class="balance"><span>已实现净盈亏</span><strong>{_signed_money(account.get('realized_pnl'))}</strong></div>
-          <dl><div><dt>初始资金</dt><dd>{_money(account.get('initial_balance'))}</dd></div><div><dt>可用现金</dt><dd>{_money(account.get('cash_balance'))}</dd></div>
+          <dl><div><dt>前向模拟成交</dt><dd>{_fmt(account.get('trade_count'), 0)} 笔</dd></div>
+          <div><dt>初始资金</dt><dd>{_money(account.get('initial_balance'))}</dd></div><div><dt>可用现金</dt><dd>{_money(account.get('cash_balance'))}</dd></div>
           <div><dt>未结算成本</dt><dd>{_money(account.get('open_cost'))}</dd></div><div><dt>本次计划预算</dt><dd>{_money(sizing.get('amount', sizing.get('target_budget')))}</dd></div>
           <div><dt>本次使用仓位比例</dt><dd>{_percent(sizing.get('used_fraction'))}</dd></div>
           <div><dt>保守定仓成本 / 份</dt><dd>{'$' + _fmt(sizing_cost, 4) if _number(sizing_cost) else '—'}</dd></div>
@@ -183,7 +184,21 @@ def fragment(data):
       {('<ul class="issues">'+issues+'</ul>') if issues else '<p class="muted">当前未报告程序错误；采样、概率等待与实际执行状态见诊断。</p>'}
       <details><summary>展开只读诊断</summary><pre>{_text(json.dumps(details, ensure_ascii=False, indent=2, allow_nan=False))}</pre></details>
     </section>'''
-    return intro + accounts_html + probability + common + table + diagnostics
+    watch = _dict(data.get("entry_watch"))
+    entry = ""
+    if watch:
+        latest = _dict(watch.get("latest"))
+        states = {"WAITING": "等卖价回落", "TRIGGERED": "正在分配到模拟账户",
+                  "EVALUATED": "已交给模拟账户判断", "REVERSED": "BTC 反向，已取消", "EXPIRED": "已到期"}
+        last = (f'<p class="caption">最近一场 {_text(latest.get("round_id"))} · {_text(latest.get("side"))}'
+                f' · 最高卖价 {_fmt(latest["limit"]*100 if _number(latest.get("limit")) else None, 1)}¢'
+                f' · {_text(states.get(latest.get("status"), "—"))}</p>') if latest else ""
+        entry = f'''<section class="panel"><div class="section-title"><h2>等价开仓 · 前向模拟</h2></div>
+          <p>首报过贵时最多等 60 秒。首次出现含费优势至少 2 个百分点的可买盘口时，BTC 现价和 TWAP 都须在开盘基准的原方向。此时现价已经转向或回到基准，就取消本场跟进。</p>
+          <div class="probability-grid">{_metric("累计等价场次", _fmt(watch.get("watched"), 0))}
+          {_metric("正在等价", _fmt(watch.get("waiting"), 0))}{_metric("达到买价场次", _fmt(watch.get("triggered"), 0))}
+          {_metric("到期 / 反向取消", _fmt(watch.get("expired"), 0) + " / " + _fmt(watch.get("reversed"), 0))}</div>{last}</section>'''
+    return intro + entry + accounts_html + probability + common + table + diagnostics
 
 
 STYLE = """

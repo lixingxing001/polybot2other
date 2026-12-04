@@ -50,7 +50,7 @@ def case(tmp_path):
             CREATE TABLE kelly_probability_identity(id INTEGER PRIMARY KEY,identity TEXT);
             CREATE TABLE kelly_probability_observations(round_id TEXT PRIMARY KEY,decision_at REAL,
                 ends_at REAL,side TEXT,snapshot_id TEXT,signal_family TEXT,provenance_json TEXT,
-                outcome TEXT,label_observed_at REAL,label_source TEXT);
+                outcome TEXT,label_observed_at REAL,label_source TEXT,quote_cost REAL,raw_score REAL,recorded_at REAL);
         """)
         writer.execute("INSERT INTO kelly_probability_identity VALUES(1,?)", (IDENTITY,))
         writer.commit()
@@ -67,8 +67,8 @@ def add(writer, round_id="r1", at=START, config_id="source-v1", side="Up"):
     record = {"config_id": config_id, "signal": {"side": side, "entry_price": .61, "confidence": .82},
               "market": market, "fee_rate": .06, "fee_exponent": 1.}
     with writer:
-        writer.execute("INSERT INTO kelly_probability_observations VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL)",
-                       (round_id, at, market["ends_at"], side, "snapshot-"+round_id, "MAIN", encode(record)))
+        writer.execute("INSERT INTO kelly_probability_observations VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL,?,?,?)",
+                       (round_id, at, market["ends_at"], side, "snapshot-"+round_id, "MAIN", encode(record),.62,.82,at))
 
 
 @pytest.mark.parametrize("won,partial", [(True,False),(False,False),(True,True)])
@@ -424,27 +424,25 @@ def test_upgrade_legacy_seen_and_pending_keep_five_dollar_budget(case):
     assert resumed.summary()["reserved"] == 10
 
 
-def seed_price_control_history(observer, n=112):
+def seed_price_control_history(writer, n=112):
     for i in range(n):
         decision = START - (n-i)*3600
         outcome = "Up" if i % 4 else "Down"
-        observer.db.execute("""INSERT INTO observations
-            (round_id,decision_at,ends_at,side,snapshot_id,raw,state,quantity,cost,fees,outcome,settled,payout)
-            VALUES (?,?,?,'Up','s',?,'SETTLED',1000000,700000,10000,?,?,?)""",
-            (f"prior-{i}", decision, decision + 200, encode({"signal":{"confidence":.85}}),
-             outcome, decision + 215, 1000000 if outcome == "Up" else 0))
-    observer.db.commit()
+        writer.execute("""INSERT INTO kelly_probability_observations
+            VALUES(?,?,?,'Up','s','MAIN','{}',?,?,'Gamma:outcomePrices',.62,.85,?)""",
+            (f"prior-{i}",decision,decision+200,outcome,decision+215,decision))
+    writer.commit()
 
 
 def test_calibrated_limit_cutoff_replay_and_accounting(case):
     from polybot2other.kelly_price_control import evaluate
     ob, writer, clock, ex = case
-    seed_price_control_history(ob)
+    seed_price_control_history(writer)
     samples = ob.control.samples(START)
-    before = evaluate(samples, START, .82)
+    before = evaluate(samples, START, .82, .62)
     # A past decision whose label arrives at, or after, this decision cannot change its forecast.
-    augmented = list(samples) + [(START-400, START, .85, False), (START-100, START+200, .85, False)]
-    assert evaluate(augmented, START, .82) == before
+    augmented = list(samples) + [(START-400, START, .62,.85, False), (START-100, START+200, .62,.85, False)]
+    assert evaluate(augmented, START, .82, .62) == before
     assert before["ready"] and before["n"] == 112 and before["validation_n"] == 52
     assert before["brier"] < before["raw_brier"] and before["lower"] < before["p"] < .82
     assert ob.control.snapshot()["summary"]["signals"] == 0
@@ -479,7 +477,7 @@ def test_calibrated_limit_cutoff_replay_and_accounting(case):
 @pytest.mark.parametrize("price,expected", [(.73,"SKIP"),(.54,"UNFILLED")])
 def test_calibrated_control_stricter_than_baseline(case, price, expected):
     ob, writer, clock, ex = case
-    seed_price_control_history(ob)
+    seed_price_control_history(writer)
     add(writer)
     ex.ask = price
     ob.step()
@@ -497,7 +495,7 @@ def test_calibrated_control_insufficient_and_lost_arrival(case):
     ob.step()
     assert ob.control.snapshot()["recent"][0]["state"] == "SKIP"
     assert ob.control.snapshot()["calibration"]["n"] == 0
-    seed_price_control_history(ob)
+    seed_price_control_history(writer)
     clock[0] += 4
     ex.ask = .54
     add(writer, "r2", clock[0])

@@ -112,6 +112,12 @@ class StrictTwapMarketClient(PolymarketClient):
         return replace(market, target_price=target)
 
     def get_resolution(self, slug):
+        return self._resolution(slug, None)
+
+    def get_paper_position_resolution(self, position):
+        return self._resolution(position["round_id"], position)
+
+    def _resolution(self, slug, position):
         event = self._get_event_by_slug(slug)
         if not event or event.get("slug") != slug or not self.twap_contract(event):
             return None
@@ -122,11 +128,27 @@ class StrictTwapMarketClient(PolymarketClient):
         prices = _jsonish_list(raw.get("outcomePrices"))
         if len(outcomes) != len(prices):
             return None
-        winners = [side for side,p in zip(outcomes,prices) if float(p) >= .999]
+        try:
+            prices = [float(p) for p in prices]
+        except (ValueError, TypeError, OverflowError):
+            return None
+        winners = [side for side, price in zip(outcomes, prices) if price >= .999]
         metadata = event.get("eventMetadata") or {}
         target = positive_price(metadata.get("priceToBeat"))
-        if len(winners)!=1 or winners[0] not in ("Up","Down") or target is None:
+        if len(winners)!=1 or winners[0] not in ("Up","Down"):
             return None
+        if target is None:
+            # Gamma can omit BTC price metadata after paying out. An existing
+            # Paper position can be valued from its exact resolved outcome tokens.
+            if (position is None or raw.get("umaResolutionStatus") != "resolved"
+                    or sorted(prices) != [0.0, 1.0] or set(outcomes) != {"Up", "Down"}
+                    or not position.get("condition_id")
+                    or str(raw.get("conditionId") or "").lower() != position["condition_id"].lower()):
+                return None
+            tokens = _jsonish_list(raw.get("clobTokenIds"))
+            if (len(tokens) != 2 or not all(tokens) or tokens[0] == tokens[1]
+                    or dict(zip(outcomes, tokens)) != {"Up": position.get("up_token"), "Down": position.get("down_token")}):
+                return None
         return {
             "market_slug": raw["slug"],
             "price_source": "Gamma:outcomePrices",

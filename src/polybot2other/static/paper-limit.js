@@ -2,6 +2,7 @@
   const definitions = {
     split: {endpoint: "/api/split-r1/settings", currentLabel: "新市场当前使用 ", savedHint: "，从下一个首次观察的市场起生效。"},
     kelly: {endpoint: "/api/kelly-r1/settings", currentLabel: "新模拟单当前上限 ", savedHint: "，用于后续模拟下单。"},
+    twap: {endpoint: "/api/twap-r2/settings", currentLabel: "已设开仓上限 ", savedHint: "，从 L1 下一次判断起生效。"},
   };
   const money = value => "$" + value.toFixed(2);
 

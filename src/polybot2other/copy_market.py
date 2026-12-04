@@ -12,7 +12,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from .tail_market import GAMMA, SCALE, TAPE, PublicFeed, array, public_json, units
+from .tail_market import GAMMA, SCALE, TAPE, PublicFeed, array, public_json, timestamp, units
 
 WALLET = "0x1e461ad274aba0ad9f20730572386acc331624e3"
 PUSD = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
@@ -214,16 +214,40 @@ class CopyFeed(PublicFeed):
             pages("trades", {"taker_only": "false", "limit": 100}, history_only=True)
         )
 
-    def payout(self, m):
+    def _position_market(self, m):
         row = public_json(GAMMA + "/markets/slug/" + quote(m["slug"], safe=""))
         tokens = list(map(str, array(row["clobTokenIds"])))
         outcomes = array(row["outcomes"])
         if (
             row["conditionId"].lower() != m["cond"]
+            or len(tokens) != len(outcomes)
+            or len(set(tokens)) != len(tokens)
             or m["token"] not in tokens
             or outcomes[tokens.index(m["token"])] != m["outcome"]
         ):
             raise ValueError("官方结算方向与持仓不匹配")
+        return row, tokens
+
+    def manual_sell_inputs(self, m):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            market = pool.submit(self._position_market, m)
+            fee = pool.submit(self.fee, {"token": m["token"], "condition_id": m["cond"]})
+            book = self.book({"token": m["token"], "condition": m["cond"]})
+            row, _ = market.result()
+            fees = fee.result()
+        if (row.get("slug") != m["slug"] or row.get("active") is not True
+                or row.get("closed") is not False or row.get("acceptingOrders") is not True
+                or row.get("enableOrderBook") is not True or row.get("umaResolutionStatus") == "resolved"):
+            raise ValueError("该市场已停止接受订单或持仓信息已变化")
+        if row.get("endDate"):
+            book["market_end_ms"] = timestamp(row["endDate"]) * 1000
+            if book["market_end_ms"] <= now_ms():
+                raise ValueError("市场已到期，请等待模拟结算")
+        book["verified_market"] = (m["token"], m["cond"], m["slug"], m["outcome"])
+        return book, fees
+
+    def payout(self, m):
+        row, tokens = self._position_market(m)
         if not row.get("closed") or row.get("umaResolutionStatus") != "resolved":
             return None
         payouts = [Decimal(str(v)) for v in array(row["outcomePrices"])]

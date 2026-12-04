@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import re
 import signal
 import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -163,16 +165,33 @@ def holdings_loop(db, feed, stop):
         stop.wait(30)
 
 
+def manual_sell(path, value, *, confirm):
+    ledger = CopyLedger(path)
+    with closing(ledger.db):
+        if confirm:
+            target = ledger.manual_sell_target(value, now_ms())
+            if "receipt" in target:
+                return target["receipt"]
+            position = target["position"]
+        else:
+            position = ledger.manual_sell_position(value)
+        book, fee = CopyFeed().manual_sell_inputs(position)
+        if confirm:
+            return ledger.manual_sell_confirm(value, book, fee, now_ms)
+        return ledger.manual_sell_preview(value, book, fee, now_ms)
+
+
 class StatusHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def do_GET(self):
-        if self.path not in ("/api/status", "/health"):
+        if self.path not in ("/api/status", "/api/live-input", "/health"):
             self.send_error(404)
             return
         now = int(time.time())
-        data = CopyLedger.snapshot(self.server.ledger_path, now)
+        reader = CopyLedger.live_inputs if self.path == "/api/live-input" else CopyLedger.snapshot
+        data = reader(self.server.ledger_path, now)
         status = 200
         if self.path == "/health":
             ok = (
@@ -182,6 +201,9 @@ class StatusHandler(BaseHTTPRequestHandler):
             )
             data = {"strategy": STRATEGY, "mode": "PAPER_ONLY", "ok": ok}
             status = 200 if ok else 503
+        self.send_json(status, data)
+
+    def send_json(self, status, data):
         body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -189,6 +211,43 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path not in ("/api/manual-sell/preview", "/api/manual-sell/confirm"):
+            return self.send_json(404, {"error": "模拟操作不存在"})
+        if (self.client_address[0] != "127.0.0.1"
+                or self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]
+                or self.headers.get_all("X-Paper-Action") != ["manual-sell"]
+                or "Origin" in self.headers or "Sec-Fetch-Site" in self.headers):
+            return self.send_json(403, {"error": "请通过本机模拟面板操作"})
+        confirm = self.path.endswith("/confirm")
+        field = "quote_id" if confirm else "token"
+        try:
+            if (self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers
+                    or len(self.headers.get_all("Content-Length", [])) != 1):
+                raise ValueError
+            length = int(self.headers["Content-Length"])
+            if not 0 < length <= 1024:
+                raise ValueError
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(body, dict) or set(body) != {field} or not isinstance(body[field], str):
+                raise ValueError
+            value = body[field]
+            if confirm:
+                if not re.fullmatch(r"[0-9a-f]{32}", value):
+                    raise ValueError
+            elif not re.fullmatch(r"[0-9]{1,78}", value) or int(value) >= 2**256:
+                raise ValueError
+        except (ValueError, UnicodeError, RecursionError):
+            return self.send_json(400, {"error": "模拟卖出请求参数无效"})
+
+        try:
+            result = manual_sell(self.server.ledger_path, value, confirm=confirm)
+        except ValueError as exc:
+            return self.send_json(409, {"error": problem(exc)})
+        except FEED_ERRORS:
+            return self.send_json(503, {"error": "暂时无法核实模拟持仓或市场行情，请稍后重试"})
+        self.send_json(200, result)
 
 
 def main():

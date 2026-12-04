@@ -648,6 +648,36 @@ class ManagedLiveTests(unittest.TestCase):
         with patch.object(exchange.http,"get",return_value=response),self.assertRaisesRegex(ValueError,"新的交易协议"):
             exchange.rest_book("up")
 
+    def test_paper_v2_requires_agreeing_official_rules_and_fresh_depth(self):
+        exchange = ManagedExchange(self.settings)
+        self.addCleanup(exchange.http.close)
+        rules = {"c": "condition", "v": "v2", "t": [{"t": "up", "o": "Up"}, {"t": "down", "o": "Down"}],
+                 "mts": .01, "mos": 5, "fd": {"r": .05, "e": 1, "to": True}}
+        book = {"version": "v2", "market": "condition", "asset_id": "up", "tick_size": "0.01",
+                "min_order_size": "5", "neg_risk": False, "timestamp": time.time()*1000,
+                "bids": [{"price": ".39", "size": "15"}], "asks": [{"price": ".4", "size": "18"}]}
+        response = Mock()
+        with patch.object(exchange.http, "get", return_value=response), patch.object(exchange, "client", side_effect=AssertionError):
+            for changes in ({"c":"other"}, {"v":"v3"}, {"t":[{"t":"up","o":"Down"},{"t":"down","o":"Up"}]},
+                            {"fd":{"r":.05,"e":1,"to":False}}, {"mos":0}):
+                with self.subTest(rules=changes), self.assertRaises(ValueError):
+                    response.json.return_value = {**rules, **changes}
+                    exchange.paper_market_info(self.market)
+            response.json.return_value = rules
+            info = exchange.paper_market_info(self.market)
+            self.assertEqual(info["fee_rate"], .05)
+            self.assertEqual(info["fee_exponent"], 1)
+            response.json.return_value = book
+            self.assertEqual(exchange.paper_rest_book("up", self.market, info)["best_ask"], .40)
+            with self.assertRaisesRegex(ValueError, "新的交易协议"):
+                exchange.rest_book("up")
+            for changes in ({"market":"other"}, {"version":"v3"}, {"version":"v1"}, {"asset_id":"down"},
+                            {"min_order_size":"4"}, {"tick_size":"0.001"}, {"neg_risk":True}, {"asks":[]},
+                            {"timestamp":(time.time()-5)*1000}, {"asks":book["bids"]}):
+                with self.subTest(book=changes), self.assertRaises(ValueError):
+                    response.json.return_value = {**book, **changes}
+                    exchange.paper_rest_book("up", self.market, info)
+
     def test_display_book_can_be_delayed_without_relaxing_execution_freshness(self):
         exchange=ManagedExchange(self.settings);self.addCleanup(exchange.http.close)
         response=Mock();raw={"asset_id":"up","timestamp":str(time.time()*1000-10000),

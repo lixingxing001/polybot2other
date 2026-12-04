@@ -3,7 +3,7 @@ from decimal import Decimal
 import json
 import sqlite3
 
-from polybot2other.split_ledger import SplitLedger
+from polybot2other.split_ledger import SplitLedger, WalletFollowLedger
 
 
 START = 1_800_000_000
@@ -116,8 +116,8 @@ def test_worker_loads_and_retains_last_valid_setting(tmp_path, monkeypatch):
         return (
             m,
             book(m, ms),
-            {"tape": [], "direction": None},
-            {"books_ms": ms, "tape_ms": ms, "reference_ms": ms},
+            [],
+            {"books_ms": ms, "wallet_ms": ms},
             [],
         )
 
@@ -129,7 +129,7 @@ def test_worker_loads_and_retains_last_valid_setting(tmp_path, monkeypatch):
         return w
 
     with (
-        closing(SplitLedger(path, start_ms=now[0])) as ledger,
+        closing(WalletFollowLedger(path, start_ms=now[0])) as ledger,
         closing(start_worker(ledger)) as w,
     ):
         assert w.step()["settings"]["limit_usd"] == 10
@@ -137,12 +137,13 @@ def test_worker_loads_and_retains_last_valid_setting(tmp_path, monkeypatch):
         now[0] += 1000
         s = w.step()
         assert s["settings"]["limit_usd"] == 19.25
-        assert {p["budget_usd"] for p in s["positions"]} == {10}
+        assert s["positions"] == [] and [a["id"] for a in s["accounts"]] == ["copy"]
+        assert {r[0] for r in ledger.db.execute("SELECT amount FROM market_budgets")} == {10_000_000}
         settings.write_text("{")
         now[0] += 1000
         assert w.step()["settings"]["limit_usd"] == 19.25
     with (
-        closing(SplitLedger(path, start_ms=now[0])) as ledger,
+        closing(WalletFollowLedger(path, start_ms=now[0])) as ledger,
         closing(start_worker(ledger)) as w,
     ):
         s = w.step()

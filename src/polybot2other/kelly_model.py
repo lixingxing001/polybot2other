@@ -18,7 +18,8 @@ import threading
 import time
 
 
-POLICY_VERSION = "kelly-probability-v1-20261126"
+LEGACY_VERSION = "kelly-probability-v1-20261126"
+POLICY_VERSION = "kelly-price-residual-v2-20261130"
 POLICY = {
     "version": POLICY_VERSION,
     "window_seconds": 30 * 86400,
@@ -93,6 +94,28 @@ def _wilson_lower(wins, count):
     return ((rate + z*z/(2*count)) - z*math.sqrt(rate*(1-rate)/count + z*z/(4*count*count))) / (1+z*z/count)
 
 
+def price_probability(quote, mean_quote, historical_rate):
+    """Shift the cohort's realized payout by the current quote's difference from its mean."""
+    return max(0., min(1., historical_rate + (quote - mean_quote)))
+
+
+def _validation(records):
+    """Each row holds the saved forecast, raw score, outcome, block, quote and incumbent."""
+    n = len(records)
+    blocks = len({r[3] for r in records})
+    ready = n >= POLICY["min_validation_markets"] and blocks >= POLICY["min_validation_blocks"]
+    def brier(index):
+        return statistics.mean((r[index]-r[2])**2 for r in records) if n else None
+    loss, raw, quotes, incumbent = (brier(i) for i in (0, 1, 4, 5))
+    mean = statistics.mean(r[0] for r in records) if n else None
+    rate = statistics.mean(r[2] for r in records) if n else None
+    gap = abs(mean-rate) if n else None
+    return {"markets":n, "blocks":blocks, "sufficient":ready, "brier_est":loss, "brier_raw":raw,
+            "brier_quote":quotes, "brier_incumbent":incumbent, "mean_probability":mean, "win_rate":rate,
+            "calibration_gap":gap, "passed":bool(ready and loss <= min(raw,quotes,incumbent)+1e-12
+                                                 and gap <= POLICY["max_calibration_gap"]+1e-12)}
+
+
 class KellyModel:
     def __init__(self, path, clock=time.time):
         self.path = Path(path).absolute()
@@ -114,7 +137,8 @@ class KellyModel:
                 if "kelly_probability_identity" not in tables:
                     raise ValueError("Refusing to open a foreign probability database")
                 row = db.execute("SELECT identity,policy_json FROM kelly_probability_identity WHERE id=1").fetchone()
-                if row is None or row != (IDENTITY, _json(POLICY)):
+                valid = (_json(POLICY), _json({**POLICY, "version": LEGACY_VERSION}))
+                if row is None or row[0] != IDENTITY or row[1] not in valid:
                     raise ValueError("Kelly probability identity or frozen policy differs")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -135,9 +159,17 @@ class KellyModel:
                         outcome TEXT,label_observed_at REAL,label_source TEXT);
                     CREATE INDEX IF NOT EXISTS kelly_probability_bucket_labels
                         ON kelly_probability_observations(bucket,label_observed_at);
+                    CREATE TABLE IF NOT EXISTS kelly_probability_versions(
+                        version TEXT PRIMARY KEY,policy_json TEXT NOT NULL,started_at REAL NOT NULL);
                 """)
                 self.conn.execute("INSERT OR IGNORE INTO kelly_probability_identity VALUES(1,?,?,?)",
                                   (IDENTITY, _json(POLICY), self._now()))
+                self.conn.execute("INSERT OR IGNORE INTO kelly_probability_versions VALUES(?,?,?)",
+                                  (POLICY_VERSION, _json(POLICY), self._now()))
+                registered = self.conn.execute("SELECT policy_json FROM kelly_probability_versions WHERE version=?",
+                                               (POLICY_VERSION,)).fetchone()[0]
+                if registered != _json(POLICY):
+                    raise ValueError("Kelly estimator version differs from its registered policy")
         except Exception:
             if self.conn is not None:
                 self.conn.close()
@@ -159,7 +191,7 @@ class KellyModel:
                 self.conn.rollback()
                 raise
 
-    def _prediction(self, side, score, left, at, family, exclude_round):
+    def _prediction(self, side, score, left, at, family, exclude_round, quote_cost=None):
         _, _, bucket = _candidate(side, score, left, family)
         rows = self.conn.execute("""
             SELECT * FROM kelly_probability_observations
@@ -174,63 +206,76 @@ class KellyModel:
         for row in rows:
             won = int(row["side"] == row["outcome"])
             wins += won
-            block_values.setdefault(int(row["decision_at"]//POLICY["block_seconds"]), []).append(won)
+            block_values.setdefault(int(row["decision_at"]//POLICY["block_seconds"]), []).append((won,row["quote_cost"]))
         count, blocks = len(rows), len(block_values)
         span = rows[-1]["decision_at"]-rows[0]["decision_at"] if rows else 0.
         sufficient = (count >= POLICY["min_training_markets"] and blocks >= POLICY["min_training_blocks"]
                       and span >= POLICY["min_training_span_seconds"])
-        p_est = (wins+1)/(count+2) if sufficient else None
+        mean_quote = statistics.mean(r["quote_cost"] for r in rows) if rows else None
+        reference = mean_quote if quote_cost is None else quote_cost
+        bucket_est = candidate = p_est = None
         lower = block_lower = wilson = None
         if sufficient:
-            means = [statistics.mean(values) for values in block_values.values()]
+            bucket_est = (wins+1)/(count+2)
+            candidate = p_est = price_probability(reference, mean_quote, bucket_est)
+            means = [statistics.mean(w-q for w,q in values) for values in block_values.values()]
             block_lower = p_est - POLICY["block_error_multiple"] * statistics.stdev(means)/math.sqrt(blocks)
-            wilson = _wilson_lower(wins, count)
+            wilson = price_probability(reference, mean_quote, _wilson_lower(wins, count))
             lower = max(0., min(1., wilson, block_lower))
-        validation = []
+        old_checks, new_checks = [], []
         for row in rows:
             prior = json.loads(row["prediction_json"])
-            estimate = prior.get("p_est")
-            if estimate is not None:
-                validation.append((float(estimate), row["raw_score"], int(row["side"] == row["outcome"]),
-                                   int(row["decision_at"]//POLICY["block_seconds"])))
-        n = len(validation)
-        val_blocks = len({r[3] for r in validation})
-        brier_est = statistics.mean((r[0]-r[2])**2 for r in validation) if n else None
-        brier_raw = statistics.mean((r[1]-r[2])**2 for r in validation) if n else None
-        average = statistics.mean(r[0] for r in validation) if n else None
-        rate = statistics.mean(r[2] for r in validation) if n else None
-        gap = abs(average-rate) if n else None
-        enough_validation = n >= POLICY["min_validation_markets"] and val_blocks >= POLICY["min_validation_blocks"]
-        passed = bool(enough_validation and brier_est <= brier_raw+1e-12 and gap <= POLICY["max_calibration_gap"]+1e-12)
-        ready = bool(sufficient and passed)
+            version = prior.get("policy_version")
+            incumbent = prior.get("p_est") if version == LEGACY_VERSION else prior.get("bucket_estimate")
+            if incumbent is None:
+                continue
+            observed = (row["raw_score"], int(row["side"]==row["outcome"]),
+                        int(row["decision_at"]//POLICY["block_seconds"]), row["quote_cost"], incumbent)
+            old_checks.append((incumbent,*observed))
+            if version == POLICY_VERSION and prior.get("price_estimate") is not None:
+                new_checks.append((prior["price_estimate"],*observed))
+        old_validation, new_validation = _validation(old_checks), _validation(new_checks)
+        use_bucket = old_validation["passed"] and not new_validation["passed"]
+        validation = old_validation if use_bucket else new_validation
+        if sufficient and use_bucket:
+            p_est = bucket_est
+            wilson = _wilson_lower(wins,count)
+            means = [statistics.mean(w for w,_ in values) for values in block_values.values()]
+            block_lower = p_est - POLICY["block_error_multiple"] * statistics.stdev(means)/math.sqrt(blocks)
+            lower = max(0.,min(wilson,block_lower))
+        ready = bool(sufficient and validation["passed"])
         if not sufficient:
             reason = f"概率训练证据不足：{count}/60 个市场、{blocks}/12 个时间块、跨度 {span/3600:.1f}/24 小时"
-        elif not enough_validation:
-            reason = f"概率前向验证积累中：{n}/30 个已结预测、{val_blocks}/8 个时间块"
-        elif not passed:
+        elif not validation["sufficient"]:
+            reason = (f"新版前向验证积累中：{validation['markets']}/30 个已结预测、{validation['blocks']}/8 个时间块"
+                      f"。同组原估计已积累 {old_validation['markets']} 个已结预测")
+        elif not validation["passed"]:
             reason = "概率前向验证未通过：Brier 误差或校准偏差不满足冻结标准"
         else:
-            reason = "概率研究证据门通过；仍需含费成本、凯利仓位和账户风险检查"
+            reason = ("分桶胜率" if use_bucket else "报价校准胜率") + "通过验证，继续检查含费成本和账户风险"
         return {"ready": ready, "reason": reason, "policy_version": POLICY_VERSION,
+                "reference_cost": reference, "training_mean_cost": mean_quote,
+                "bucket_estimate": bucket_est, "price_estimate": candidate,
+                "estimator": "bucket" if use_bucket else "price_residual",
                 "bucket": bucket, "signal_family": family, "side": side, "raw_score": score,
                 "time_left": left, "decision_at": at, "p_est": p_est, "p_conservative": lower,
                 "training": {"markets": count, "wins": wins, "blocks": blocks,
                     "span_seconds": span, "latest_label_at": max((r["label_observed_at"] for r in rows), default=None),
                     "wilson_lower": wilson, "block_lower": block_lower, "sufficient": sufficient},
-                "validation": {"markets": n, "blocks": val_blocks, "brier_est": brier_est,
-                    "brier_raw": brier_raw, "mean_probability": average, "win_rate": rate,
-                    "calibration_gap": gap, "passed": passed},
+                "validation": validation, "bucket_validation":old_validation, "price_validation":new_validation,
                 "method_limit": "冻结分桶、Wilson 与时间块折扣均为 Paper 研究假设，相关性和非平稳性仍可能使概率失真。"}
 
-    def predict(self, side, raw_score, time_left, decision_at, exclude_round=None, *, signal_family="MAIN"):
+    def predict(self, side, raw_score, time_left, decision_at, exclude_round=None, *, signal_family="MAIN", quote_cost=None):
         score, left, _ = _candidate(side, raw_score, time_left, signal_family)
         at = _number(decision_at, "decision_at", 0)
+        if quote_cost is not None:
+            quote_cost = _number(quote_cost, "quote_cost", 0, 1)
         if at > self._now():
             raise ValueError("Cannot predict using a future decision clock")
         if exclude_round is not None:
             _round(exclude_round)
         with self.lock:
-            result = self._prediction(side, score, left, at, signal_family, exclude_round)
+            result = self._prediction(side, score, left, at, signal_family, exclude_round, quote_cost)
             self._last_prediction = result
             return json.loads(_json(result))
 
@@ -280,7 +325,7 @@ class KellyModel:
             created = self.conn.execute("SELECT created_at FROM kelly_probability_identity WHERE id=1").fetchone()[0]
             if at < created:
                 raise ValueError("Historical candidates cannot masquerade as this run's forward observations")
-            prediction = self._prediction(side, score, left, at, signal_family, round_id)
+            prediction = self._prediction(side, score, left, at, signal_family, round_id, cost)
             self.conn.execute("""INSERT INTO kelly_probability_observations(
                 round_id,signal_family,side,raw_score,time_left,bucket,decision_at,ends_at,
                 quote_cost,snapshot_id,recorded_at,prediction_json,provenance_json)
@@ -327,12 +372,14 @@ class KellyModel:
             buckets = []
             for row in self.conn.execute("SELECT bucket,COUNT(*) AS observations,COUNT(outcome) AS settled FROM kelly_probability_observations GROUP BY bucket ORDER BY bucket").fetchall():
                 last = self.conn.execute("SELECT * FROM kelly_probability_observations WHERE bucket=? ORDER BY decision_at DESC,round_id DESC LIMIT 1", (row["bucket"],)).fetchone()
-                current = self._prediction(last["side"], last["raw_score"], last["time_left"], now, last["signal_family"], None)
+                current = self._prediction(last["side"], last["raw_score"], last["time_left"], now, last["signal_family"], None, last["quote_cost"])
                 buckets.append({**dict(row), "ready": current["ready"], "reason": current["reason"],
                                 "p_est": current["p_est"], "p_conservative": current["p_conservative"],
                                 "training": current["training"], "validation": current["validation"]})
             last_row = self.conn.execute("SELECT * FROM kelly_probability_observations ORDER BY recorded_at DESC,round_id DESC LIMIT 1").fetchone()
             last_prediction = self._last_prediction or (json.loads(last_row["prediction_json"]) if last_row else None)
+            if last_prediction and last_prediction.get("policy_version") != POLICY_VERSION:
+                last_prediction = None
             return json.loads(_json({"policy_version": POLICY_VERSION, "policy": POLICY,
                 "observations": total, "settled": settled, "pending": total-settled,
                 "buckets": buckets, "last_prediction": last_prediction,

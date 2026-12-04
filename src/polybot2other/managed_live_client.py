@@ -208,6 +208,12 @@ class ManagedExchange:
                 chain_id=self.settings.live_trading_chain_id,
             )
         raw = client.get_clob_market_info(market.condition_id)
+        info = self._market_rules(market, raw)
+        self._market_info[key] = info
+        return info
+
+    @staticmethod
+    def _market_rules(market, raw):
         tokens = {str(t["t"]) for t in raw.get("t", []) if isinstance(t,dict) and t.get("t")}
         if not {market.up_token, market.down_token} <= tokens:
             raise ValueError("官方市场标识不匹配")
@@ -220,8 +226,34 @@ class ManagedExchange:
             info["taker_only"] = fee["to"] is True
         if not 0 <= info["fee_rate"] <= 1 or not 0 <= info["fee_exponent"] <= 4:
             raise ValueError("不支持的官方费率参数")
-        self._market_info[key] = info
         return info
+
+    def paper_market_info(self, market, force=False):
+        """Read public matching rules without constructing a wallet client."""
+        response = self.http.get(self.settings.clob_url.rstrip("/")+"/clob-markets/"+market.condition_id)
+        response.raise_for_status()
+        raw = response.json()
+        info = self._market_rules(market, raw)
+        version = raw.get("v")
+        if version in (None, "", "ctf", "v1"):
+            return info
+        if version != "v2":
+            raise ValueError("模拟盘暂不支持该市场协议")
+        tokens = raw["t"]
+        if (raw.get("c") != market.condition_id or len(tokens) != 2
+                or {(t.get("o"), t.get("t")) for t in tokens} != {("Up", market.up_token), ("Down", market.down_token)}):
+            raise ValueError("官方模拟市场或方向标识不匹配")
+        if info.get("taker_only") is not True or number(raw.get("mos", 0)) <= 0:
+            raise ValueError("缺少模拟盘所需的官方吃单规则")
+        return {**info, "paper_protocol": version, "condition_id": market.condition_id,
+                "min_order_size": number(raw["mos"])}
+
+    def paper_rest_book(self, token_id, market, info):
+        if info.get("paper_protocol") != "v2":
+            return self.rest_book(token_id)
+        if info["condition_id"] != market.condition_id or token_id not in (market.up_token, market.down_token):
+            raise ValueError("官方模拟盘口与市场不匹配")
+        return self._read_book(token_id, display_only=False, strict_received_time=True, paper_rules=info)
 
     def rest_book(self, token_id, *, strict_received_time=False):
         return self._read_book(token_id,display_only=False,strict_received_time=strict_received_time)
@@ -234,7 +266,7 @@ class ManagedExchange:
         """Preserve explicit empty sides for observational Paper coverage."""
         return self._read_book(token_id, display_only=False, strict_received_time=True, allow_empty_sides=True)
 
-    def _read_book(self, token_id, *, display_only, strict_received_time=False, allow_empty_sides=False):
+    def _read_book(self, token_id, *, display_only, strict_received_time=False, allow_empty_sides=False, paper_rules=None):
         response = self.http.get(self.settings.clob_url.rstrip("/")+"/book", params={"token_id": token_id})
         # HTTPX's non-streaming get has received the response body at return.
         # R1 opts in: parsing a buffered response must not make an old receipt
@@ -243,7 +275,13 @@ class ManagedExchange:
         received_at = time.time() if strict_received_time else None
         response.raise_for_status()
         raw = response.json()
-        if raw.get("version") not in (None,"","ctf","v1"):
+        if paper_rules is not None:
+            if (raw.get("version") != "v2" or raw.get("market") != paper_rules["condition_id"]
+                    or str(raw.get("tick_size")) != paper_rules["tick_size"]
+                    or number(raw.get("min_order_size", 0)) != paper_rules["min_order_size"]
+                    or raw.get("neg_risk") is not paper_rules["neg_risk"]):
+                raise ValueError("模拟盘口与官方市场规则不一致")
+        elif raw.get("version") not in (None,"","ctf","v1"):
             raise ValueError("该市场使用新的交易协议，当前 SDK 暂不提交订单")
         if str(raw.get("asset_id")) != str(token_id):
             raise ValueError("官方盘口标识不匹配")

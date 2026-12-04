@@ -279,14 +279,7 @@ h2 {
 }
 
 .app-page.is-hidden {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  overflow: hidden;
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(10px);
-  visibility: hidden;
+  display: none;
 }
 
 .app-page.is-active {
@@ -4145,3 +4138,17 @@ tbody tr:hover {
 .paper-execution-account[data-state="confirming"] { border-left: 3px solid #e8bc56; }
 .paper-execution-panel details { margin-top: 16px; }
 .paper-execution-panel li { margin: 8px 0; line-height: 1.5; }
+
+[data-page-hidden] { display: none !important; }
+.ledger-pager {
+  display: flex; justify-content: center; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 10px 12px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.ledger-pager button {
+  min-height: 32px; padding: 4px 12px; color: var(--text); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; font: inherit; cursor: pointer;
+}
+.ledger-pager button:disabled { opacity: .45; cursor: default; }
+
+.table-footer:not(:has(button:enabled)) .page-button { visibility: hidden; }
+.table-wrap.managed-table-scroll { max-height: none !important; }

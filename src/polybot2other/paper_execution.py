@@ -178,9 +178,10 @@ class PaperRiskView:
 
 class PaperExecution:
     def __init__(self, bot, strategy_id, base_settings, *, frame_reader, info_reader,
-                 book_reader, config_reader, feed, policy=None, clock=time.time):
+                 book_reader, config_reader, feed, policy=None, clock=time.time, market_book_reader=None):
         self.bot, self.store, self.strategy_id = bot, bot.store, strategy_id
         self.frame_reader, self.info_reader, self.book_reader = frame_reader, info_reader, book_reader
+        self.market_book_reader = market_book_reader
         self.config_reader, self.feed, self.clock = config_reader, feed, clock
         self.policy = policy or ExecutionPolicy()
         self.lock = threading.RLock()
@@ -380,10 +381,20 @@ class PaperExecution:
                 self.event("EXECUTION_WAIT", message)
             return frame
 
+    def _submission_book(self, token, market, info):
+        if self.market_book_reader is None:
+            return self.book_reader(token)
+        try:
+            return self.market_book_reader(token, market, info)
+        except ValueError:
+            # A tick or minimum-size update must be checked against fresh market rules.
+            self.info_cache.pop(market.round_id, None)
+            raise
+
     def enqueue_buy(self, market, signal, ceiling, rule, revision, info, *, evidence=None):
         started = self.clock()
         token = market.up_token if signal.side == "Up" else market.down_token
-        book = self.book_reader(token)
+        book = self._submission_book(token, market, info)
         book_checked_at = self.clock()
         if evidence is not None:
             evidence["submission_book"] = book
@@ -636,7 +647,7 @@ class PaperExecution:
             started = self.clock()
             info = self._info(market)
             token = market.up_token if position["side"] == "Up" else market.down_token
-            book = self.book_reader(token)
+            book = self._submission_book(token, market, info)
             error = quote_error(market, {position["side"]: book}, position["side"], self.clock())
             if error: raise ValueError(error)
             if self.clock() >= market.ends_at: raise ValueError("市场已结束，等待官方结算")
@@ -745,8 +756,14 @@ class PaperExecutionService:
             if key in FORECAST_PAPER_NAMES:
                 from .forecast_execution import ForecastPaperExecution
                 engine_type = ForecastPaperExecution
+            exchange = manager.exchange
+            info_reader = exchange.market_info
+            market_book_reader = None
+            if key == "MAIN" and hasattr(exchange, "paper_rest_book"):
+                info_reader = exchange.paper_market_info
+                market_book_reader = exchange.paper_rest_book
             engine = engine_type(bot, key, owner.settings, frame_reader=manager.market_input_snapshot,
-                info_reader=manager.exchange.market_info, book_reader=manager.exchange.rest_book,
+                info_reader=info_reader, book_reader=exchange.rest_book, market_book_reader=market_book_reader,
                 config_reader=config_reader, feed=manager.feed, policy=policy)
             bot.paper_execution = engine
             self.engines[key] = engine

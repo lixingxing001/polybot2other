@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 
+from .kelly_model import OFFICIAL_SOURCE, price_probability
 from .main_r1_execution import _fee_safe_ceiling
 from .paper_execution import ExecutionPolicy, buy_terms, sweep_book
 
@@ -14,12 +15,14 @@ WEEK = 7 * 86400
 Z = 1.644853626951
 MIN_TRAIN = 60
 MIN_VALIDATE = 30
-VERSION = "KELLY_OBSERVER_CALIBRATED_LIMIT_V1"
+LEGACY_VERSION = "KELLY_OBSERVER_CALIBRATED_LIMIT_V1"
+VERSION = "KELLY_OBSERVER_PRICE_RESIDUAL_V2"
 DEPTH = ExecutionPolicy().depth_fraction
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS price_control_run (
     id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL, started REAL NOT NULL, calibration TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS price_control_versions(version TEXT PRIMARY KEY, started REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS price_control (
     round_id TEXT PRIMARY KEY, detector_at REAL NOT NULL, prediction TEXT NOT NULL,
     state TEXT NOT NULL, reason TEXT NOT NULL, budget INTEGER NOT NULL,
@@ -34,26 +37,26 @@ def clip(x):
 
 
 def fit(samples, at):
-    """Correct MAIN score bias using only completed original observer fills available at decision."""
+    """Fit on first MAIN candidates with official labels already available at this cutoff."""
     blocks = {}
     wins = count = 0
-    residual = 0.0
+    quote_sum = 0.0
     first, last = at, 0
-    for decision, settled, score, won in samples:
+    for decision, settled, quote, raw_score, won in samples:
         if not at - WEEK <= decision < settled < at:
             continue
         block = int(decision // 3600)
         size, total = blocks.get(block, (0, 0.0))
-        error = won - score
+        error = won - quote
         blocks[block] = (size + 1, total + error)
         wins += won
         count += 1
-        residual += error
+        quote_sum += quote
         first, last = min(first, decision), max(last, decision)
     out = {"n": count, "wins": wins, "blocks": len(blocks), "ready": False}
     if count < MIN_TRAIN or len(blocks) < 12 or last - first < 86400:
         return out
-    bias = residual / count
+    bias = (wins - quote_sum) / count
     # One-hour clusters discount bursts of correlated fills. A Wilson-derived
     # floor also discounts a small or homogeneous historical sample.
     variance = sum((total - size * bias) ** 2 for size, total in blocks.values())
@@ -63,38 +66,42 @@ def fit(samples, at):
     wilson = (rate + adjustment / 2 - Z * math.sqrt((rate * (1 - rate) + adjustment / 4) / count)) / (
         1 + adjustment
     )
-    return {**out, "ready": True, "bias": bias, "margin": max(cluster_margin, rate - wilson)}
+    return {**out, "ready": True, "mean_quote": quote_sum / count, "rate": (wins+1)/(count+2),
+            "margin": max(cluster_margin, (wins+1)/(count+2) - wilson)}
 
 
-def evaluate(samples, at, score):
+def evaluate(samples, at, score, quote):
     training = fit(samples, at)
     result = {
         **training,
         "ready": False,
         "p": None,
         "lower": None,
-        "score": score,
+        "score": score, "reference_cost": quote, "version": VERSION,
         "validation_n": 0,
         "validation_blocks": 0,
         "brier": None,
-        "raw_brier": None,
+        "raw_brier": None, "quote_brier": None, "gap": None,
     }
     if not training["ready"]:
-        return {**result, "reason": "等待同来源已成交样本满 60 场、12 个小时段并跨越 24 小时"}
-    estimate = clip(score + training["bias"])
+        return {**result, "reason": "等待已知官方结果的候选满 60 场、12 个小时段并跨越 24 小时"}
+    estimate = price_probability(quote, training["mean_quote"], training["rate"])
     result.update(p=estimate, lower=clip(estimate - training["margin"]))
-    predicted_loss = raw_loss = 0.0
+    predicted_loss = raw_loss = quote_loss = error_sum = 0.0
     blocks = set()
     # The latest 60 labeled fills form chronological validation. At each prior
     # decision re-fit on labels that had already arrived, excluding the decision itself.
-    for decision, settled, raw_score, won in reversed(samples):
+    for decision, settled, old_quote, raw_score, won in reversed(samples):
         if not at - WEEK <= decision < settled < at:
             continue
         past = fit(samples, decision)
         if not past["ready"]:
             continue
-        predicted_loss += (clip(raw_score + past["bias"]) - won) ** 2
+        error = price_probability(old_quote, past["mean_quote"], past["rate"]) - won
+        error_sum += error
+        predicted_loss += error ** 2
         raw_loss += (raw_score - won) ** 2
+        quote_loss += (old_quote - won) ** 2
         result["validation_n"] += 1
         blocks.add(int(decision // 3600))
         if result["validation_n"] == 60:
@@ -102,50 +109,56 @@ def evaluate(samples, at, score):
     n = result["validation_n"]
     result["validation_blocks"] = len(blocks)
     if n:
-        result.update(brier=predicted_loss / n, raw_brier=raw_loss / n)
+        result.update(brier=predicted_loss/n, raw_brier=raw_loss/n, quote_brier=quote_loss/n,
+                      gap=abs(error_sum/n))
     if n < MIN_VALIDATE or len(blocks) < 8:
         return {**result, "reason": "等待逐时向前验证满 30 个已结算场次、覆盖 8 个小时段"}
-    if predicted_loss > raw_loss:
-        return {**result, "reason": "过去成交的逐时验证误差高于原始分数"}
+    if predicted_loss > min(raw_loss, quote_loss) + 1e-12 or result["gap"] > .08 + 1e-12:
+        return {**result, "reason": "逐时验证未通过原分数、报价误差或 8 个百分点的校准标准"}
     return {**result, "ready": True, "reason": "校准通过，等待原信号首次有效委托及含费限价"}
 
 
 class PriceControl:
     """Uses separate accounting rows. Decision, fill and payoff share the source transaction."""
 
-    def __init__(self, db, now):
-        self.db = db
+    def __init__(self, db, source, now):
+        self.db, self.source = db, source
         db.executescript(SCHEMA)
+        self.seed = evaluate(self.samples(now), now, 0.5, 0.5)
+        for key in ("score", "reference_cost", "p", "lower"):
+            self.seed.pop(key)
         with db:
             if not db.execute("SELECT 1 FROM price_control_run WHERE id=1").fetchone():
-                seed = evaluate(self.samples(now), now, 0.5)
-                for key in ("score", "p", "lower"):
-                    seed.pop(key)
-                db.execute("INSERT INTO price_control_run VALUES(1,?,?,?)", (VERSION, now, json.dumps(seed)))
+                db.execute("INSERT INTO price_control_run VALUES(1,?,?,?)", (VERSION, now, json.dumps(self.seed)))
+            db.execute("INSERT OR IGNORE INTO price_control_versions VALUES(?,?)", (VERSION, now))
         version, self.start = db.execute("SELECT version,started FROM price_control_run").fetchone()
-        if version != VERSION:
+        self.policy_start = db.execute("SELECT started FROM price_control_versions WHERE version=?", (VERSION,)).fetchone()[0]
+        if version not in (VERSION, LEGACY_VERSION):
             raise ValueError("校准限价账本版本不匹配")
 
     def samples(self, at):
-        return self.db.execute(
-            """SELECT decision_at,settled,json_extract(raw,'$.signal.confidence'),side=outcome
-               FROM observations WHERE state='SETTLED' AND quantity>0 AND outcome IN ('Up','Down')
-                 AND settled < ? AND decision_at >= ? AND settled >= ends_at
-                 AND json_extract(raw,'$.signal.confidence') BETWEEN 0 AND 1 ORDER BY decision_at,round_id""",
-            (at, at - 2 * WEEK),
+        return self.source.execute(
+            """SELECT decision_at,label_observed_at,quote_cost,raw_score,side=outcome
+               FROM kelly_probability_observations WHERE signal_family='MAIN' AND outcome IN ('Up','Down')
+                 AND label_source=? AND label_observed_at < ? AND decision_at >= ? AND label_observed_at >= ends_at
+                 AND recorded_at <= label_observed_at AND quote_cost>0 AND quote_cost<1
+                 AND raw_score BETWEEN 0 AND 1 ORDER BY decision_at,round_id""",
+            (OFFICIAL_SOURCE, at, at - 2 * WEEK),
         ).fetchall()
 
     def capture(self, row, budget, now):
-        if row["decision_at"] < self.start:
+        if row["decision_at"] < self.policy_start:
             return
         try:
             score = json.loads(row["provenance_json"])["signal"]["confidence"]
         except (TypeError, ValueError, KeyError):
             score = None
-        if not isinstance(score, (int, float)) or isinstance(score, bool) or not 0 <= score <= 1:
-            prediction = {"ready": False, "reason": "原始分数无效"}
+        quote = row["quote_cost"]
+        if not isinstance(score, (int, float)) or isinstance(score, bool) or not 0 <= score <= 1 or not (
+                isinstance(quote, (int, float)) and 0 < quote < 1):
+            prediction = {"version": VERSION, "ready": False, "reason": "原始分数或候选报价无效"}
         else:
-            prediction = evaluate(self.samples(row["decision_at"]), row["decision_at"], score)
+            prediction = evaluate(self.samples(row["decision_at"]), row["decision_at"], score, row["quote_cost"])
         self.db.execute(
             "INSERT OR IGNORE INTO price_control(round_id,detector_at,prediction,state,reason,budget) "
             "VALUES(?,?,?,?,?,?)",
@@ -256,17 +269,22 @@ class PriceControl:
              count(*) FILTER(WHERE qty>0) fills,count(settled) settled,
              coalesce(sum(payout-cost) FILTER(WHERE state='SETTLED'),0) pnl,
              coalesce(sum(fee),0) fees, coalesce(sum(cost) FILTER(WHERE state='OPEN'),0) open_cost,
-             count(*) FILTER(WHERE state='PENDING') pending FROM price_control""").fetchone()
+             count(*) FILTER(WHERE state='PENDING') pending FROM price_control
+             WHERE json_extract(prediction,'$.version')=?""", (VERSION,)).fetchone()
         stats = dict(stats)
         for k in ("pnl", "fees", "open_cost"):
             stats[k] /= MICRO
         stats["available"] = self.funds() / MICRO
         baseline = self.db.execute("""SELECT count(*) AS settled, coalesce(sum(o.payout-o.cost),0)/1000000.0 AS pnl
-               FROM observations o JOIN price_control p USING(round_id) WHERE o.state='SETTLED'""").fetchone()
+               FROM observations o JOIN price_control p USING(round_id)
+               WHERE o.state='SETTLED' AND json_extract(p.prediction,'$.version')=?""", (VERSION,)).fetchone()
+        previous = self.db.execute("""SELECT COUNT(settled),coalesce(sum(payout-cost)
+            FILTER (WHERE settled IS NOT NULL),0) FROM price_control
+            WHERE json_extract(prediction,'$.version') IS NOT ?""", (VERSION,)).fetchone()
         recent = []
         for row in self.db.execute("""SELECT p.round_id,o.side,o.decision_at,p.state,p.reason,p.price_limit,
                      p.prediction,p.settled,p.qty,p.cost,p.payout FROM price_control p JOIN observations o USING(round_id)
-                     ORDER BY o.decision_at DESC LIMIT 12"""):
+                     WHERE json_extract(p.prediction,'$.version')=? ORDER BY o.decision_at DESC LIMIT 12""", (VERSION,)):
             item = dict(row)
             item["prediction"] = json.loads(item["prediction"])
             item["pnl"] = (row["payout"] - row["cost"]) / MICRO if row["settled"] else None
@@ -275,14 +293,13 @@ class PriceControl:
             recent.append(item)
         return {
             "version": VERSION,
-            "start_at": self.start,
+            "start_at": self.policy_start,
+            "previous": {"settled": previous[0], "pnl": previous[1]/MICRO},
             "initial": INITIAL / MICRO,
             "summary": stats,
             "paired_baseline": dict(baseline),
             "recent": recent,
             "calibration": recent[0]["prediction"]
             if recent
-            else json.loads(
-                self.db.execute("SELECT calibration FROM price_control_run WHERE id=1").fetchone()[0]
-            ),
+            else self.seed,
         }

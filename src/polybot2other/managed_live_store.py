@@ -200,7 +200,6 @@ class ManagedLiveStore:
     def update_config(self, payload):
         with self.lock:
             config = self.config()
-            master_was_on = config["enabled"]
             if not isinstance(payload, dict) or set(payload)-{"enabled", "strategies"}:
                 raise ValueError("实盘设置字段不支持")
             if "enabled" in payload:
@@ -232,17 +231,7 @@ class ManagedLiveStore:
             config["revision"] += 1
             with self.conn:
                 self.conn.execute("UPDATE live_config SET json=? WHERE id=1", (json.dumps(config),))
-                if payload.get("enabled") is False:
-                    self.request_tail_cancels()
-                elif not master_was_on and config["enabled"]:
-                    self.conn.execute("UPDATE tail_live_config SET armed_at=? WHERE enabled=1", (time.time(),))
             return config
-
-    def request_tail_cancels(self):
-        # Called inside the switch transaction so even a quick OFF -> ON cancels that order.
-        self.conn.execute("""INSERT OR IGNORE INTO tail_cancel_requests
-            SELECT id FROM orders WHERE strategy_id=? AND action='BUY'
-            AND state IN ('PREPARED','SUBMITTING','PENDING','UNKNOWN','QUARANTINED')""", (TAIL_LIVE,))
 
     def bind_wallet(self, identity):
         with self.lock, self.conn:
@@ -266,26 +255,13 @@ class ManagedLiveStore:
 
     def prepare_order(self, external_id, strategy_id, market, token_id, outcome, action,
                       limit_price, cash=0, shares=0, position_id=None, reason="", now=None, adaptive_decision=None,
-                      fast_decision=None, plus_decision=None, tail_entry=None):
+                      fast_decision=None, plus_decision=None):
         now = time.time() if now is None else now
         with self.lock, self.conn:
             if strategy_id not in STRATEGY_LABELS or action not in ("BUY", "SELL"):
                 raise ValueError("未知策略或订单方向")
-            if action == "BUY" and strategy_id not in STRATEGIES and strategy_id != TAIL_LIVE:
+            if action == "BUY" and strategy_id not in STRATEGIES:
                 raise ValueError("该策略已移除，禁止新开仓")
-            if (tail_entry is not None) != (strategy_id == TAIL_LIVE and action == "BUY"):
-                raise ValueError("尾部实盘买单须绑定当期判断")
-            if tail_entry is not None:
-                settings = self.conn.execute("SELECT * FROM tail_live_config WHERE id=1").fetchone()
-                if (not self.config()["enabled"] or not settings["enabled"]
-                        or settings["revision"] != tail_entry["revision"] or cash != settings["budget"]
-                        or settings["mode"] != tail_entry["mode"] or outcome != "No" or token_id != market.down_token
-                        or not 0.03 <= limit_price <= 0.07 or not 0 < shares
-                        or not settings["armed_at"] <= market.started_at <= now < market.started_at + 300
-                        or not now + 60 < tail_entry["expires"] <= now + 901):
-                    raise ValueError("尾部实盘开关、金额或当期挂单时段已变化")
-                if self.conn.execute("SELECT 1 FROM tail_live_days WHERE day=?", (tail_entry["day"],)).fetchone():
-                    raise ValueError("本期尾部实盘已有正式判断")
             if not external_id or now >= market.ends_at:
                 raise ValueError("缺少订单哈希或市场已结束")
             if self.active_orders(strategy_id, market.round_id):
@@ -347,9 +323,6 @@ class ManagedLiveStore:
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,'PREPARED',?,?,?,?,?,?)""",
                 (ident, external_id, strategy_id, market.round_id, token_id, outcome, action,
                  position_id, cash, shares, limit_price, now, now, reason, adaptive_json,fast_json,plus_json))
-            if tail_entry is not None:
-                self.conn.execute("INSERT INTO tail_live_days VALUES(?,?,?,?,?,?)",
-                    (tail_entry["day"], now, tail_entry["mode"], reason, ident, tail_entry["expires"]))
             return self.order(ident)
 
     def order(self, ident):
