@@ -4,6 +4,7 @@ from decimal import Decimal
 from http.client import HTTPConnection, HTTPException
 import json
 import time
+from urllib.parse import urlencode
 
 import httpx
 
@@ -13,9 +14,14 @@ from .copy_market import SCALE, STRATEGY, WALLET
 from .tail_market import parse_book
 
 
-def read_leader(path="/api/live-input"):
+def read_leader(path="/api/live-input", *, wallet=WALLET):
     conn = HTTPConnection("127.0.0.1", 8798, timeout=2.5)
     try:
+        params = {"scope": "account"} if path == "/api/status" else {}
+        if wallet != WALLET:
+            params["leader"] = wallet
+        if params:
+            path += "?" + urlencode(params)
         conn.request("GET", path)
         response = conn.getresponse()
         if response.status == 200:
@@ -29,12 +35,26 @@ def read_leader(path="/api/live-input"):
     return {}
 
 
+def register_paper_account(wallet, name):
+    conn = HTTPConnection("127.0.0.1", 8798, timeout=8)
+    try:
+        conn.request("POST", "/api/accounts", json.dumps({"leader": wallet, "name": name}),
+                     {"Content-Type": "application/json", "X-Paper-Action": "follow-account"})
+        response = conn.getresponse()
+        if response.status != 200 or json.load(response).get("leader") != wallet:
+            raise ValueError("account mismatch")
+    except (OSError, HTTPException, ValueError) as exc:
+        raise RuntimeError("暂时无法建立模拟账本，请稍后重试添加") from exc
+    finally:
+        conn.close()
+
+
 def mark_positions(exchange, positions):
     """Value the live shares at the best bid for display; manual execution obtains its own quote."""
     by_token = {}
     for p in positions:
         p.update(mark_price=None, mark_at=None, floating_pnl=None)
-        by_token[p["token"]] = p
+        by_token.setdefault(p["token"], []).append(p)
     if not by_token:
         return
     try:
@@ -50,21 +70,24 @@ def mark_positions(exchange, positions):
     for raw in books:
         if not isinstance(raw, dict):
             continue
-        p = by_token.get(str(raw.get("asset_id")))
-        if p is None or not p.get("cond"):
+        holdings = by_token.get(str(raw.get("asset_id")))
+        if not holdings:
             continue
+        token = str(raw["asset_id"])
         try:
-            book = parse_book(raw, {"token": p["token"], "condition": p["cond"]}, received_ms)
+            book = parse_book(raw, {"token": token, "condition": str(raw["market"]).lower()}, received_ms)
             if not (0 <= received_ms - book["source_ms"] <= 30_000 and book["bids"]):
                 continue
             bid = book["bids"][0][0]
         except (KeyError, ValueError, TypeError, ArithmeticError):
             continue
-        p.update(mark_price=bid, mark_at=book["source_ms"] / 1000,
-                 floating_pnl=p["qty"] * bid // SCALE - p["basis"])
+        for p in holdings:
+            if p.get("cond") and p["cond"].lower() == str(raw["market"]).lower():
+                p.update(mark_price=bid, mark_at=book["source_ms"] / 1000,
+                         floating_pnl=p["qty"] * bid // SCALE - p["basis"])
 
 
-def snapshot(runner, leader, now, *, execution=None):
+def snapshot(runner, leader, now, *, execution=None, source_wallet=WALLET, source_name="Tsamam", peer_cash_used=0):
     result = {"mode": "LIVE_PREVIEW", "orders_enabled": False, "wallet_ready": False, "capital_ceiling": LIVE_CAPITAL_CEILING,
               "as_of": now, "latest_buy": None, "reason": ""}
     # Read the same wallet and outstanding reservations used by the live coordinator.
@@ -87,7 +110,7 @@ def snapshot(runner, leader, now, *, execution=None):
         if runner.wallet.get("checked_at") != wallet["checked_at"] or runner.open_orders_at != orders_at:
             result["reason"] = "钱包余额或挂单刚刚更新，正在重新试算"
             return result
-    limits = live_capital_limits(cash, (execution or {}).get("realized_pnl", 0))
+    limits = live_capital_limits(cash + peer_cash_used, (execution or {}).get("realized_pnl", 0))
     exposure = (execution or {}).get("exposure") or {}
     capacity = max(0, min(limits["deploy"]-exposure.get("open_cost",0)-exposure.get("open_buy_reserved",0),
                           free - limits["reserve"]))
@@ -95,14 +118,14 @@ def snapshot(runner, leader, now, *, execution=None):
                   geo_blocked=geo.get("blocked") if geo.get("ready") and
                   0 <= now-geo.get("checked_at", 0) <= 300 else None)
     source = (leader or {}).get("source") or {}
-    if (not leader or leader.get("strategy") != STRATEGY or leader.get("wallet") != WALLET
+    if (not leader or leader.get("strategy") != STRATEGY or leader.get("wallet") != source_wallet
             or leader.get("mode") != "PAPER_ONLY" or not 0 <= now-source.get("at", 0) <= PORTFOLIO_TTL
             or any(type(source.get(k)) is not int or source[k] < 0 for k in ("cash", "marked"))):
-        result["reason"] = "等待 Tsamam 的最新资产估值"
+        result["reason"] = f"等待 {source_name} 的最新资产估值"
         return result
     total = source["cash"] + source["marked"]
     if total <= 0:
-        result["reason"] = "Tsamam 总资产为零，无法确定跟随比例"
+        result["reason"] = f"{source_name} 总资产为零，无法确定跟随比例"
         return result
     # The example models a new market and direction. The last signal has identifiable exposure.
     single_cap = min(capacity, limits["market_cap"], limits["group_cap"])

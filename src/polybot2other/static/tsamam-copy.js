@@ -30,6 +30,9 @@
   let liveReadAt = 0;
   let liveWrite = false;
   let unconfirmedChange = null;
+  const primaryLeader = "0x1e461ad274aba0ad9f20730572386acc331624e3";
+  let selectedLeader = primaryLeader, accountNames = new Map([[primaryLeader, "Tsamam"]]);
+  let paperWrite = false, addingAccount = false, sellLeader = null;
   let sellScope, sellToken = null, sellQuote = null, quoteRead = null, quoteTimer;
   const submittingSell = new Set();
   const uncertainSales = new Map();
@@ -51,6 +54,16 @@
     div.append(figure);
     if (detail) div.append(node("small", detail));
     return div;
+  }
+  const holdingHeaders = ["市场 / 方向","跟单账户","浮动盈亏","持仓估值","含费成本","份额","盘口买价","盘口时间","操作"];
+  const selectedName = () => accountNames.get(selectedLeader) || selectedLeader;
+  const sourceCell = r => cell(r.leader_name || accountNames.get(r.leader || selectedLeader) || "Tsamam",
+    r.leader ? r.leader.slice(0,6) + "…" + r.leader.slice(-4) : "");
+  const selectedUrl = path => path + (selectedLeader === primaryLeader ? "" : "?leader=" + encodeURIComponent(selectedLeader));
+  function holdingProfitCell(floating, basis, quoteNote) {
+    const rate = Number.isSafeInteger(floating) && basis > 0 ? 100 * floating / basis : null;
+    const percentage = rate === null ? "" : (rate > 0 ? "+" : "") + number(rate, 2) + "%";
+    return profitCell(floating, [percentage, quoteNote].filter(Boolean).join(" · "));
   }
   function holdingView(row, now) {
     const priced = Number.isSafeInteger(row.mark) && row.mark >= 0 && row.mark <= scale;
@@ -108,11 +121,15 @@
     wrap.scrollLeft = oldScroll;
   }
   function render(d) {
+    byId("paper-title").textContent = selectedName() + " 跟单 · 模拟盘";
+    byId("source-link").href = "https://polymarket.com/profile/" + selectedLeader;
+    accountControls();
     const surface = byId("status");
     const now = d.as_of;
     const running = d.start && now - d.last_poll <= 15 && !d.feed_error;
     surface.dataset.ok = String(Boolean(running));
-    surface.textContent = !d.start ? "正在建立跟单起点" : running ? "正在监听对方新成交" : "公开成交同步延迟";
+    const feedLabel = !d.start ? "正在建立跟单起点" : running ? "正在监听对方新成交" : "公开成交同步延迟";
+    surface.textContent = (d.paper_enabled === false ? "模拟跟单已关闭 · " : "") + feedLabel;
     const warnings = [d.feed_error, d.portfolio_error, d.matcher_error, d.settle_error, d.audit?.error, d.index?.error].filter(Boolean);
     if (d.source && now - d.source.at > 120) warnings.push("对方估值过期，买入等待核实");
     if (d.matcher && now - d.matcher > 45) warnings.push("盘口处理延迟");
@@ -159,11 +176,11 @@
         cell(price(avg), r.filled ? qty(r.filled) + " 份 · " + (delta > 0 ? (r.side === "BUY" ? "买贵 " : "少卖 ") : delta < 0 ? "改善 " : "同价 ") + number(Math.abs(delta), 3) + "¢" : ""),
         cell(r.reason, r.fill_ms ? "成交于 " + when(r.fill_ms / 1000) : "")];
     }, d.start ? "从北京时间 " + when(d.start) + " 开始监听，暂未发现新的公开成交。" : "正在读取账户起点。");
-    byId("exposure").textContent = d.groups.length ? "持仓与待买占用 · " +
+    byId("exposure").textContent = d.groups.length ? selectedName() + " 持仓与待买占用 · " +
       d.groups.map((g) => g.grp + " " + money(g.cost + g.pending)).join(" · ") : "";
     renderPaperPositions();
-    table("fills", ["市场 / 方向","动作","模拟时间","成交价 / 兑付价","份额","成交额","手续费","本次已实现盈亏"], d.fills,
-      (r) => [market(r), nameSide(r.side), when(r.ms / 1000), price(r.price), qty(r.qty), money(r.gross),
+    table("fills", ["市场 / 方向","跟单账户","动作","模拟时间","成交价 / 兑付价","份额","成交额","手续费","本次已实现盈亏"], d.all_fills || d.fills,
+      (r) => [market(r), sourceCell(r), nameSide(r.side), when(r.ms / 1000), price(r.price), qty(r.qty), money(r.gross),
         money(r.fee), profitCell(r.pnl, r.side === "BUY" ? "买入时尚未实现" : "")], "还没有模拟成交。");
     const positions = (d.source?.positions || []).filter((r) => r.status === "OPEN");
     byId("source-time").textContent = "公开在持 " + positions.length + " 项 · 更新 " + when(d.source?.at);
@@ -176,16 +193,13 @@
   function renderPaperPositions() {
     if (!paperSnapshot) return;
     const canSell = manualSellAllowed("paper");
-    table("holdings", ["市场 / 方向","浮动盈亏","持仓估值","含费成本","份额","盘口买价","盘口时间","操作"],
-      paperSnapshot.holdings.map(row => ({...holdingView(row, paperSnapshot.as_of), canSell})), (r) => {
-        const rate = r.floating !== null && r.basis > 0 ? 100 * r.floating / r.basis : null;
-        const detail = rate === null ? "" : (rate > 0 ? "+" : "") + number(rate, 2) + "%";
+    table("holdings", holdingHeaders,
+      (paperSnapshot.all_holdings || paperSnapshot.holdings).map(row => ({...holdingView(row, paperSnapshot.as_of), canSell})), (r) => {
         const quoteNote = r.value === null ? "暂无买价" : r.stale ? "报价已过期" : "";
-        const pnlNote = [detail, quoteNote].filter(Boolean).join(" · ");
-        return [market(r), profitCell(r.floating, pnlNote), money(r.value), money(r.basis),
+        return [market(r), sourceCell(r), holdingProfitCell(r.floating, r.basis, quoteNote), money(r.value), money(r.basis),
           qty(r.shares), price(r.mark), when(r.mark_at / 1000), sellButton("paper", r)];
       }, "模拟账户目前空仓。");
-    if (paperReadAt && paperSnapshot.last_manual_sell) showSellResult("paper", paperSnapshot.last_manual_sell);
+    if (paperReadAt) reconcileManualSale("paper", paperSnapshot.manual_sales, paperSnapshot.last_manual_sell);
     if (sellScope === "paper" && sellQuote && (!canSell || heldQty("paper", sellToken) !== sellQuote.held_qty)) {
       invalidateQuote("模拟持仓已变化，请重新报价。");
     }
@@ -197,15 +211,16 @@
 
   function manualSellAllowed(scope) {
     if (!visible || submittingSell.has(scope)) return false;
-    if (scope === "paper") return paperReadAt > 0 && Date.now() - paperReadAt <= 20000 &&
+    if (scope === "paper") return !paperWrite && paperReadAt > 0 && Date.now() - paperReadAt <= 20000 &&
       typeof paperSnapshot?.paper_control_token === "string" && !!paperSnapshot.paper_control_token;
     return !liveWrite && liveReadAt > 0 && Date.now() - liveReadAt <= 20000 &&
-      liveSnapshot.wallet_ready && !liveSnapshot.execution.block_reason && !liveSnapshot.execution.pending_count;
+      liveSnapshot.wallet_ready && !liveSnapshot.execution.block_reason && !liveSnapshot.pending_anywhere && !liveSnapshot.execution.pending_count;
   }
 
-  function positionFor(scope, token) {
-    const positions = scope === "paper" ? paperSnapshot?.holdings : liveSnapshot?.execution?.positions;
-    return positions?.find(p => p.token === token);
+  function positionFor(scope, token, leader = sellLeader) {
+    const positions = scope === "paper" ? (paperSnapshot?.all_holdings || paperSnapshot?.holdings) :
+      (liveSnapshot?.all_positions || liveSnapshot?.execution?.positions);
+    return positions?.find(p => p.token === token && (p.leader || primaryLeader) === (leader || primaryLeader));
   }
 
   function heldQty(scope, token) {
@@ -220,23 +235,37 @@
     const held = scope === "paper" ? position.shares : position.qty;
     button.disabled = !position.canSell || !position.token || !(held > 0);
     button.setAttribute("aria-label", label + " " + position.title + " · " + position.outcome);
-    button.addEventListener("click", () => openSell(scope, position.token));
+    button.addEventListener("click", () => openSell(scope, position.token, position.leader));
     return button;
   }
 
   function renderSellPositions() {
-    const positions = liveSnapshot?.execution?.positions;
+    const execution = liveSnapshot?.execution;
+    const positions = liveSnapshot?.all_positions || execution?.positions;
     const canSell = manualSellAllowed("live");
-    const rows = (positions || []).map((p) => ({...p, canSell}));
-    const empty = !liveReadAt || !Array.isArray(positions) ? "正在核对实盘持仓…" : "暂无 Tsamam 实盘跟单持仓。";
-    table("live-holdings", ["市场 / 方向","持仓份额","含费成本","浮动盈亏（按买一，未扣卖出费）","操作"], rows, (p) => {
+    const cached = !liveReadAt || Date.now() - liveReadAt > 20000;
+    const rows = (positions || []).map((p) => ({...p, canSell, cached}));
+    const groups = Object.entries(execution?.exposure?.groups || {})
+      .filter(([, amount]) => Number.isSafeInteger(amount) && amount > 0)
+      .map(([group, amount]) => group + " " + money(amount));
+    const notes = ["按买一估值，未扣卖出费"];
+    if (groups.length) notes.push(selectedName() + " 持仓与挂买占用 · " + groups.join(" · "));
+    if (execution && cached) notes.push("显示上次读取");
+    const exposure = byId("live-exposure");
+    if (exposure) exposure.textContent = notes.join(" · ");
+    const empty = !liveReadAt || !Array.isArray(positions) ? "正在核对实盘持仓…" : "暂无实盘跟单持仓。";
+    table("live-holdings", holdingHeaders, rows, (p) => {
       const marked = Number.isSafeInteger(p.floating_pnl);
-      const markTime = marked && p.mark_at ? when(p.mark_at) + "（北京）" : "";
-      const markNote = !marked ? "暂无最新买价" : !liveReadAt ? "上次读取 " + markTime : markTime;
-      return [market(p), shares(p.qty), precise(p.basis), profitCell(p.floating_pnl, markNote), sellButton("live", p)];
+      const value = marked && Number.isSafeInteger(p.basis) ? p.basis + p.floating_pnl : null;
+      const quoteNote = !marked ? "暂无最新买价" : p.cached ? "上次读取" : "";
+      return [market(p), sourceCell(p), holdingProfitCell(p.floating_pnl, p.basis, quoteNote), precise(value),
+        precise(p.basis), shares(p.qty), price(p.mark_price), when(p.mark_at), sellButton("live", p)];
     }, empty);
+    table("live-history", ["市场 / 方向","跟单账户","动作","时间（北京）","份额","含费支出 / 应收金额"],
+      liveSnapshot?.all_history || [], r => [market(r), sourceCell(r), nameSide(r.action), when(r.at),
+        qty(r.qty), precise(r.cash)], "暂无实盘成交与结算记录。");
     const last = liveSnapshot?.execution?.last_manual_sell;
-    if (liveReadAt && last) showSellResult("live", last);
+    if (liveReadAt) reconcileManualSale("live", liveSnapshot?.manual_sales, last);
     if (sellScope === "live" && sellQuote && (!canSell || heldQty("live", sellToken) !== sellQuote.held_qty)) {
       invalidateQuote("实盘持仓或委托状态已更新，请重新报价。");
     }
@@ -246,11 +275,18 @@
     return byId((scope === "paper" ? "paper-" : "") + "sell-" + field);
   }
 
+  function reconcileManualSale(scope, sales, selectedSale) {
+    const unknown = uncertainSales.get(scope);
+    const receipt = sales?.find(r => r.quote_id === unknown)
+      || sales?.find(r => r.leader === selectedLeader) || selectedSale;
+    if (receipt) showSellResult(scope, receipt);
+  }
+
   function showSellResult(scope, order) {
     const names = {SUBMITTING:"提交中", PENDING:"已提交，等待核对成交", UNKNOWN:"提交结果待核对",
       FILLED:"已成交 " + shares(order.qty) + "，扣费收入 " + precise(order.net),
       REJECTED:"交易所拒单", UNFILLED:"未成交"};
-    const marketName = [order.title, order.outcome].filter(Boolean).join(" · ");
+    const marketName = [order.leader_name, order.title, order.outcome].filter(Boolean).join(" · ");
     const realized = scope === "paper" && Number.isSafeInteger(order.pnl) && order.state === "FILLED"
       ? "本次已实现盈亏 " + exactProfit(order.pnl) : "";
     saleNotice(scope, "result").textContent = [scope === "paper" ? "最近手动模拟卖出" : "最近手动卖出", marketName,
@@ -272,21 +308,22 @@
   function closeSell() {
     clearTimeout(quoteTimer);
     if (quoteRead) quoteRead.abort();
-    quoteRead = sellQuote = sellToken = sellScope = null;
+    quoteRead = sellQuote = sellToken = sellScope = sellLeader = null;
     const dialog = byId("sell-dialog");
     if (dialog.open) dialog.close();
   }
 
-  function openSell(scope, token) {
+  function openSell(scope, token, leader) {
     if (!manualSellAllowed(scope)) return;
-    const position = positionFor(scope, token);
-    if (!position || !(heldQty(scope, token) > 0)) return;
+    const position = positionFor(scope, token, leader || primaryLeader);
+    if (!position || !((scope === "paper" ? position.shares : position.qty) > 0)) return;
     closeSell();
     sellScope = scope;
     sellToken = token;
+    sellLeader = leader || null;
     byId("sell-title").textContent = scope === "paper" ? "手动卖出模拟持仓" : "手动卖出实盘持仓";
     byId("sell-confirm").textContent = scope === "paper" ? "确认模拟卖出" : "确认实盘卖出";
-    byId("sell-market").textContent = position.title + " · " + position.outcome;
+    byId("sell-market").textContent = [position.leader_name, position.title, position.outcome].filter(Boolean).join(" · ");
     byId("sell-dialog").showModal();
     readSellQuote();
   }
@@ -303,7 +340,7 @@
   }
 
   async function readSellQuote() {
-    const scope = sellScope, token = sellToken;
+    const scope = sellScope, token = sellToken, leader = sellLeader;
     if (!token || submittingSell.has(scope) || quoteRead) return;
     if (!manualSellAllowed(scope)) { invalidateQuote(scope === "paper" ? "请等待模拟持仓更新。" : "请等待实盘钱包和委托状态更新。"); return; }
     const ctrl = new AbortController();
@@ -316,9 +353,10 @@
     byId("sell-status").textContent = "正在读取可卖份额、买盘和手续费…";
     const timeout = setTimeout(() => ctrl.abort(), 12000);
     try {
-      const q = await sellRequest(scope, "preview", {token}, ctrl.signal);
+      const q = await sellRequest(scope, "preview", leader ? {token, leader} : {token}, ctrl.signal);
       if (quoteRead !== ctrl) return;
-      if ((scope === "paper" && q.mode !== "PAPER_ONLY") || q.token !== token || typeof q.quote_id !== "string" || !q.quote_id ||
+      if ((scope === "paper" && q.mode !== "PAPER_ONLY") || (leader && q.leader !== leader) ||
+          q.token !== token || typeof q.quote_id !== "string" || !q.quote_id ||
           !manualSellAllowed(scope) || q.held_qty !== heldQty(scope, token) ||
           ![q.held_qty,q.qty,q.limit_price,q.gross,q.basis,q.fee,q.net,q.pnl].every(Number.isSafeInteger) ||
           q.qty <= 0 || q.qty > q.held_qty || q.limit_price <= 0 || q.limit_price > scale ||
@@ -360,8 +398,8 @@
     const ctrl = new AbortController();
     const timeout = setTimeout(() => ctrl.abort(), 15000);
     try {
-      const order = await sellRequest(scope, "confirm", {quote_id:q.quote_id}, ctrl.signal);
-      if (order.quote_id !== q.quote_id || order.token !== q.token || !order.state ||
+      const order = await sellRequest(scope, "confirm", q.leader ? {quote_id:q.quote_id, leader:q.leader} : {quote_id:q.quote_id}, ctrl.signal);
+      if ((q.leader && order.leader !== q.leader) || order.quote_id !== q.quote_id || order.token !== q.token || !order.state ||
           (scope === "paper" && (order.mode !== "PAPER_ONLY" || order.state !== "FILLED" ||
             ![order.qty, order.net, order.pnl].every(Number.isSafeInteger)))) throw Error("回执待核对");
       showSellResult(scope, order);
@@ -392,12 +430,13 @@
 
   function liveBudgetRules(d) {
     const ceiling = Number.isSafeInteger(d.capital_ceiling) ? d.capital_ceiling : 100 * scale;
-    return "跟单本金上限 " + precise(ceiling) + "，累计净亏损会调低上限，实际按钱包余额与上限中的较小值计算。按该本金预留 20%，单一市场最多 10%，相关方向合计最多 25%。";
+    return "每个账户独立计算，跟单本金上限 " + precise(ceiling) + "，本账户累计净亏损会调低上限。按该本金预留 20%，单一市场最多 10%，相关方向合计最多 25%。所有实际订单共用钱包可用余额。";
   }
   const firstBuyRule = "同一市场首次实盘买入时，若比例金额低于交易所最低要求，将在剩余额度内尝试当前盘口的最小可成交单。该市场已有实盘买入成交后，后续买入按比例跟随。";
   const sellRule = "对方减仓时，按其卖出比例卖出本策略的持仓。关闭后停止跟买和跟卖，保留已有持仓。";
 
   function renderLive(d) {
+    byId("live-title").textContent = selectedName() + " 跟单 · 实盘钱包";
     byId("live-status").textContent = d.wallet_ready ? "已连接钱包 " + d.address : d.reason;
     byId("live-clock").textContent = d.checked_at ? "余额核对 " + when(d.checked_at) + "（北京）" : "";
     const ratio = d.leader_equity > 0 ? number(d.limits.deploy / d.leader_equity * 100, 6) + "%" : "—";
@@ -428,17 +467,18 @@
   }
 
   function liveControls() {
+    accountControls();
     renderSellPositions();
     const button = byId("live-toggle");
     const enabled = liveSnapshot?.orders_enabled === true;
     const fresh = liveReadAt > 0 && Date.now() - liveReadAt <= 20000;
     // A stale ON snapshot can still request OFF with revision checking.
-    button.disabled = !liveSnapshot || liveWrite || (!fresh && !enabled);
+    button.disabled = !liveSnapshot || liveWrite || addingAccount || (!fresh && !enabled);
     button.textContent = liveWrite ? "正在更新开关" : enabled ? "关闭实盘跟单" :
       fresh ? "开启实盘跟单" : "等待核实开关";
     if (fresh) {
       button.setAttribute("role", "switch");
-      button.setAttribute("aria-label", "Tsamam 实盘跟单");
+      button.setAttribute("aria-label", selectedName() + " 实盘跟单");
       button.setAttribute("aria-checked", String(enabled));
     } else {
       for (const key of ["role", "aria-label", "aria-checked"]) button.removeAttribute(key);
@@ -459,7 +499,7 @@
   }
 
   function acceptLive(data) {
-    if (data?.mode !== "LIVE_COPY" || typeof data.orders_enabled !== "boolean" ||
+    if ((data?.leader || primaryLeader) !== selectedLeader || data?.mode !== "LIVE_COPY" || typeof data.orders_enabled !== "boolean" ||
         !Number.isSafeInteger(data.revision) || data.revision < 0 || !data.execution ||
         typeof data.control_token !== "string" || !data.control_token) throw Error("实盘状态不完整");
     liveSnapshot = data;
@@ -479,7 +519,7 @@
     liveRequest = ctrl;
     const timeout = setTimeout(() => ctrl.abort(), 6500);
     try {
-      const resp = await fetch("/api/tsamam-copy/live", { cache: "no-store", signal: ctrl.signal });
+      const resp = await fetch(selectedUrl("/api/tsamam-copy/live"), { cache: "no-store", signal: ctrl.signal });
       if (!resp.ok) throw Error();
       const data = await resp.json();
       if (visible && liveRequest === ctrl) {
@@ -509,7 +549,7 @@
     liveControls();
     if (!visible || byId("live-toggle").disabled) return;
     const enabled = !liveSnapshot.orders_enabled;
-    if (enabled && !window.confirm("开启 Tsamam 实盘跟单？\n确认后，系统将使用真实钱包跟随 Tsamam 的新买卖成交。\n\n" +
+    if (enabled && !window.confirm("开启 " + selectedName() + " 实盘跟单？\n确认后，系统将使用真实钱包跟随该账户的新买卖成交。\n\n" +
         liveBudgetRules(liveSnapshot) + "\n" + firstBuyRule + "\n" + sellRule)) return;
     const {control_token, revision} = liveSnapshot;
     stopLiveRead();
@@ -525,7 +565,7 @@
       const response = await fetch("/api/tsamam-copy/live/settings", {
         method: "POST", cache: "no-store", signal: ctrl.signal,
         headers: {"Content-Type": "application/json", "X-Live-Control": control_token},
-        body: JSON.stringify({enabled, revision})
+        body: JSON.stringify(liveSnapshot.leader ? {enabled, revision, leader:selectedLeader} : {enabled, revision})
       });
       const data = await response.json();
       if (!response.ok) {
@@ -547,21 +587,155 @@
     }
   });
 
+  function accountControls() {
+    const picker = byId("account-select"), paper = byId("paper-toggle");
+    const busy = liveWrite || paperWrite || addingAccount || submittingSell.size > 0;
+    const live = new Map((liveSnapshot?.accounts || []).map(a => [a.leader, a]));
+    const simulated = new Map((paperSnapshot?.accounts || []).map(a => [a.leader, a]));
+    for (const a of [...live.values(), ...simulated.values()]) accountNames.set(a.leader, a.leader_name);
+    const options = Array.from(accountNames, ([id, name]) => {
+      const flags = [];
+      if (live.has(id)) flags.push("实盘" + (live.get(id).enabled ? "开" : "关"));
+      if (simulated.has(id)) flags.push("模拟" + (simulated.get(id).enabled ? "开" : "关"));
+      return [id, [name, ...flags].join(" · ")];
+    });
+    const key = JSON.stringify(options);
+    if (cache.get("accounts") !== key) {
+      picker.replaceChildren(...options.map(([id, label]) => {
+        const option = node("option", label); option.value = id; return option;
+      }));
+      cache.set("accounts", key);
+    }
+    picker.value = selectedLeader;
+    picker.disabled = busy || options.length < 2;
+    byId("account-add").disabled = busy || !(liveSnapshot?.control_token || paperSnapshot?.paper_control_token);
+    const enabled = paperSnapshot?.paper_enabled;
+    const fresh = paperReadAt > 0 && Date.now() - paperReadAt <= 20000;
+    paper.disabled = busy || typeof enabled !== "boolean" || !paperSnapshot?.paper_control_token || (!fresh && !enabled);
+    paper.textContent = paperWrite ? "正在更新模拟开关" : enabled === true ? "关闭模拟跟单" :
+      enabled === false && fresh ? "开启模拟跟单" : "等待读取模拟开关";
+    if (fresh && typeof enabled === "boolean") {
+      paper.setAttribute("role", "switch");
+      paper.setAttribute("aria-label", selectedName() + " 模拟跟单");
+      paper.setAttribute("aria-checked", String(enabled));
+    } else {
+      for (const attr of ["role", "aria-label", "aria-checked"]) paper.removeAttribute(attr);
+    }
+  }
+
+  function selectAccount(wallet) {
+    if (wallet === selectedLeader) return;
+    closeSell();
+    stopLiveRead();
+    stopPaperRead();
+    selectedLeader = wallet;
+    liveSnapshot = paperSnapshot = null;
+    liveReadAt = paperReadAt = lastGood = 0;
+    unconfirmedChange = null;
+    for (const id of ["live-feedback","paper-feedback","sell-result","sell-feedback","paper-sell-result",
+        "paper-sell-feedback","clock","allocation","counts","exposure","source-time"]) byId(id).textContent = "";
+    for (const id of ["metrics","decisions","holdings","fills","source","history"]) {
+      cache.delete(id);
+      byId(id).replaceChildren();
+    }
+    byId("capital").textContent = "独立模拟盘";
+    byId("status").textContent = "正在读取 " + selectedName() + " 的模拟账户";
+    byId("paper-title").textContent = selectedName() + " 跟单 · 模拟盘";
+    byId("source-link").href = "https://polymarket.com/profile/" + wallet;
+    renderLive({reason:"正在读取实盘账户"});
+    liveControls();
+    if (visible) { refresh(); refreshLive(); }
+  }
+
+  byId("account-select").addEventListener("change", () => {
+    if (!byId("account-select").disabled) {
+      byId("account-feedback").textContent = "";
+      selectAccount(byId("account-select").value);
+    }
+  });
+
+  byId("account-form").addEventListener("submit", async ev => {
+    ev.preventDefault();
+    const input = byId("account-input"), account = input.value.trim();
+    if (!visible || byId("account-add").disabled || !account) return;
+    addingAccount = true;
+    const feedback = byId("account-feedback");
+    feedback.textContent = "正在核对公开账户…";
+    accountControls();
+    const ctrl = new AbortController();
+    const timeout = setTimeout(() => ctrl.abort(), 18000);
+    try {
+      const token = liveSnapshot?.control_token;
+      const resp = await fetch("/api/tsamam-copy/" + (token ? "live/accounts" : "paper/accounts"), {
+        method:"POST", cache:"no-store", signal:ctrl.signal,
+        headers:{"Content-Type":"application/json", ...(token ? {"X-Live-Control":token} :
+          {"X-Paper-Control":paperSnapshot.paper_control_token})}, body:JSON.stringify({account})
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw Error(data.error || "账户添加失败");
+      if (typeof data.leader !== "string" || !/^0x[0-9a-f]{40}$/.test(data.leader)) throw Error("账户地址待核实");
+      accountNames.set(data.leader, data.leader_name);
+      input.value = "";
+      feedback.textContent = data.leader_name + " 已在跟单列表中。";
+      selectAccount(data.leader);
+    } catch (err) {
+      feedback.textContent = err.name === "AbortError" ? "添加结果待核实，请查看账户列表。" : err.message;
+    } finally {
+      clearTimeout(timeout);
+      addingAccount = false;
+      accountControls();
+    }
+  });
+
+  byId("paper-toggle").addEventListener("click", async () => {
+    accountControls();
+    if (!visible || byId("paper-toggle").disabled) return;
+    const enabled = !paperSnapshot.paper_enabled;
+    const feedback = byId("paper-feedback");
+    stopPaperRead();
+    paperWrite = true;
+    accountControls();
+    feedback.textContent = "";
+    const ctrl = new AbortController();
+    const timeout = setTimeout(() => ctrl.abort(), 10000);
+    try {
+      const response = await fetch("/api/tsamam-copy/paper/settings", {method:"POST", cache:"no-store", signal:ctrl.signal,
+        headers:{"Content-Type":"application/json","X-Paper-Control":paperSnapshot.paper_control_token},
+        body:JSON.stringify({leader:selectedLeader, enabled, revision:paperSnapshot.paper_revision})});
+      const data = await response.json();
+      if (!response.ok) throw Error(data.error || "模拟开关尚未更新");
+      if (data.mode !== "PAPER_ONLY" || data.leader !== selectedLeader || data.paper_enabled !== enabled)
+        throw Error("模拟开关待核实");
+      feedback.textContent = selectedName() + (enabled ? " 已开启模拟跟单。" : " 已关闭模拟跟单。");
+      paperSnapshot.paper_enabled = enabled;
+      paperSnapshot.paper_revision = data.paper_revision;
+    } catch (err) {
+      feedback.textContent = err.name === "AbortError" ? "模拟开关待核实，正在重新读取。" : err.message;
+    } finally {
+      clearTimeout(timeout);
+      paperWrite = false;
+      paperReadAt = 0;
+      accountControls();
+      if (visible) refresh();
+    }
+  });
+
   function stopPaperRead() {
     clearTimeout(timer);
     if (request) { request.abort(); request = null; }
   }
 
   async function refresh() {
-    if (!visible || request || submittingSell.has("paper")) return;
+    if (!visible || request || paperWrite || submittingSell.has("paper")) return;
     const ctrl = new AbortController();
     request = ctrl;
     const timeout = setTimeout(() => ctrl.abort(), 6500);
     try {
-      const resp = await fetch("/api/tsamam-copy", { cache: "no-store", signal: ctrl.signal });
+      const resp = await fetch(selectedUrl("/api/tsamam-copy"), { cache: "no-store", signal: ctrl.signal });
       if (!resp.ok) throw Error();
       const data = await resp.json();
-      if (data.strategy !== "TSAMAM_COPY_PAPER_V1" || data.mode !== "PAPER_ONLY" || !Array.isArray(data.holdings)) throw Error();
+      if ((data.wallet || primaryLeader) !== selectedLeader || data.strategy !== "TSAMAM_COPY_PAPER_V1" ||
+          data.mode !== "PAPER_ONLY" || !Array.isArray(data.holdings)) throw Error();
       if (visible && request === ctrl) {
         paperSnapshot = data;
         paperReadAt = Date.now();
@@ -571,6 +745,7 @@
     } catch {
       if (visible && request === ctrl) {
         paperReadAt = 0;
+        accountControls();
         renderPaperPositions();
         byId("status").textContent = "跟单服务暂时连不上，正在重试";
         byId("status").dataset.ok = "false";

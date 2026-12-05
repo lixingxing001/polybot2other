@@ -6,7 +6,7 @@
     <title>EdgePulse</title>
     <link rel="icon" type="image/svg+xml" href="/static/edgepulse.svg">
     <link rel="stylesheet" href="/static/styles.css?v=20261203-scroll">
-    <link rel="stylesheet" href="/static/tsamam-copy.css?v=5">
+    <link rel="stylesheet" href="/static/tsamam-copy.css?v=6">
     <link rel="stylesheet" href="/static/paper-limit.css?v=1">
     <link rel="stylesheet" href="/static/paper-growth.css?v=20261119-league">
   </head>
@@ -736,6 +736,15 @@
         </section>
       </section>
       <section id="copy-page" class="app-page is-hidden" data-page="copy" aria-labelledby="nav-copy" aria-hidden="true">
+        <section class="panel copy-accounts" aria-label="跟单账户">
+          <label>跟单账户 <select id="copy-account-select" disabled><option>Tsamam</option></select></label>
+          <form id="copy-account-form">
+            <label for="copy-account-input">添加账户</label>
+            <input id="copy-account-input" placeholder="@用户名、主页链接或钱包地址" required maxlength="300" autocomplete="off">
+            <button id="copy-account-add" type="submit" disabled>添加</button>
+          </form>
+          <span id="copy-account-feedback" role="status"></span>
+        </section>
         <section class="panel copy-overview" aria-labelledby="copy-live-title">
           <div class="panel-head"><h2 id="copy-live-title">Tsamam 跟单 · 实盘钱包</h2>
             <button type="button" id="copy-live-toggle" disabled>正在读取实盘开关</button></div>
@@ -745,11 +754,12 @@
             <p id="copy-live-feedback" role="status"></p><p id="copy-live-plan"></p><p id="copy-live-example"></p></div>
         </section>
         <section class="panel copy-panel" aria-labelledby="copy-live-holdings-title">
-          <div class="panel-head"><h2 id="copy-live-holdings-title">我的实盘跟单持仓</h2></div>
+          <div class="panel-head"><h2 id="copy-live-holdings-title">我的实盘跟单持仓</h2><span id="copy-live-exposure"></span></div>
           <div id="copy-live-holdings"><p class="copy-empty">正在核对实盘持仓…</p></div>
           <p id="copy-sell-result" class="copy-sell-notice" role="status"></p>
           <p id="copy-sell-feedback" class="copy-sell-notice" role="status"></p>
         </section>
+        <section class="panel copy-panel"><div class="panel-head"><h2>实盘成交与结算</h2><span>全部跟单账户 · 最近 50 条</span></div><div id="copy-live-history"></div></section>
         <dialog id="copy-sell-dialog" aria-labelledby="copy-sell-title">
           <h2 id="copy-sell-title">手动卖出实盘持仓</h2>
           <p id="copy-sell-market"></p>
@@ -762,8 +772,10 @@
           </div>
         </dialog>
         <section class="panel copy-overview">
-          <div class="panel-head"><div><div id="copy-capital" class="eyebrow">独立模拟盘</div><h2>Tsamam 跟单</h2></div>
-            <a class="report-link" href="https://polymarket.com/@tsamam" target="_blank" rel="noopener noreferrer">查看对方账户 ↗</a></div>
+          <div class="panel-head"><div><div id="copy-capital" class="eyebrow">独立模拟盘</div><h2 id="copy-paper-title">Tsamam 跟单 · 模拟盘</h2></div>
+            <div class="copy-account-actions"><a id="copy-source-link" class="report-link" href="https://polymarket.com/@tsamam" target="_blank" rel="noopener noreferrer">查看对方账户 ↗</a>
+            <button type="button" id="copy-paper-toggle" disabled>正在读取模拟开关</button></div></div>
+          <p id="copy-paper-feedback" class="copy-sell-notice" role="status"></p>
           <div class="copy-monitor"><strong id="copy-status" role="status">正在读取跟单状态</strong><span id="copy-clock"></span></div>
           <div id="copy-metrics" class="copy-metrics"></div>
           <details class="copy-rules"><summary>跟单资金怎么分配</summary>
@@ -779,7 +791,7 @@
           <p id="copy-paper-sell-result" class="copy-sell-notice" role="status"></p>
           <p id="copy-paper-sell-feedback" class="copy-sell-notice" role="status"></p>
         </section>
-        <section class="panel copy-panel"><div class="panel-head"><h2>我的成交与结算</h2></div><div id="copy-fills"></div></section>
+        <section class="panel copy-panel"><div class="panel-head"><h2>模拟成交与结算</h2><span>全部跟单账户 · 最近 80 条</span></div><div id="copy-fills"></div></section>
         <section class="panel copy-panel"><div class="panel-head"><h2>对方当前持仓</h2><span id="copy-source-time"></span></div><div id="copy-source"></div></section>
         <section class="panel copy-panel"><div class="panel-head"><h2>启动前的公开成交</h2><span>仅供参考</span></div><div id="copy-history"></div></section>
       </section>
@@ -850,7 +862,7 @@
     <script src="/static/strategy-league.js?v=20261122-settle"></script>
     <script src="/static/forecast-observations.js?v=20261119-forward"></script>
     <script src="/static/paper-growth.js?v=20261122-settle"></script>
-    <script src="/static/tsamam-copy.js?v=8"></script>
+    <script src="/static/tsamam-copy.js?v=10"></script>
     <script src="/static/paper-limit.js?v=2"></script>
     <script src="/static/kelly-tab.js?v=4"></script>
     <script src="/static/app.js?v=20261203-scroll"></script>

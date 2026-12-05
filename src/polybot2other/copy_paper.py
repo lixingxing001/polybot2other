@@ -16,9 +16,10 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 from .copy_ledger import FOLLOW_SECS, CopyLedger
-from .copy_market import STRATEGY, CopyFeed, now_ms
+from .copy_market import STRATEGY, WALLET, CopyFeed, address, now_ms
 
 FEED_ERRORS = (
     OSError,
@@ -181,19 +182,132 @@ def manual_sell(path, value, *, confirm):
         return ledger.manual_sell_preview(value, book, fee, now_ms)
 
 
+class PaperAccounts:
+    def __init__(self, primary_path):
+        self.primary = Path(primary_path).resolve()
+        self.lock = threading.RLock()
+        self.members = {WALLET: ("Tsamam", self.primary)}
+        self.stop_event = threading.Event()
+        self.threads = []
+        self.running = False
+        primary = CopyLedger(self.primary, init=True)
+        with closing(primary.db) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS followed_accounts (wallet TEXT PRIMARY KEY, name TEXT NOT NULL)")
+            rows = db.execute("SELECT wallet,name FROM followed_accounts ORDER BY rowid").fetchall()
+        for r in rows:
+            self.register(r["wallet"], r["name"])
+
+    def register(self, wallet, name):
+        wallet = address(wallet)
+        if not isinstance(name, str) or not 0 < len(name.strip()) <= 100:
+            raise ValueError("跟单账户名称无效")
+        with self.lock:
+            if wallet in self.members:
+                return wallet
+            path = self.primary.parent / "leaders" / wallet / "copy-paper.sqlite3"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            CopyLedger(path, init=True, wallet=wallet).db.close()
+            with closing(sqlite3.connect(self.primary)) as db, db:
+                db.execute("INSERT OR IGNORE INTO followed_accounts(wallet,name) VALUES(?,?)", (wallet, name))
+            self.members[wallet] = (name, path)
+            if self.running:
+                self._start_member(wallet, path)
+        return wallet
+
+    def member(self, wallet):
+        with self.lock:
+            entry = self.members.get(address(wallet))
+        if entry is None:
+            raise ValueError("该模拟跟单账户尚未添加")
+        return entry
+
+    def view(self, wallet, now, *, combined):
+        name, path = self.member(wallet)
+        data = CopyLedger.snapshot(path, now)
+        if data["wallet"] != wallet:
+            raise ValueError("模拟账本归属不匹配")
+        data["leader_name"] = name
+        if not combined:
+            return data
+        holdings, fills, accounts, sales = [], [], [], []
+        with self.lock:
+            members = tuple(self.members.items())
+        for key, (label, file) in members:
+            if key == wallet:
+                positions, history = data["holdings"], data["fills"]
+                enabled = data["paper_enabled"]
+                last_sale = data["last_manual_sell"]
+            else:
+                ledger = CopyLedger(file)
+                with closing(ledger.db) as db:
+                    db.execute("BEGIN")
+                    positions, history = CopyLedger.position_history(db)
+                    enabled = ledger.get("paper_enabled", key == WALLET)
+                    last_sale = CopyLedger.last_manual_sale(db)
+            account = {"leader": key, "leader_name": label}
+            if last_sale:
+                sales.append({**last_sale, **account})
+            accounts.append({**account, "enabled": enabled})
+            holdings.extend({**row, **account} for row in positions)
+            fills.extend({**row, **account} for row in history)
+        fills.sort(key=lambda r: (r["ms"], r["id"], r["leader"]), reverse=True)
+        data.update(accounts=accounts, all_holdings=holdings, all_fills=fills[:80], manual_sales=sales)
+        return data
+
+    def _start_member(self, wallet, path):
+        def run(job):
+            ledger = CopyLedger(path)
+            with closing(ledger.db):
+                job(ledger, CopyFeed(wallet), self.stop_event)
+        for job in (activity_loop, portfolio_loop, market_loop, holdings_loop, audit_loop):
+            thread = threading.Thread(target=run, args=(job,), daemon=True, name=f"copy-{wallet[2:8]}-{job.__name__}")
+            self.threads.append(thread)
+            thread.start()
+
+    def start(self):
+        with self.lock:
+            self.running = True
+            for wallet, (_, path) in self.members.items():
+                self._start_member(wallet, path)
+
+    def stop(self):
+        with self.lock:
+            self.running = False
+            self.stop_event.set()
+        for thread in self.threads:
+            thread.join(timeout=0.5)
+
+
 class StatusHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def do_GET(self):
-        if self.path not in ("/api/status", "/api/live-input", "/health"):
+        request = urlsplit(self.path)
+        if request.path not in ("/api/status", "/api/live-input", "/api/accounts", "/health"):
             self.send_error(404)
             return
         now = int(time.time())
-        reader = CopyLedger.live_inputs if self.path == "/api/live-input" else CopyLedger.snapshot
-        data = reader(self.server.ledger_path, now)
+        try:
+            query = parse_qs(request.query, keep_blank_values=True)
+            ids = query.get("leader", [WALLET])
+            if len(ids) != 1:
+                raise ValueError("请选择一个跟单账户")
+            wallet = address(ids[0])
+            accounts = self.server.accounts
+            if request.path == "/api/accounts":
+                with accounts.lock:
+                    entries = [{"leader": w, "leader_name": n} for w, (n, _) in accounts.members.items()]
+                return self.send_json(200, {"accounts": entries})
+            _, path = accounts.member(wallet)
+            if request.path == "/api/live-input":
+                data = CopyLedger.live_inputs(path, now, wallet=wallet)
+            else:
+                data = accounts.view(wallet, now, combined=request.path == "/api/status" and query.get("scope") != ["account"])
+        except ValueError as exc:
+            return self.send_json(400, {"error": str(exc)})
         status = 200
-        if self.path == "/health":
+        if request.path == "/health":
             ok = (
                 bool(data.get("start"))
                 and 0 <= now - data.get("heartbeat", 0) < 30
@@ -213,11 +327,12 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path not in ("/api/manual-sell/preview", "/api/manual-sell/confirm"):
+        if self.path not in ("/api/manual-sell/preview", "/api/manual-sell/confirm", "/api/settings", "/api/accounts"):
             return self.send_json(404, {"error": "模拟操作不存在"})
         if (self.client_address[0] != "127.0.0.1"
                 or self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]
-                or self.headers.get_all("X-Paper-Action") != ["manual-sell"]
+                or self.headers.get_all("X-Paper-Action") != [
+                    "manual-sell" if self.path.startswith("/api/manual-sell/") else "follow-account"]
                 or "Origin" in self.headers or "Sec-Fetch-Site" in self.headers):
             return self.send_json(403, {"error": "请通过本机模拟面板操作"})
         confirm = self.path.endswith("/confirm")
@@ -230,24 +345,43 @@ class StatusHandler(BaseHTTPRequestHandler):
             if not 0 < length <= 1024:
                 raise ValueError
             body = json.loads(self.rfile.read(length).decode("utf-8"))
-            if not isinstance(body, dict) or set(body) != {field} or not isinstance(body[field], str):
+            if not isinstance(body, dict):
                 raise ValueError
-            value = body[field]
-            if confirm:
-                if not re.fullmatch(r"[0-9a-f]{32}", value):
+            wallet = address(body.get("leader", WALLET))
+            if self.path == "/api/accounts":
+                if set(body) != {"leader", "name"}:
                     raise ValueError
-            elif not re.fullmatch(r"[0-9]{1,78}", value) or int(value) >= 2**256:
-                raise ValueError
+                self.server.accounts.register(wallet, body["name"])
+                return self.send_json(200, {"mode": "PAPER_ONLY", "leader": wallet})
+            _, path = self.server.accounts.member(wallet)
+            if self.path == "/api/settings":
+                if (set(body) - {"leader"} != {"enabled", "revision"} or type(body["enabled"]) is not bool or
+                        type(body["revision"]) is not int or body["revision"] < 0):
+                    raise ValueError
+            else:
+                if set(body) - {"leader"} != {field} or not isinstance(body[field], str):
+                    raise ValueError
+                value = body[field]
+                if confirm:
+                    if not re.fullmatch(r"[0-9a-f]{32}", value):
+                        raise ValueError
+                elif not re.fullmatch(r"[0-9]{1,78}", value) or int(value) >= 2**256:
+                    raise ValueError
         except (ValueError, UnicodeError, RecursionError):
-            return self.send_json(400, {"error": "模拟卖出请求参数无效"})
+            return self.send_json(400, {"error": "模拟账户或请求参数无效"})
 
         try:
-            result = manual_sell(self.server.ledger_path, value, confirm=confirm)
+            if self.path == "/api/settings":
+                ledger = CopyLedger(path)
+                with closing(ledger.db):
+                    result = ledger.set_enabled(body["enabled"], body["revision"], time.time())
+            else:
+                result = manual_sell(path, value, confirm=confirm)
         except ValueError as exc:
             return self.send_json(409, {"error": problem(exc)})
         except FEED_ERRORS:
-            return self.send_json(503, {"error": "暂时无法核实模拟持仓或市场行情，请稍后重试"})
-        self.send_json(200, result)
+            return self.send_json(503, {"error": "暂时无法核实模拟账户或市场行情，请稍后重试"})
+        self.send_json(200, {**result, "leader": wallet})
 
 
 def main():
@@ -261,35 +395,18 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
 
-    def run(job):
-        ledger = CopyLedger(path)
-        try:
-            job(ledger, CopyFeed(), stop)
-        finally:
-            ledger.db.close()
-
     with (args.data_dir / "worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        CopyLedger(path, init=True).db.close()
+        accounts = PaperAccounts(path)
         with ThreadingHTTPServer(("127.0.0.1", args.port), StatusHandler) as server:
-            server.ledger_path = path
+            server.accounts = accounts
             server.timeout = 0.5
-            threads = [
-                threading.Thread(target=run, args=(job,), daemon=True)
-                for job in (
-                    activity_loop,
-                    portfolio_loop,
-                    market_loop,
-                    holdings_loop,
-                    audit_loop,
-                )
-            ]
-            for thread in threads:
-                thread.start()
-            while not stop.is_set():
-                server.handle_request()
-            for thread in threads:
-                thread.join(timeout=2)
+            accounts.start()
+            try:
+                while not stop.is_set():
+                    server.handle_request()
+            finally:
+                accounts.stop()
 
 
 if __name__ == "__main__":

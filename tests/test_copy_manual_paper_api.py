@@ -9,7 +9,7 @@ import pytest
 
 from polybot2other import copy_market, tail_market
 from polybot2other.copy_ledger import CopyLedger
-from polybot2other.copy_paper import StatusHandler
+from polybot2other.copy_paper import PaperAccounts, StatusHandler
 
 
 BASE = "/api/manual-sell/"
@@ -50,7 +50,7 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setattr(tail_market, "public_json", get)
     monkeypatch.setattr(copy_market, "public_json", get)
     with ThreadingHTTPServer(("127.0.0.1", 0), StatusHandler) as server:
-        server.ledger_path = path
+        server.accounts = PaperAccounts(path)
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
 

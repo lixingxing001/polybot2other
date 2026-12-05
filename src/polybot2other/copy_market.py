@@ -20,6 +20,12 @@ RPCS = ("https://polygon-bor-rpc.publicnode.com", "https://polygon.drpc.org")
 STRATEGY = "TSAMAM_COPY_PAPER_V1"
 
 
+def address(value):
+    if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", value) or int(value[2:], 16) == 0:
+        raise ValueError("无效的 Polymarket 钱包地址")
+    return value.lower()
+
+
 def now_ms():
     return time.time_ns() // 1_000_000
 
@@ -42,14 +48,14 @@ def risk_group(title, outcome, event, condition):
     return "事件·" + (event or condition)
 
 
-def pages(endpoint, params, *, history_only=False):
-    args = {"user": WALLET, "limit": 250, **params}
+def pages(endpoint, params, *, wallet=WALLET, history_only=False):
+    args = {"limit": 250, **params, "user": wallet}
     rows, cursors = [], set()
     for _ in range(100):
         page = public_json(f"{TAPE}/{endpoint}", args)
         batch = page["data"]
         if not isinstance(batch, list) or any(
-            str(r["proxy_wallet"]).lower() != WALLET for r in batch
+            str(r["proxy_wallet"]).lower() != wallet for r in batch
         ):
             raise ValueError("公开数据的钱包或分页不匹配")
         rows.extend(batch)
@@ -124,7 +130,7 @@ def rpc(url, method, params):
         return json.load(response)["result"]
 
 
-def public_cash():
+def public_cash(wallet=WALLET):
     for url in RPCS:
         try:
             if int(rpc(url, "eth_chainId", []), 16) != 137:
@@ -132,7 +138,7 @@ def public_cash():
             block = rpc(url, "eth_getBlockByNumber", ["latest", False])
             if not -5 <= time.time() - int(block["timestamp"], 16) <= 120:
                 continue
-            arg = {"to": PUSD, "data": "0x70a08231" + WALLET[2:].zfill(64)}
+            arg = {"to": PUSD, "data": "0x70a08231" + wallet[2:].zfill(64)}
             value = rpc(url, "eth_call", [arg, block["number"]])
             if re.fullmatch(r"0x[\da-fA-F]{64}", value):
                 return int(value, 16)
@@ -153,27 +159,31 @@ def fee_for(shares, price, fee):
 
 
 class CopyFeed(PublicFeed):
+    def __init__(self, wallet=WALLET):
+        super().__init__()
+        self.wallet = wallet
+
     def activity(self, start=None):
         return signals(
             pages(
                 "activity",
                 {"type": "TRADE", **({"start": start} if start else {})},
-                history_only=start is None,
+                wallet=self.wallet, history_only=start is None,
             )
         )
 
     def portfolio(self):
         started = int(time.time())
         with ThreadPoolExecutor(3) as pool:
-            pos = pool.submit(pages, "positions", {"status": "OPEN"})
-            value = pool.submit(public_json, TAPE + "/value", {"user": WALLET})
-            cash = pool.submit(public_cash)
+            pos = pool.submit(pages, "positions", {"status": "OPEN"}, wallet=self.wallet)
+            value = pool.submit(public_json, TAPE + "/value", {"user": self.wallet})
+            cash = pool.submit(public_cash, self.wallet)
             rows, marked, collateral = (
                 pos.result(),
                 value.result()["data"],
                 cash.result(),
             )
-        if marked["proxy_wallet"].lower() != WALLET:
+        if marked["proxy_wallet"].lower() != self.wallet:
             raise ValueError("公开估值的钱包不匹配")
         positions = [
             {
@@ -211,7 +221,7 @@ class CopyFeed(PublicFeed):
 
     def verify_recent(self):
         return signals(
-            pages("trades", {"taker_only": "false", "limit": 100}, history_only=True)
+            pages("trades", {"taker_only": "false", "limit": 100}, wallet=self.wallet, history_only=True)
         )
 
     def _position_market(self, m):

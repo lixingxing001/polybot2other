@@ -143,7 +143,7 @@ class CopyLiveLedger:
             (token,),
         ).fetchone()
         if row is None:
-            raise ValueError("该合约没有可卖的 Tsamam 实盘跟单持仓")
+            raise ValueError("该跟单账户没有这个合约的可卖持仓")
         if db.execute(f"SELECT 1 FROM orders WHERE state IN {PENDING} LIMIT 1").fetchone():
             raise ValueError("有实盘跟单委托待核对，请等成交确认后再操作")
         return dict(row)
@@ -151,6 +151,36 @@ class CopyLiveLedger:
     def realized_pnl(self):
         with self.connection() as db:
             return db.execute("SELECT coalesce(sum(pnl),0) FROM positions").fetchone()[0]
+
+    def capital_in_use(self):
+        # Attribute open cost and net losses to this follower when estimating another
+        # follower's sizing base. Only actual available wallet cash can fund an order.
+        with self.connection() as db:
+            return db.execute("""SELECT coalesce(sum(basis),0) - min(0,coalesce(sum(pnl),0))
+                                 FROM positions""").fetchone()[0]
+
+    def has_pending_order(self):
+        with self.connection() as db:
+            return db.execute(f"SELECT 1 FROM orders WHERE state IN {PENDING} LIMIT 1").fetchone() is not None
+
+    def recent_history(self, limit=50):
+        with self.connection() as db:
+            rows = db.execute("""
+                SELECT * FROM (
+                    SELECT o.updated_at AS at, p.title, p.outcome, o.action,
+                           sum(f.qty) AS qty,
+                           sum(CASE o.action WHEN 'BUY' THEN f.gross+f.fee ELSE f.gross-f.fee END) AS cash,
+                           o.external_id AS id
+                    FROM orders o JOIN fills f ON f.order_hash=o.external_id
+                    JOIN positions p ON p.token=o.token_id WHERE o.state='FILLED' GROUP BY o.external_id
+                    UNION ALL
+                    SELECT p.checked_at, p.title, p.outcome, 'SETTLE',
+                           (SELECT sum(CASE o.action WHEN 'BUY' THEN f.qty ELSE -f.qty END)
+                            FROM orders o JOIN fills f ON f.order_hash=o.external_id WHERE o.token_id=p.token),
+                           p.claim, p.token FROM positions p WHERE p.payout IS NOT NULL
+                ) ORDER BY at DESC, id DESC LIMIT ?
+            """, (limit,))
+            return [dict(r) for r in rows]
 
     def reservations(self, read_started_at):
         with self.connection() as db:

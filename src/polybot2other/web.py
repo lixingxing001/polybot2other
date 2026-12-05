@@ -244,8 +244,8 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
         self._send_json(payload, include_body)
 
-    def _tsamam_live_preview(self, include_body=True, *, write=False):
-        from .copy_live import mark_positions, read_leader, snapshot
+    def _tsamam_live_preview(self, include_body=True, *, write=False, add=False):
+        from .copy_market import WALLET
 
         try:
             runner = self._managed_live_runner(write=write)
@@ -253,59 +253,70 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_error_json(HTTPStatus.FORBIDDEN, str(exc), include_body)
         except ValueError as exc:
             return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc), include_body)
-        worker = runner.copy_live
-        if worker is None:
+        accounts = runner.copy_live
+        if accounts is None:
             return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "跟单实盘服务尚未连接", include_body)
-        if write:
-            try:
+        try:
+            if write:
                 command = self._read_json_body()
-                if (set(command) != {"enabled", "revision"} or type(command["enabled"]) is not bool
+                if add:
+                    if set(command) != {"account"}:
+                        raise ValueError("请输入要添加的跟单账户")
+                    member = accounts.add(command["account"])
+                    return self._send_json({"leader": member.wallet, "leader_name": member.name})
+                if (set(command) - {"leader"} != {"enabled", "revision"} or type(command["enabled"]) is not bool
                         or type(command["revision"]) is not int or command["revision"] < 0):
                     raise ValueError("跟单开关参数无效")
-            except (ValueError, UnicodeError) as exc:
-                return self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                member = accounts.member(command.get("leader", WALLET))
+            else:
+                params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                leaders = params.get("leader", [WALLET])
+                if len(leaders) != 1:
+                    raise ValueError("请选择一个跟单账户")
+                member = accounts.member(leaders[0])
+        except (ValueError, UnicodeError) as exc:
+            return self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc), include_body)
+        except RuntimeError as exc:
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc), include_body)
+        if write:
             try:
-                worker.set_enabled(command["enabled"], expected_revision=command["revision"])
+                member.worker.set_enabled(command["enabled"], expected_revision=command["revision"])
             except (ValueError, RuntimeError) as exc:
                 return self._send_error_json(HTTPStatus.CONFLICT, str(exc))
-        leader = read_leader("/api/status")
-        execution = worker.status()
-        if include_body and execution.get("positions"):
-            mark_positions(runner.exchange, execution["positions"])
-        execution["block_reason"] = runner._access_block(require_wallet=True, require_btc_feed=False)
-        view = snapshot(runner, leader, time.time(), execution=execution)
-        self._send_json({**view, "mode": "LIVE_COPY", "orders_enabled": execution["orders_enabled"],
-                         "revision": execution["revision"], "execution": execution,
-                         "control_token": runner.control_token}, include_body)
+        self._send_json(accounts.view(member, quotes=include_body), include_body)
 
     def _tsamam_manual_sell(self, *, confirm):
+        from .copy_market import WALLET
+
         try:
             runner = self._managed_live_runner(write=True)
         except PermissionError as exc:
             return self._send_error_json(HTTPStatus.FORBIDDEN, str(exc))
         except ValueError as exc:
             return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
-        worker = runner.copy_live
-        if worker is None:
+        accounts = runner.copy_live
+        if accounts is None:
             return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "跟单实盘服务尚未连接")
         field = "quote_id" if confirm else "token"
         try:
             body = self._read_json_body()
             value = body.get(field)
-            if (set(body) != {field} or not isinstance(value, str) or not value.isascii()
+            if (set(body) - {"leader"} != {field} or not isinstance(value, str) or not value.isascii()
                     or not 0 < len(value) <= 128 or value.strip() != value
                     or (not confirm and (not value.isdecimal() or int(value) >= 2**256))):
                 raise ValueError
+            member = accounts.member(body.get("leader", WALLET))
         except (ValueError, UnicodeError):
-            return self._send_error_json(HTTPStatus.BAD_REQUEST, "卖出请求参数无效")
+            return self._send_error_json(HTTPStatus.BAD_REQUEST, "卖出账户或请求参数无效")
         try:
+            worker = member.worker
             result = worker.manual_sell_confirm(value) if confirm else worker.manual_sell_preview(value)
         except ValueError as exc:
             return self._send_error_json(HTTPStatus.CONFLICT, str(exc))
         except Exception:
             message = "卖出状态暂时无法核实，请查看实盘委托记录" if confirm else "暂时无法取得卖出报价，请稍后重试"
             return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, message)
-        self._send_json(result)
+        self._send_json({**result, "leader": member.wallet, "leader_name": member.name})
 
     def _local_paper_control(self):
         host = self.headers.get("Host", "")
@@ -320,7 +331,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return False
 
-    def _tsamam_paper_sell(self, confirm):
+    def _tsamam_paper_sell(self, confirm=False, *, settings=False, add=False):
+        from .copy_market import WALLET, address
+
         provided = self.headers.get("X-Paper-Control", "")
         expected = self.server.tsamam_paper_control_token
         if (not self._local_paper_control() or self.headers.get_content_type() != "application/json"
@@ -329,19 +342,37 @@ class Handler(BaseHTTPRequestHandler):
         field = "quote_id" if confirm else "token"
         try:
             payload = self._read_json_body()
-            value = payload.get(field)
-            if (set(payload) != {field} or not isinstance(value, str) or not value.isascii()
-                    or (confirm and (len(value) != 32 or any(c not in "0123456789abcdef" for c in value)))
-                    or (not confirm and (not 1 <= len(value) <= 78 or not value.isdecimal() or int(value) >= 2**256))):
-                raise ValueError
-        except (UnicodeError, ValueError):
-            return self._send_error_json(HTTPStatus.BAD_REQUEST, "模拟卖出请求参数无效")
-        path = "/api/manual-sell/confirm" if confirm else "/api/manual-sell/preview"
+            if add:
+                from .copy_accounts import register_source
+                if set(payload) != {"account"}:
+                    raise ValueError
+                wallet, name = register_source(payload["account"])
+                runner = self.server.bot.managed_live
+                if runner is not None and runner.copy_live is not None:
+                    runner.copy_live.remember(wallet, name)
+                return self._send_json({"leader": wallet, "leader_name": name})
+            wallet = address(payload.get("leader", WALLET))
+            if settings:
+                if (set(payload) - {"leader"} != {"enabled", "revision"} or type(payload["enabled"]) is not bool
+                        or type(payload["revision"]) is not int or payload["revision"] < 0):
+                    raise ValueError
+                path = "/api/settings"
+            else:
+                value = payload.get(field)
+                if (set(payload) - {"leader"} != {field} or not isinstance(value, str) or not value.isascii()
+                        or (confirm and (len(value) != 32 or any(c not in "0123456789abcdef" for c in value)))
+                        or (not confirm and (not 1 <= len(value) <= 78 or not value.isdecimal() or int(value) >= 2**256))):
+                    raise ValueError
+                path = "/api/manual-sell/confirm" if confirm else "/api/manual-sell/preview"
+        except (UnicodeError, ValueError) as exc:
+            return self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc) or "模拟账户或请求参数无效")
+        except RuntimeError as exc:
+            return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
         port = self._public_paper_routes["/api/tsamam-copy"][1]
         conn = HTTPConnection("127.0.0.1", port, timeout=12)
         try:
-            conn.request("POST", path, body=json_bytes({field: value}), headers={
-                "Content-Type": "application/json", "X-Paper-Action": "manual-sell",
+            conn.request("POST", path, body=json_bytes(payload), headers={
+                "Content-Type": "application/json", "X-Paper-Action": "follow-account" if settings else "manual-sell",
             })
             response = conn.getresponse()
             raw = response.read(16385)
@@ -352,10 +383,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
             if response.status in {400, 403, 404, 409, 503} and isinstance(result.get("error"), str):
                 return self._send_error_json(HTTPStatus(response.status), result["error"])
-            if response.status != 200 or result.get("mode") != "PAPER_ONLY":
+            if (response.status != 200 or result.get("mode") != "PAPER_ONLY"
+                    or result.get("leader", WALLET) != wallet):
                 raise ValueError
         except (OSError, HTTPException, ValueError):
-            message = "模拟卖出结果暂未核实，请查看模拟成交记录" if confirm else "模拟报价暂不可用"
+            message = "模拟开关待核实，请刷新查看" if settings else (
+                "模拟卖出结果暂未核实，请查看模拟成交记录" if confirm else "模拟报价暂不可用")
             return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, message)
         finally:
             conn.close()
@@ -365,6 +398,17 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         route = parsed.path
         expected, port, path = self._public_paper_routes[route]
+        if route == "/api/tsamam-copy":
+            from .copy_market import WALLET, address
+            try:
+                ids = urllib.parse.parse_qs(parsed.query, keep_blank_values=True).get("leader", [WALLET])
+                if len(ids) != 1:
+                    raise ValueError("请选择一个跟单账户")
+                wallet = address(ids[0])
+                if wallet != WALLET:
+                    path += "?" + urllib.parse.urlencode({"leader": wallet})
+            except ValueError as exc:
+                return self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc), include_body)
         conn = HTTPConnection("127.0.0.1", port, timeout=2)
         try:
             conn.request("GET", path)
@@ -384,6 +428,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 data = json.load(response)
                 key = "strategy_id" if route == "/api/kelly-r1" else "strategy"
+                if route == "/api/tsamam-copy" and data.get("wallet", WALLET) != wallet:
+                    raise ValueError("unexpected source wallet")
                 if data.get(key) != expected or data.get("mode") != "PAPER_ONLY":
                     raise ValueError("unexpected Paper account")
         except (OSError, HTTPException, ValueError, AttributeError):
@@ -844,6 +890,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+        if self.path == "/api/tsamam-copy/paper/accounts":
+            return self._tsamam_paper_sell(add=True)
+        if self.path == "/api/tsamam-copy/paper/settings":
+            return self._tsamam_paper_sell(settings=True)
         if self.path == "/api/tsamam-copy/paper/sell/preview":
             return self._tsamam_paper_sell(False)
         if self.path == "/api/tsamam-copy/paper/sell/confirm":
@@ -852,6 +902,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._tsamam_manual_sell(confirm=False)
         if self.path == "/api/tsamam-copy/live/sell/confirm":
             return self._tsamam_manual_sell(confirm=True)
+        if self.path == "/api/tsamam-copy/live/accounts":
+            return self._tsamam_live_preview(write=True, add=True)
         if self.path == "/api/tsamam-copy/live/settings":
             return self._tsamam_live_preview(write=True)
         if self.path in self._paper_limit_folders:
@@ -1677,9 +1729,8 @@ def _dashboard_bot(settings: Settings) -> PaperTradingBot:
     store = TradeStore(settings.db_path, settings.initial_balance)
     bot = PaperTradingBot(settings, store)
     if bot.managed_live is not None:
-        from .copy_live import read_leader
-        from .copy_live_worker import CopyLiveWorker
-        bot.managed_live.copy_live = CopyLiveWorker(bot.managed_live, read_leader)
+        from .copy_accounts import CopyAccounts
+        bot.managed_live.copy_live = CopyAccounts(bot.managed_live)
     return bot
 
 

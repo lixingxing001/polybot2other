@@ -107,7 +107,7 @@ def affordable(budget, price, fee):
 
 
 class CopyLedger:
-    def __init__(self, path, *, init=False):
+    def __init__(self, path, *, init=False, wallet=WALLET):
         self.path = Path(path)
         self.db = sqlite3.connect(path, timeout=5, isolation_level=None)
         self.db.row_factory = sqlite3.Row
@@ -120,15 +120,22 @@ class CopyLedger:
                     self.db.execute("ALTER TABLE assets ADD COLUMN book_digest TEXT")
                 if "leader_before" not in {row[1] for row in self.db.execute("PRAGMA table_info(signals)")}:
                     self.db.execute("ALTER TABLE signals ADD COLUMN leader_before INTEGER")
+                if self.get("source_wallet", wallet) != wallet:
+                    raise ValueError("模拟账本与跟单账户地址不一致")
+                self.put("source_wallet", wallet)
+                if self.get("paper_enabled") is None:
+                    self.put("paper_enabled", wallet == WALLET)
+                    self.put("paper_revision", 0)
+                    self.put("paper_enabled_at", 0)
                 if self.db.execute("SELECT 1 FROM wallet WHERE id=1").fetchone() is None:
                     self.db.execute("INSERT INTO wallet(id,cash) VALUES(1,?)", (PRINCIPAL,))
                     self.put("principal", PRINCIPAL)
-                else:
-                    principal = self.get("principal", LEGACY_PRINCIPAL)
-                    if principal < PRINCIPAL:
+                elif wallet == WALLET:
+                    old_principal = self.get("principal", LEGACY_PRINCIPAL)
+                    if old_principal < PRINCIPAL:
                         self.db.execute(
                             "UPDATE wallet SET cash=cash+? WHERE id=1",
-                            (PRINCIPAL - principal,),
+                            (PRINCIPAL - old_principal,),
                         )
                         self.put("principal", PRINCIPAL)
         self.limits = capital_limits(self.get("principal", LEGACY_PRINCIPAL))
@@ -153,6 +160,21 @@ class CopyLedger:
             "INSERT OR REPLACE INTO meta VALUES(?,?)",
             (key, json.dumps(value, ensure_ascii=False)),
         )
+
+    def set_enabled(self, enabled, revision, now):
+        if type(enabled) is not bool or type(revision) is not int or revision < 0:
+            raise ValueError("模拟开关参数无效")
+        with self.transaction():
+            if self.get("paper_revision", 0) != revision:
+                raise ValueError("模拟开关已经更新，请刷新确认")
+            if self.get("paper_enabled", True) != enabled:
+                self.put("paper_enabled", enabled)
+                self.put("paper_revision", revision + 1)
+                self.put("paper_enabled_at", now)
+                self.db.execute("""UPDATE signals SET state='DONE',remaining=0,reason='模拟跟单开关已更新'
+                                   WHERE state IN ('WAIT','NEW')""")
+        return {"mode": "PAPER_ONLY", "wallet": self.get("source_wallet", WALLET),
+                "paper_enabled": enabled, "paper_revision": self.get("paper_revision", 0)}
 
     def portfolio(self, view):
         with self.transaction():
@@ -247,7 +269,11 @@ class CopyLedger:
                     (left, left, "对方已减仓，按比例撤回待买金额", old["key"]),
                 )
         state, reason, wanted = "SKIP", "", 0
-        if not in_order or not -2 <= age <= FOLLOW_SECS:
+        if not self.get("paper_enabled", True):
+            reason = "模拟跟单已关闭"
+        elif r["at"] <= self.get("paper_enabled_at", 0):
+            reason = "模拟跟单开启前的成交"
+        elif not in_order or not -2 <= age <= FOLLOW_SECS:
             reason = "成交较早或到达顺序落后，已错过跟单窗口"
         elif a["payout"] is not None:
             reason = "市场已经结算"
@@ -368,7 +394,7 @@ class CopyLedger:
             if not self._apply_book(asset, book):
                 return
             self.expire(ms // 1000)
-            if fee is not None:
+            if fee is not None and self.get("paper_enabled", True):
                 for side in ("SELL", "BUY"):
                     self.match(token, side, book, fee)
 
@@ -683,13 +709,15 @@ class CopyLedger:
                 )
 
     @classmethod
-    def live_inputs(cls, path, now):
+    def live_inputs(cls, path, now, *, wallet=WALLET):
         """Read source-wallet events independently of Paper fills, budgets and display pagination."""
         with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
             meta = {r["key"]: json.loads(r["value"]) for r in db.execute(
-                "SELECT key,value FROM meta WHERE key IN ('source','last_poll','feed_error','start')")}
+                "SELECT key,value FROM meta WHERE key IN ('source','last_poll','feed_error','start','source_wallet')")}
+            if meta.pop("source_wallet", WALLET) != wallet:
+                raise ValueError("公开跟单数据归属与账户不符")
             source = meta.get("source")
             if source:
                 meta["source"] = {key: source[key] for key in ("at", "cash", "marked")}
@@ -698,8 +726,32 @@ class CopyLedger:
                 FROM signals s JOIN assets a USING(token)
                 WHERE s.at>=? AND s.leader_before IS NOT NULL AND a.payout IS NULL
                 ORDER BY s.at,s.rowid""", (now-FOLLOW_SECS,))
-            return {**meta, "strategy": STRATEGY, "wallet": WALLET, "mode": "PAPER_ONLY",
+            return {**meta, "strategy": STRATEGY, "wallet": wallet, "mode": "PAPER_ONLY",
                     "as_of": now, "recent": [dict(row) for row in recent]}
+
+    @staticmethod
+    def position_history(db):
+        holdings = [
+            dict(r)
+            for r in db.execute("""SELECT token,cond,title,outcome,grp,shares,basis,mark,mark_at
+                    FROM assets WHERE shares>0 ORDER BY basis DESC""")
+        ]
+        fills = [
+            dict(r)
+            for r in db.execute("""SELECT f.*,a.title,a.outcome FROM fills f JOIN assets a USING(token)
+                                            ORDER BY f.id DESC LIMIT 80""")
+        ]
+        return holdings, fills
+
+    @staticmethod
+    def last_manual_sale(db):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_sell_quotes'").fetchone():
+            row = db.execute(
+                "SELECT receipt FROM paper_sell_quotes WHERE fill_id IS NOT NULL ORDER BY fill_id DESC LIMIT 1"
+            ).fetchone()
+            if row:
+                return json.loads(row[0])
+        return None
 
     @classmethod
     def snapshot(cls, path, now):
@@ -714,11 +766,7 @@ class CopyLedger:
             }
             limits = capital_limits(meta.get("principal", LEGACY_PRINCIPAL))
             cash = db.execute("SELECT cash FROM wallet").fetchone()[0]
-            holdings = [
-                dict(r)
-                for r in db.execute("""SELECT token,cond,title,outcome,grp,shares,basis,mark,mark_at
-                        FROM assets WHERE shares>0 ORDER BY basis DESC""")
-            ]
+            holdings, fills = cls.position_history(db)
             reserved = db.execute("""SELECT COALESCE(SUM(remaining),0) FROM signals WHERE state='WAIT'
                                   AND side='BUY'""").fetchone()[0]
             basis = sum(r["basis"] for r in holdings)
@@ -740,16 +788,7 @@ class CopyLedger:
                     + " WHERE state='HISTORY' ORDER BY at DESC,s.rowid DESC LIMIT 25"
                 )
             ]
-            fills = [
-                dict(r)
-                for r in db.execute("""SELECT f.*,a.title,a.outcome FROM fills f JOIN assets a USING(token)
-                                                ORDER BY f.id DESC LIMIT 80""")
-            ]
-            last_sell = None
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_sell_quotes'").fetchone():
-                last_sell = db.execute(
-                    "SELECT receipt FROM paper_sell_quotes WHERE fill_id IS NOT NULL ORDER BY fill_id DESC LIMIT 1"
-                ).fetchone()
+            last_sell = cls.last_manual_sale(db)
             stats = dict(
                 db.execute("""SELECT COUNT(*) AS tracked,COALESCE(SUM(filled>0),0) AS matched,
                       COALESCE(SUM(state='WAIT'),0) AS waiting FROM signals WHERE state!='HISTORY'""").fetchone()
@@ -768,7 +807,7 @@ class CopyLedger:
             **meta,
             "strategy": STRATEGY,
             "mode": "PAPER_ONLY",
-            "wallet": WALLET,
+            "wallet": meta.get("source_wallet", WALLET),
             "scale": SCALE,
             "as_of": now,
             "rules": {
@@ -793,5 +832,5 @@ class CopyLedger:
             "recent": recent,
             "history": history,
             "fills": fills,
-            "last_manual_sell": json.loads(last_sell[0]) if last_sell else None,
+            "last_manual_sell": last_sell,
         }

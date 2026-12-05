@@ -1,6 +1,7 @@
 """Real-wallet Tsamam copy execution. The paper collector supplies leader activity only."""
 
 import json
+import os
 import secrets
 import sqlite3
 import threading
@@ -22,11 +23,11 @@ def _units(value):
     return int(amount)
 
 
-def _source_equity(data, now):
+def _source_equity(data, now, wallet=WALLET):
     source = data.get("source") or {}
     if (
         data.get("strategy") != STRATEGY
-        or data.get("wallet") != WALLET
+        or data.get("wallet") != wallet
         or data.get("mode") != "PAPER_ONLY"
         or data.get("feed_error")
         or not 0 <= now - data.get("last_poll", 0) <= 15
@@ -39,10 +40,14 @@ def _source_equity(data, now):
 
 
 class CopyLiveWorker:
-    def __init__(self, runner, leader_reader, *, path=None, broker=None, clock=time.time, payout_reader=None):
+    def __init__(self, runner, leader_reader, *, path=None, broker=None, clock=time.time, payout_reader=None,
+                 source_wallet=WALLET, source_name="Tsamam", accounts=None):
         self.runner = runner
         self.clock = clock
         self.leader_reader = leader_reader
+        self.source_wallet = source_wallet
+        self.source_name = source_name
+        self.accounts = accounts
         if broker is None:
             from .copy_live_broker import CopyLiveBroker
 
@@ -67,6 +72,8 @@ class CopyLiveWorker:
         reason = self.runner._access_block(require_wallet=True, require_btc_feed=False)
         if reason:
             raise ValueError(reason)
+        if self.accounts and self.accounts.peer_pending(self.source_wallet):
+            raise ValueError("其他跟单账户有委托待核对，请等成交确认后再操作")
         return self.runner.exchange.identity
 
     def _sell_position(self, db, token, identity):
@@ -229,6 +236,8 @@ class CopyLiveWorker:
                 return self.status()
             wallet = control["wallet"]
             if enabled:
+                if self.source_wallet == os.getenv("POLYBOT2OTHER_LIVE_FUNDER_ADDRESS", "").strip().lower():
+                    raise ValueError("不能跟随当前实盘钱包自身")
                 reason = self.runner._access_block(require_wallet=True, require_btc_feed=False)
                 if reason:
                     raise ValueError(reason)
@@ -305,7 +314,8 @@ class CopyLiveWorker:
                 or self.runner.open_orders_at != at
             ):
                 raise ValueError("钱包余额或挂单已更新，重新核对")
-        return live_capital_limits(_units(wallet["balance"]), self.ledger.realized_pnl()), free
+        peer_cash = self.accounts.peer_cash_used(self.source_wallet) if self.accounts else 0
+        return live_capital_limits(_units(wallet["balance"]) + peer_cash, self.ledger.realized_pnl()), free
 
     def step(self):
         with self._step_lock:
@@ -327,11 +337,14 @@ class CopyLiveWorker:
             self._settle_one()
             if not control["enabled"]:
                 return
+            if self.source_wallet == os.getenv("POLYBOT2OTHER_LIVE_FUNDER_ADDRESS", "").strip().lower():
+                self._note("当前实盘钱包与跟单账户相同，已停止跟单")
+                return
             data = self.leader_reader() or {}
             now = self.clock()
-            equity = _source_equity(data, now)
+            equity = _source_equity(data, now, self.source_wallet)
             if not equity:
-                self._note("等待 Tsamam 最新成交与资产估值")
+                self._note(f"等待 {self.source_name} 最新成交与资产估值")
                 return
             try:
                 limits, free = self._funds()
@@ -417,11 +430,14 @@ class CopyLiveWorker:
             now = self.clock()
             if (
                 now - latest["at"] > FOLLOW_SECS
-                or not _source_equity(data, now)
+                or not _source_equity(data, now, self.source_wallet)
                 or self.runner.exchange.identity != control["wallet"]
                 or now >= context["expires_at"]
             ):
                 return False
+            if self.accounts and self.accounts.peer_pending(self.source_wallet):
+                self._note("其他跟单账户有委托待核对，等待确认")
+                return True
             limits, free = self._funds()
             with self.ledger.connection(write=True) as db:
                 if db.execute("SELECT revision FROM control").fetchone()[0] != control["revision"]:

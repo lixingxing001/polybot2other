@@ -1,41 +1,29 @@
 import http.client
 import json
 from http.server import ThreadingHTTPServer
-from threading import RLock, Thread
+from threading import Event, RLock, Thread
 from types import SimpleNamespace
 
 import pytest
 
-from polybot2other import copy_live
+from polybot2other import copy_accounts
+from polybot2other.copy_market import WALLET
 from polybot2other.web import Handler
 
 
-class Switch:
-    def __init__(self):
-        self.enabled = False
-        self.revision = 0
-
-    def status(self):
-        return {"orders_enabled": self.enabled, "revision": self.revision}
-
-    def set_enabled(self, enabled, *, expected_revision):
-        if self.revision != expected_revision:
-            raise ValueError("设置已更新")
-        self.enabled = enabled
-        self.revision += 1
-
-
 @pytest.fixture
-def endpoint(monkeypatch):
-    runner = SimpleNamespace(copy_live=Switch(), _lock=RLock(), wallet={}, open_orders_at=0,
-                             geo={}, control_token="unit-test", _access_block=lambda **kw: None)
-    monkeypatch.setattr(copy_live, "read_leader", lambda path: {})
+def endpoint(monkeypatch, tmp_path):
+    runner = SimpleNamespace(_lock=RLock(), _order_lock=RLock(), _stop=Event(), wallet={}, open_orders_at=0,
+                             path=tmp_path, exchange=SimpleNamespace(identity="test-wallet"), geo={},
+                             control_token="unit-test", _access_block=lambda **kw: None)
+    monkeypatch.setattr(copy_accounts, "read_leader", lambda *a, **kw: {})
+    runner.copy_live = copy_accounts.CopyAccounts(runner)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.bot = SimpleNamespace(managed_live=runner)
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield server.server_address, runner.copy_live
+            yield server.server_address, runner.copy_live.member(WALLET).worker
         finally:
             server.shutdown()
             thread.join()
@@ -62,7 +50,7 @@ def test_private_switch_off_on_restart_revision_and_scope(endpoint):
         assert call(endpoint,"POST",cmd,**{**headers,**header})[0] == 403
     for invalid in ({**cmd,"enabled":1},{**cmd,"revision":True},{**cmd,"strategy":"BTC"}):
         assert call(endpoint,"POST",invalid,**headers)[0] == 400
-    assert not endpoint[1].enabled
+    assert not endpoint[1].status()["orders_enabled"]
     assert call(endpoint,"POST",cmd,**headers)[1]["orders_enabled"] is True
     assert call(endpoint,"POST",cmd,**headers)[0] == 409
     assert call(endpoint,"POST",{"enabled":False,"revision":1},**headers)[1]["orders_enabled"] is False
@@ -97,4 +85,25 @@ def test_manual_sell_requires_local_control_and_a_server_quote(endpoint, monkeyp
     assert calls == [("preview", "123")]
     assert call(endpoint, "POST", {"quote_id":"expired"}, suffix="/sell/confirm", **headers)[0] == 409
     assert call(endpoint, "POST", {"quote_id":"quote-1"}, suffix="/sell/confirm", **headers)[1]["state"] == "PENDING"
-    assert not switch.enabled
+    assert not switch.status()["orders_enabled"]
+
+
+def test_register_is_idempotent_scopes_controls_and_sales(endpoint, monkeypatch):
+    wallet = "0x" + "12"*20
+    headers = {"X-Live-Control": "unit-test", "Content-Type": "application/json"}
+    monkeypatch.setattr(copy_accounts, "register_source", lambda ref: (wallet, "New source"))
+    for _ in range(2):
+        assert call(endpoint, "POST", {"account": "@new"}, suffix="/accounts", **headers) == (
+            200, {"leader": wallet, "leader_name": "New source"})
+    view = call(endpoint, "GET", suffix="?leader=" + wallet)[1]
+    assert len(view["accounts"]) == 2 and view["orders_enabled"] is False
+    cmd = {"leader": wallet, "revision": 0, "enabled": True}
+    assert call(endpoint, "POST", cmd, **headers)[1]["orders_enabled"] is True
+    assert not endpoint[1].status()["orders_enabled"]
+    assert call(endpoint, "GET", suffix="?leader=unknown")[0] == 400
+    worker = endpoint[1].accounts.member(wallet).worker
+    monkeypatch.setattr(worker, "manual_sell_preview", lambda token: {"quote_id":"other", "token":token})
+    monkeypatch.setattr(worker, "manual_sell_confirm", lambda value: {"quote_id":value, "token":"123"})
+    for action, body in (("preview", {"token":"123"}), ("confirm", {"quote_id":"other"})):
+        status, result = call(endpoint, "POST", {**body,"leader":wallet}, suffix="/sell/"+action, **headers)
+        assert status == 200 and result["leader"] == wallet and result["quote_id"] == "other"
