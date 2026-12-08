@@ -15,6 +15,7 @@ from py_clob_client_v2.client import ClobClient as SDKClient
 from py_clob_client_v2.exceptions import PolyApiException
 
 from .live import PolymarketLiveClient
+from .managed_live_book import market_book_key
 from .managed_live_recovery import (normalize_error, FINALIZE_AFTER_END_SECONDS,
                                     is_fak_no_match,response_acceptance_evidence,saved_fak_no_match)
 from .copy_live_protocol import CONDITIONAL_V2
@@ -30,6 +31,10 @@ class OrderSubmissionUncertain(RuntimeError):
     def __init__(self,details):
         super().__init__(details.get("error_message") or "提交结果待核对")
         self.details=details
+
+
+class PaperBookRulesChanged(ValueError):
+    """行情与已读取的市场规则不符，须重新取得官方参数。"""
 
 
 def number(value):
@@ -107,6 +112,7 @@ class ManagedExchange:
         self.http = httpx.Client(timeout=httpx.Timeout(5, connect=3), follow_redirects=False, http2=False,
                                  limits=httpx.Limits(max_connections=20,max_keepalive_connections=10,keepalive_expiry=60))
         self._market_info = {}
+        self._paper_book_rules = None
         # SDK exceptions can include raw response bodies; expose only our sanitized errors.
         logging.getLogger("py_clob_client_v2.http_helpers.helpers").setLevel(logging.CRITICAL)
 
@@ -236,25 +242,48 @@ class ManagedExchange:
         raw = response.json()
         info = self._market_rules(market, raw)
         version = raw.get("v")
-        if version in (None, "", "ctf", "v1"):
-            return info
-        if version != "v2":
+        if version not in (None, "", "ctf", "v1", "v2"):
             raise ValueError("模拟盘暂不支持该市场协议")
         tokens = raw["t"]
-        if (raw.get("c") != market.condition_id or len(tokens) != 2
-                or {(t.get("o"), t.get("t")) for t in tokens} != {("Up", market.up_token), ("Down", market.down_token)}):
+        directions = {(t.get("o"), t.get("t")) for t in tokens if isinstance(t, dict)}
+        # V1 可能省略重复的方向标签；返回了标签时，必须与官方期次两个代币逐一吻合。
+        if (not market.condition_id or market.up_token == market.down_token or len(tokens) != 2
+                or (version == "v2" or raw.get("c") is not None) and raw.get("c") != market.condition_id
+                or (version == "v2" or any(label is not None for label, _ in directions))
+                and directions != {("Up", market.up_token), ("Down", market.down_token)}):
             raise ValueError("官方模拟市场或方向标识不匹配")
-        if info.get("taker_only") is not True or number(raw.get("mos", 0)) <= 0:
+        info.update(condition_id=market.condition_id, up_token=market.up_token, down_token=market.down_token,
+                    paper_protocol="v2" if version == "v2" else "v1")
+        if raw.get("mos") is not None:
+            info["min_order_size"] = number(raw["mos"])
+        if version == "v2" and (info.get("taker_only") is not True or info.get("min_order_size", 0) <= 0):
             raise ValueError("缺少模拟盘所需的官方吃单规则")
-        return {**info, "paper_protocol": version, "condition_id": market.condition_id,
-                "min_order_size": number(raw["mos"])}
+        return info
 
-    def paper_rest_book(self, token_id, market, info):
-        if info.get("paper_protocol") != "v2":
-            return self.rest_book(token_id)
-        if info["condition_id"] != market.condition_id or token_id not in (market.up_token, market.down_token):
+    def paper_market_book(self, token_id, market, *, allow_empty_sides=False, strict_received_time=True):
+        """按期缓存公开规则，每次重新读取订单簿；空侧只供显式请求的观察流程。"""
+        if token_id not in (market.up_token, market.down_token):
             raise ValueError("官方模拟盘口与市场不匹配")
-        return self._read_book(token_id, display_only=False, strict_received_time=True, paper_rules=info)
+        key = market_book_key(market)
+        cached = self._paper_book_rules
+        if cached is None or cached[0] != key:
+            cached = (key, self.paper_market_info(market))
+            self._paper_book_rules = cached
+        try:
+            return self.paper_rest_book(token_id, market, cached[1], allow_empty_sides=allow_empty_sides,
+                                        strict_received_time=strict_received_time)
+        except PaperBookRulesChanged:
+            if self._paper_book_rules is cached:
+                self._paper_book_rules = None
+            raise
+
+    def paper_rest_book(self, token_id, market, info, *, allow_empty_sides=False, strict_received_time=True):
+        if ((info.get("condition_id"), info.get("up_token"), info.get("down_token"))
+                != (market.condition_id, market.up_token, market.down_token)
+                or token_id not in (market.up_token, market.down_token)):
+            raise ValueError("官方模拟盘口与市场不匹配")
+        return self._read_book(token_id, display_only=False, strict_received_time=strict_received_time,
+                               allow_empty_sides=allow_empty_sides, paper_rules=info)
 
     def rest_book(self, token_id, *, strict_received_time=False):
         return self._read_book(token_id,display_only=False,strict_received_time=strict_received_time)
@@ -277,11 +306,14 @@ class ManagedExchange:
         response.raise_for_status()
         raw = response.json()
         if paper_rules is not None:
-            if (raw.get("version") != "v2" or raw.get("market") != paper_rules["condition_id"]
+            book_version = raw.get("version")
+            if book_version in (None, "", "v1", "ctf"):
+                book_version = "v1"
+            if (book_version != paper_rules["paper_protocol"] or raw.get("market") != paper_rules["condition_id"]
                     or str(raw.get("tick_size")) != paper_rules["tick_size"]
-                    or number(raw.get("min_order_size", 0)) != paper_rules["min_order_size"]
+                    or ("min_order_size" in paper_rules and number(raw.get("min_order_size", 0)) != paper_rules["min_order_size"])
                     or raw.get("neg_risk") is not paper_rules["neg_risk"]):
-                raise ValueError("模拟盘口与官方市场规则不一致")
+                raise PaperBookRulesChanged("模拟盘口与官方市场规则不一致")
         elif raw.get("version") not in (None,"","ctf","v1"):
             raise ValueError("该市场使用新的交易协议，当前 SDK 暂不提交订单")
         if str(raw.get("asset_id")) != str(token_id):

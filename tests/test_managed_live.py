@@ -696,6 +696,41 @@ class ManagedLiveTests(unittest.TestCase):
             raw["bids"]=[]
             with self.assertRaisesRegex(ValueError,"缺失"):exchange.valuation_book("up")
 
+    def test_public_recovery_binds_both_protocols_and_refreshes_changed_rules(self):
+        exchange = ManagedExchange(self.settings)
+        self.addCleanup(exchange.http.close)
+        rules = {"c":"condition","t":[{"t":"up","o":"Up"},{"t":"down","o":"Down"}],
+                 "mts":.01,"mos":5,"fd":{"r":.05,"e":1,"to":True}}
+        book = {"market":"condition","asset_id":"up","tick_size":"0.01","min_order_size":"5","neg_risk":False,
+                "timestamp":time.time()*1000,"bids":[{"price":".39","size":"15"}],"asks":[{"price":".4","size":"18"}]}
+        reads = []
+        def public_get(url, params=None):
+            reads.append(url.rsplit("/",1)[-1])
+            raw = rules if params is None else {**book,"asset_id":params["token_id"]}
+            return Mock(json=lambda:raw)
+        with patch.object(exchange.http,"get",side_effect=public_get), patch.object(exchange,"client",side_effect=AssertionError):
+            self.assertEqual(exchange.paper_market_book("up",self.market)["best_bid"],.39)
+            self.assertEqual(exchange.paper_market_book("down",self.market)["token_id"],"down")
+            self.assertEqual(reads,["condition","book","book"])
+            book["version"]=rules["v"]="v2"
+            with self.assertRaisesRegex(ValueError,"规则不一致"):
+                exchange.paper_market_book("up",self.market)
+            self.assertEqual(exchange.paper_market_book("up",self.market)["best_ask"],.4)
+            self.assertEqual(reads[-2:],["condition","book"])
+            with self.assertRaisesRegex(ValueError,"新的交易协议"):
+                exchange.rest_book("up")
+            book["asks"]=[]
+            with self.assertRaisesRegex(ValueError,"缺失"):
+                exchange.paper_market_book("up",self.market)
+            observed=exchange.paper_market_book("up",self.market,allow_empty_sides=True)
+            self.assertEqual(observed["asks"],[])
+            self.assertIsNone(observed["best_ask"])
+            book["timestamp"]=(time.time()-5)*1000
+            with self.assertRaisesRegex(ValueError,"过期"):
+                exchange.paper_market_book("up",self.market,allow_empty_sides=True)
+            with self.assertRaisesRegex(ValueError,"方向标识不匹配"):
+                exchange.paper_market_book("up",replace(self.market,condition_id="replacement"))
+
     def test_portfolio_read_failure_does_not_become_zero(self):
         exchange=ManagedExchange(self.settings);self.addCleanup(exchange.http.close)
         with patch.object(exchange.http,"get",side_effect=TimeoutError),self.assertRaises(ValueError):

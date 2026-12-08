@@ -21,7 +21,8 @@ def fresh_empty_side(market, side, book, now):
 
 class R1TrialFeed(TrialFeed):
     def __init__(self, source, exchange):
-        super().__init__(source, exchange, strict_received_time=True)
+        super().__init__(source, exchange, strict_received_time=True,
+                         market_book_reader=exchange.paper_market_book)
         self._public_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="r1-public-book")
         self._reading = set()
         self._last_read = {}
@@ -41,7 +42,8 @@ class R1TrialFeed(TrialFeed):
 
     def _refresh_side(self, market, side, token, deadline):
         try:
-            book = self.exchange.observation_book(token)
+            # 只有本局、按原始接收时间验证的官方空深度，才算已观测的弃权。
+            book = self.exchange.paper_market_book(token, market, allow_empty_sides=True)
             now = time.time()
             if (self.stop.is_set() or now > deadline or book["token_id"] != token
                     or not 0 <= now*1000-book["source_ms"] <= 3000

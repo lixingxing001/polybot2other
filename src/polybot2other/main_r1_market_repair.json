@@ -1,0 +1,17 @@
+{
+  "campaign_sha256": "4d15de02d6285f79a3e5f6426579cfb792881738511628891290c26de0e128eb",
+  "from_config_id": "dbc798398497acb303bdd3a5253bc133255574a05e8e629b40a19e18416594f8",
+  "to_config_id": "5af4f96d1b42f03b64687c23f7d0020b43d142eefc4608761789ecbafa8f0cb4",
+  "changed_sources": [
+    "src/polybot2other/bot.py",
+    "src/polybot2other/main_r1_cohort.py",
+    "src/polybot2other/main_r1_feed.py",
+    "src/polybot2other/main_r1_paper.py",
+    "src/polybot2other/managed_live_book.py",
+    "src/polybot2other/managed_live_client.py",
+    "src/polybot2other/managed_live_signals.py",
+    "src/polybot2other/optimized_main.py",
+    "src/polybot2other/paper_execution.py",
+    "src/polybot2other/trial_market_feed.py"
+  ]
+}

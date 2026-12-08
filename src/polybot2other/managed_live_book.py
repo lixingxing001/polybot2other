@@ -8,6 +8,11 @@ from .buffered_ws import BufferedWebSocket
 from .clob_ws import CLOB_MARKET_WS_URL
 
 
+def market_book_key(market):
+    """当市场细节被官方更正时，旧期或旧方向的盘口都不能继续使用。"""
+    return (market.round_id, getattr(market, "condition_id", None), market.up_token, market.down_token)
+
+
 def fresh_book(quote,token,now,source_age=3000,receive_age=2500):
     values=[quote.get(k) for k in ("best_bid","best_ask","source_ms","received_ms")]
     if not all(isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) for v in values):return False
@@ -86,8 +91,9 @@ class LiveDepthBook:
 
 
 class ReliableLiveBooks:
-    def __init__(self,current,publish,quotes,rest_reader,connector=BufferedWebSocket.connect,*,strict_received_time=False):
+    def __init__(self,current,publish,quotes,rest_reader,connector=BufferedWebSocket.connect,*,strict_received_time=False,market_book_reader=None):
         self.current=current;self.publish=publish;self.quotes=quotes;self.rest_reader=rest_reader;self.connector=connector
+        self.market_book_reader=market_book_reader
         self.strict_received_time=strict_received_time
         self.lock=threading.Lock();self.ws=None;self.resync=threading.Event();self.retry={};self.failures={}
         self.observer=None
@@ -125,7 +131,7 @@ class ReliableLiveBooks:
 
     def repair_once(self,stop):
         market=self.current();now=time.time()
-        if not market or market.ends_at<=now or not self.rest_reader:return
+        if not market or market.ends_at<=now or not (self.market_book_reader or self.rest_reader):return
         observed=self.quotes()
         for side,token in (("Up",market.up_token),("Down",market.down_token)):
             if stop.is_set():return
@@ -133,14 +139,17 @@ class ReliableLiveBooks:
             if now<self.retry.get(token,0):continue
             self.retry[token]=now+2;self.increment("rest_requests")
             try:
-                book=self.rest_reader(token);finished=time.time()
+                book=self.market_book_reader(token,market) if self.market_book_reader else self.rest_reader(token)
+                finished=time.time()
                 self._observe('REST_BOOK',book,book.get('received_ms',finished*1000))
                 if stop.is_set():return
                 if not fresh_book(book,token,finished):raise ValueError("REST_BOOK_NOT_FRESH")
                 book={**book,"outcome":side,"source":"clob-rest-recovery","updated_at_ms":book["source_ms"],
                       "bid_size":book["bids"][0]["size"],"ask_size":book["asks"][0]["size"]}
                 if self.publish(market,{side:book}):self.increment("rest_successes")
-                self.failures[token]=0;self.update(last_rest_error=None,last_rest_error_detail=None)
+                self.failures[token]=0
+                if not any(self.failures.get(t) for t in (market.up_token,market.down_token)):
+                    self.update(last_rest_error=None,last_rest_error_detail=None)
             except Exception as exc:
                 failures=self.failures.get(token,0)+1;self.failures[token]=failures
                 self.retry[token]=time.time()+min(15,2**min(failures,4))
@@ -151,6 +160,10 @@ class ReliableLiveBooks:
                          "官方盘口价格无效":"官方盘口价格无效，正在重新获取",
                          "官方盘口标识不匹配":"官方盘口与本期市场不匹配，正在重新获取",
                          "该市场使用新的交易协议，当前 SDK 暂不提交订单":"当前市场使用暂不支持的交易协议",
+                         "模拟盘暂不支持该市场协议":"官方盘口协议尚未支持，等待可核对的行情",
+                         "模拟盘口与官方市场规则不一致":"盘口与本期官方规则不一致，正在重新核对",
+                         "官方模拟市场或方向标识不匹配":"官方市场与本期方向不匹配，正在重新核对",
+                         "官方模拟盘口与市场不匹配":"盘口代币与本期市场不匹配，正在重新核对",
                          "REST_BOOK_NOT_FRESH":"官方盘口过期或不完整，正在重新获取"}
                 detail=details.get(str(exc),"官方盘口查询暂时失败，正在自动重试")
                 self.update(last_rest_error=type(exc).__name__,last_rest_error_detail=detail)
@@ -178,7 +191,7 @@ class ReliableLiveBooks:
                     book=LiveDepthBook(market);connected_at=last_ping=last_fresh=time.monotonic();last_publish=0.;pending=set();late_since=None;mismatches={}
                     while not stop.is_set():
                         current=self.current()
-                        if current is None or current.round_id!=market.round_id or current.ends_at<=time.time():break
+                        if current is None or market_book_key(current)!=market_book_key(market) or current.ends_at<=time.time():break
                         if self.resync.is_set():raise ValueError("BOOK_RESYNC_REQUESTED")
                         if time.monotonic()-last_fresh>6:raise ValueError("BOOK_STREAM_STALLED")
                         if time.monotonic()-last_ping>=10:self.ws.send_text("PING");last_ping=time.monotonic()

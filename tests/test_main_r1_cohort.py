@@ -75,6 +75,28 @@ def test_complete_zero_trade_round_is_learned_and_not_repeated(case):
     assert len(case.observations) == 1
 
 
+@pytest.mark.parametrize("already_learned", [False, True])
+def test_market_repair_records_cutover_once_and_preserves_only_completed_prior_samples(case, already_learned):
+    case.cover()
+    if already_learned:
+        assert case.resolve()
+        assert case.collector.flush_completed() == 1
+    cash = [s.account() for s in case.stores]
+    pin = {"from_config_id": "a" * 64, "to_config_id": "b" * 64}
+    receipt = case.collector.activate_market_repair(pin)
+    assert receipt["first_full_round"] % 300 == 0
+    assert receipt["activated_at"] <= receipt["first_full_round"] < receipt["activated_at"] + 300
+    case.now[0] += 4
+    assert case.collector.activate_market_repair(pin) == receipt
+    assert [s.account() for s in case.stores] == cash
+    assert case.collector.snapshot()["counts"]["LEARNED" if already_learned else "EXCLUDED"] == 1
+    with pytest.raises(ValueError, match="receipt differs"):
+        case.collector.activate_market_repair({**pin, "to_config_id": "c" * 64})
+    if not already_learned:
+        case.resolve()
+        assert case.collector.flush_completed() == 0 and not case.observations
+
+
 def test_missing_any_candidate_cycle_excludes_whole_cohort(case):
     case.cover()
     with case.collector.store.conn:
@@ -99,7 +121,9 @@ def test_no_official_resolution_no_training(case):
     case.now[0] = case.market.ends_at+10
     assert not case.collector.record_resolution(case.market.round_id,
         {"market_slug": case.market.round_id, "price_source": "estimate", "outcome": "Up"})
-    assert case.collector.due_rounds() == [case.market.round_id]
+    row, = case.collector.due_markets()
+    assert (row["round_id"], row["up_token"], row["down_token"]) == (
+        case.market.round_id, case.market.up_token, case.market.down_token)
     assert case.collector.flush_completed() == 0
 
 

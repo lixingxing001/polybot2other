@@ -1,5 +1,6 @@
 from dataclasses import asdict, replace
 import json
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -140,7 +141,7 @@ def test_official_only_and_snapshot_after_restart(case):
     trial.run = {"start_at": case.market.started_at}
     trial.feed = SimpleNamespace(capture=case.frame, last_error=None)
     trial.last_step, trial.interval, trial.errors = case.now, 2, {}
-    trial.resolver.get_resolution.side_effect = [
+    trial.resolver.get_paper_position_resolution.side_effect = [
         {"market_slug":"wrong", "price_source":"Gamma:outcomePrices", "outcome":"Up"},
         {"market_slug":case.market.round_id, "price_source":"other", "outcome":"Up"},
         {"market_slug":case.market.round_id, "price_source":"Gamma:outcomePrices", "outcome":"Up"},
@@ -150,6 +151,12 @@ def test_official_only_and_snapshot_after_restart(case):
     assert trial.snapshot()["account"]["open_positions"] == 1
     trial._settle()
     snapshot = trial.snapshot()
+    expected = {"round_id": case.market.round_id, "condition_id": case.market.condition_id,
+                "up_token": case.market.up_token, "down_token": case.market.down_token}
+    assert all(call.args == (expected,) for call in trial.resolver.get_paper_position_resolution.call_args_list)
+    trial._settle()
+    assert trial.resolver.get_paper_position_resolution.call_count == 3
+    trial.resolver.get_resolution.assert_not_called()
     assert snapshot["account"]["wins"] == snapshot["account"]["settled"] == 1
     assert snapshot["account"]["open_positions"] == 0
     assert snapshot["account"]["fees"] > 0
@@ -165,3 +172,74 @@ def test_campaign_freezes_source_values_on_restart(case, tmp_path):
     assert frozen["start_at"] % 300 == 0 and frozen["start_at"] >= case.now
     cp.unlink()
     assert campaign(tmp_path, cp) == frozen
+
+
+def test_standalone_v2_public_rules_open_fill_and_official_settlement(case, tmp_path, monkeypatch):
+    # 使用部署时的构造入口与独立账本，只替换外部行情响应及信号。
+    source = tmp_path / "source"
+    refs = source / "live-accounts"
+    refs.mkdir(parents=True)
+    sqlite3.connect(refs / "market.references.sqlite3").close()
+    root = tmp_path / "first"
+    root.mkdir()
+    config = root / "settings.json"
+    config.write_text(json.dumps({"settings": {k: getattr(case.settings, k) for k in SETTINGS_FIELDS},
+                                  "policy": asdict(case.policy)}))
+    case.market = replace(case.market, up_token="901", down_token="902")
+    market = case.market
+    case.now = market.started_at - 1
+    trial = StrongSignalPaper(source, root, config)
+    try:
+        case.now = market.started_at + 100
+        def frame():
+            value = case.frame()
+            for side, token in (("Up", market.up_token), ("Down", market.down_token)):
+                value.quotes[side]["token_id"] = token
+            return value
+
+        def get(url, params=None):
+            if url.endswith("/clob-markets/" + market.condition_id):
+                raw = {"c": market.condition_id, "v": "v2", "mts": "0.01", "mos": 5, "nr": False,
+                       "t": [{"o": "Up", "t": market.up_token}, {"o": "Down", "t": market.down_token}],
+                       "fd": {"r": .07, "e": 1, "to": True}}
+            else:
+                assert url.endswith("/book")
+                token = params["token_id"]
+                raw = {**case.book(token), "asset_id": token, "timestamp": case.now*1000,
+                       "market": market.condition_id, "neg_risk": False, "version": "v2"}
+            reply = Mock()
+            reply.json.return_value = raw
+            return reply
+
+        monkeypatch.setattr(trial.feed.inputs, "capture", frame)
+        monkeypatch.setattr(trial.exchange.http, "get", get)
+        trial.engine.clock = lambda: case.now
+        trial.engine.signals.evaluate = Mock(return_value=(case.signal, .5))
+        info, rules = trial.feed._public_rules(market)
+        assert info["paper_protocol"] == "v2" and set(rules) == {"Up", "Down"}
+        trial._decide()
+        assert len(trial.engine.pending()) == 1, trial.engine.last_event
+        case.now += 1.1
+        trial.engine.poll()
+        case.now += 10
+        trial.engine.poll()
+        trade, = trial.store.open_trades()
+        assert trade["side"] == "Up" and 0 < trade["stake"] <= 5
+        rid = market.round_id
+        raw = {"slug": rid, "version": "v2", "conditionId": market.condition_id,
+               "outcomes": ["Down", "Up"], "positionIds": [market.up_token, market.down_token],
+               "outcomePrices": ["0", "1"], "closed": True, "resolutionStatus": "resolved"}
+        event = {"slug": rid, "resolutionSource": "https://data.chain.link/streams/btc-usd-twap-60s-streams",
+                 "markets": [raw]}
+        monkeypatch.setattr(trial.resolver, "_get_event_by_slug", lambda _: event)
+        case.now = market.ends_at + 30
+        trial._settle()
+        assert len(trial.store.open_trades()) == 1
+        raw["positionIds"] = [market.down_token, market.up_token]
+        trial._settle()
+        settled = trial.store.account()
+        assert not trial.store.open_trades() and settled["realized_pnl"] > 0
+        trial._settle()
+        assert trial.store.account() == settled
+    finally:
+        trial.close()

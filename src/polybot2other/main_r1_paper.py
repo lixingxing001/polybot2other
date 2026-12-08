@@ -27,6 +27,7 @@ import threading
 import time
 
 from .config import Settings
+from .managed_live_book import market_book_key
 from .managed_live_client import ManagedExchange
 from .main_r1_feed import R1TrialFeed, fresh_empty_side
 from .optimized_main import StrictTwapMarketClient
@@ -74,6 +75,7 @@ RUNTIME_DEPENDENCIES = (
     "polybot2other", "py_clob_client_v2", "httpx", "httpcore", "eth-account", "eth-utils",
     "eth-abi", "eth-keys", "eth-typing", "hexbytes", "pydantic", "jsonschema", "PyYAML",
 )
+MARKET_REPAIR_MANIFEST = Path(__file__).with_name("main_r1_market_repair.json")
 
 
 def runtime_fingerprint():
@@ -166,6 +168,30 @@ def build_settings(config, data_dir):
         market_scout_evidence_enabled=False)
 
 
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _market_repair(run, frozen):
+    """仅认可镜像内经核验的生产原始运行及本次修复，不从数据目录加载准入条件。"""
+    if not MARKET_REPAIR_MANIFEST.is_file():
+        return None
+    pin = read_json(MARKET_REPAIR_MANIFEST)
+    previous = {key: run.get(key) for key in frozen}
+    if (pin.get("campaign_sha256") != _digest(run) or pin.get("from_config_id") != run.get("config_id")
+            or _digest(previous) != run.get("config_id") or pin.get("to_config_id") != _digest(frozen)
+            or any(previous[key] != frozen[key] for key in frozen if key != "runtime")):
+        return None
+    old, new = previous["runtime"], frozen["runtime"]
+    if {k: v for k, v in old.items() if k != "source_sha256"} != {k: v for k, v in new.items() if k != "source_sha256"}:
+        return None
+    before, after = old["source_sha256"], new["source_sha256"]
+    changed = sorted(name for name in before if before[name] != after.get(name))
+    if set(before) != set(after) or not changed or changed != pin.get("changed_sources"):
+        return None
+    return pin
+
+
 def campaign(data_dir, config, *, now=None, selector_config=None):
     """Create once under the caller's writer lock; restarts cannot change the run."""
     from .main_r1_execution import OBSERVED_MODEL, EXECUTION_BASIS
@@ -178,15 +204,18 @@ def campaign(data_dir, config, *, now=None, selector_config=None):
               "runtime": runtime_fingerprint(),
               "selector_config": json.loads(json.dumps(selector_config or {}, allow_nan=False)),
               "candidates": {k: {"signal_family": v[0], "price_floor": v[1]} for k, v in CANDIDATES.items()}}
-    digest = hashlib.sha256(json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    digest = _digest(frozen)
     if path.exists():
         if path.is_symlink():
             raise ValueError("Campaign file must not be a symlink")
         run = read_json(path)
-        if any(run.get(k) != v for k, v in frozen.items()) or run.get("config_id") != digest:
-            raise ValueError("Frozen MAIN-R1 configuration or runtime differs; do not reuse this run directory")
         if any(type(run.get(k)) not in (int, float) or not math.isfinite(run[k]) for k in ("created_at", "start_at")):
             raise ValueError("Campaign timestamps are invalid")
+        if any(run.get(k) != v for k, v in frozen.items()) or run.get("config_id") != digest:
+            repair = _market_repair(run, frozen)
+            if repair is None:
+                raise ValueError("Frozen MAIN-R1 configuration or runtime differs; do not reuse this run directory")
+            return {**run, "runtime": frozen["runtime"], "market_repair": repair}
         return run
     if any(p.name != "writer.lock" for p in root.iterdir()):
         raise ValueError("New MAIN-R1 run requires an empty independent data directory")
@@ -254,20 +283,21 @@ class PublicExchange:
         self._info_cache = {}
 
     def market_info(self, market, force=False):
+        key = market_book_key(market)
         with self._info_lock:
-            saved = self._info_cache.get(market.round_id)
+            saved = self._info_cache.get(key)
             if not force and saved and self._clock() < saved[0]:
                 if saved[1] is None:
                     raise ValueError("Public market metadata refresh is unavailable")
                 return deepcopy(saved[1])
             try:
                 # The underlying reader otherwise caches for the entire market round.
-                info = self._reader.market_info(market, force=True)
+                info = self._reader.paper_market_info(market, force=True)
             except Exception as exc:
                 # Fail closed and share a brief failure cooldown, never stale terms.
-                self._info_cache[market.round_id] = (self._clock()+self._ttl, None)
+                self._info_cache[key] = (self._clock()+self._ttl, None)
                 raise ValueError("Public market metadata refresh is unavailable") from exc
-            self._info_cache[market.round_id] = (self._clock()+self._ttl, deepcopy(info))
+            self._info_cache[key] = (self._clock()+self._ttl, deepcopy(info))
             if len(self._info_cache) > 16:
                 oldest = min(self._info_cache, key=lambda key: self._info_cache[key][0])
                 del self._info_cache[oldest]
@@ -276,8 +306,11 @@ class PublicExchange:
     def rest_book(self, token_id):
         return self._reader.rest_book(token_id, strict_received_time=True)
 
-    def observation_book(self, token_id):
-        return self._reader.observation_book(token_id)
+    def paper_market_book(self, token_id, market, *, allow_empty_sides=False):
+        # 影子和组合共用不超过五秒的规则缓存，每次仍重新读取盘口。
+        info = self.market_info(market)
+        return self._reader.paper_rest_book(token_id, market, info, allow_empty_sides=allow_empty_sides,
+                                            strict_received_time=True)
 
     def close(self):
         self._reader.http.close()
@@ -440,6 +473,8 @@ class MainR1Runner:
                 min_time_left_seconds=self.settings.min_time_left_seconds,
                 max_time_left_seconds=self.settings.max_time_left_seconds,
                 tick_seconds=self.settings.tick_seconds)
+            if self.run.get("market_repair"):
+                self.run["market_repair"] = self.cohorts.activate_market_repair(self.run["market_repair"])
         except Exception:
             self.close()
             raise
@@ -523,19 +558,31 @@ class MainR1Runner:
 
     def _settle_once(self):
         now = self.clock()
-        due = set(self.cohorts.due_rounds(now))
+        rows = list(self.cohorts.due_markets(now))
         for engine in self.engines.values():
             with engine.store._lock:
-                due.update(row[0] for row in engine.store.conn.execute("""SELECT DISTINCT m.round_id
+                rows.extend(engine.store.conn.execute("""SELECT DISTINCT m.round_id, m.condition_id,
+                    m.up_token, m.down_token
                     FROM market_rounds m JOIN trades t USING(round_id)
                     WHERE m.ends_at<=? AND (t.status='OPEN' OR m.outcome IS NULL)""", (now,)))
+        due = {}
+        for row in rows:
+            due.setdefault(row["round_id"], set()).add((row["condition_id"], row["up_token"], row["down_token"]))
         for round_id in sorted(due):
             if self.stop.is_set():
                 break
             if self.retry.get(round_id, 0) > self.clock():
                 continue
             self.retry[round_id] = self.clock() + 15
-            result = self.resolver.get_resolution(round_id)
+            # 同一局只读一次官方结果。任一账本记录的身份冲突时，不向其他钱包或样本传播。
+            identities = due[round_id]
+            if len(identities) != 1:
+                continue
+            condition, up, down = next(iter(identities))
+            if not (condition and up and down and up != down):
+                continue
+            result = self.resolver.get_paper_position_resolution({
+                "round_id": round_id, "condition_id": condition, "up_token": up, "down_token": down})
             if not official_resolution(round_id, result):
                 continue
             self.cohorts.record_resolution(round_id, result)
@@ -646,6 +693,7 @@ class MainR1Runner:
                 "state": state, "as_of": now, "start_at": self.run["start_at"], "last_step": self.last_step,
                 "config_id": self.run["config_id"], "provenance": self.run["config"]["provenance"],
                 "runtime": self.run["runtime"], "execution_model": self.run["execution_model"],
+                "market_repair": self.run.get("market_repair"),
                 "execution_halted": execution_halted, "learning_blocked": learning_blocked,
                 "blocking": {"portfolio": portfolio_blocker, "shadows": shadow_blockers,
                              "blocked_shadow_count": len(shadow_blockers),

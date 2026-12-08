@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS league_risk_releases (
 CREATE TABLE IF NOT EXISTS league_rounds (
  round_id TEXT PRIMARY KEY, starts_at INTEGER NOT NULL, ends_at INTEGER NOT NULL, first_seen REAL NOT NULL,
  last_seen REAL NOT NULL, last_valid REAL, outcome TEXT, resolved_at REAL, gap INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS league_order_markets (
+ round_id TEXT PRIMARY KEY, condition_id TEXT NOT NULL, up_token TEXT NOT NULL, down_token TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS league_orders (
  id INTEGER PRIMARY KEY, strategy_id TEXT NOT NULL, round_id TEXT NOT NULL, side TEXT NOT NULL,
  action TEXT NOT NULL, limit_price REAL NOT NULL, submitted_at REAL NOT NULL, matched_at REAL, finished_at REAL,
@@ -184,6 +186,11 @@ class LeagueEngine:
                 JOIN league_positions p ON p.round_id=r.round_id WHERE r.outcome IS NULL AND r.ends_at<=?
                 AND p.closed_at IS NULL ORDER BY r.ends_at""", (now,))]
 
+    def order_market(self, round_id):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM league_order_markets WHERE round_id=?", (round_id,)).fetchone()
+            return dict(row) if row else None
+
     def settle(self, round_id, outcome, now, *, source):
         if source != "polymarket_official" or outcome not in ("Up","Down"):
             return False
@@ -245,6 +252,7 @@ class LeagueEngine:
             return
         book = books.get(order["side"])
         if (not book or not frame.market or frame.market.round_id != order["round_id"]
+                or book["token_id"] != order["token"]
                 or now >= frame.market.ends_at or now > order["submitted_at"]+MAX_ARRIVAL_AGE or not info):
             return self._cancel(order,now,"到达时缺少同局新鲜盘口或已超时")
         if (min(book["source_ms"],book["received_ms"]) < order["submitted_at"]*1000
@@ -309,6 +317,16 @@ class LeagueEngine:
                     return "当前买盘低于策略退出净价"
         except ValueError as exc:
             return str(exc)
+        market = frame.market
+        if not market.condition_id or not market.up_token or not market.down_token or market.up_token == market.down_token:
+            return "缺少可核对官方结算的市场或代币"
+        # 与首笔委托在同一事务内固定市场身份。无主钱包持仓也能独立核对官方兑付。
+        self.db.execute("""INSERT OR IGNORE INTO league_order_markets(round_id,condition_id,up_token,down_token)
+            VALUES(?,?,?,?)""", (market.round_id, market.condition_id, market.up_token, market.down_token))
+        saved = self.order_market(market.round_id)
+        if (saved["condition_id"], saved["up_token"], saved["down_token"]) != (
+                market.condition_id, market.up_token, market.down_token):
+            return "同局市场身份已变化，等待核对"
         self.db.execute("""INSERT INTO league_orders(strategy_id,round_id,side,action,limit_price,submitted_at,
             status,reason,token,source_ms,received_ms,notional_budget,requested_shares,tick_size,min_size,fee_rate,
             fee_exponent,decision_snapshot) VALUES(?,?,?,?,?,?,'PENDING',?,?,?,?,?,?,?,?,?,?,?)""",

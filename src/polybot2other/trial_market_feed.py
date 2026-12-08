@@ -50,17 +50,21 @@ class TrialReferences:
 
 
 class TrialFeed:
-    def __init__(self, source, exchange, *, strict_received_time=False):
+    def __init__(self, source, exchange, *, strict_received_time=False,
+                 market_info_reader=None, market_book_reader=None):
         self.source = Path(source)
         self.references = TrialReferences(self.source / "live-accounts/market.references.sqlite3")
         self.exchange = exchange
+        self.market_info_reader = market_info_reader
+        self.market_book_reader = market_book_reader
         self.lock = threading.RLock()
         self.market, self.quotes = None, {}
         self.rules, self.info = {}, {}
         self.rules_checked_at = 0.
         self.stop = threading.Event()
         self.books = ReliableLiveBooks(self.current, self.publish, self.get_quotes, exchange.rest_book,
-                                       strict_received_time=strict_received_time)
+                                       strict_received_time=strict_received_time,
+                                       market_book_reader=market_book_reader)
         self.inputs = SharedMarketInputs(self, lambda: {})
         self.threads = []
         self.last_error = None
@@ -102,6 +106,20 @@ class TrialFeed:
         if row and row[4] and row[4] > 0 and all(row[6:9]):
             return MarketRound(*row[:9], slug=row[0], event_slug=row[9] or row[0], url=row[10] or "")
 
+    def _public_rules(self, market):
+        info = (self.market_info_reader or self.exchange.market_info)(market)
+        rules = {}
+        for side, token in (("Up", market.up_token), ("Down", market.down_token)):
+            try:
+                # 按本局市场校验代币和规则，不能复用上一局的盘口。
+                book = (self.market_book_reader(token, market) if self.market_book_reader
+                        else self.exchange.rest_book(token))
+                if book["token_id"] == token and book["tick_size"] == info["tick_size"]:
+                    rules[side] = {k: book[k] for k in ("token_id", "tick_size", "min_order_size")}
+            except Exception:
+                continue
+        return info, rules
+
     def _refresh(self):
         next_rules = 0
         while not self.stop.is_set():
@@ -115,15 +133,7 @@ class TrialFeed:
                         self.rules_checked_at = 0.
                     next_rules = 0
                 if market and now >= next_rules:
-                    info = self.exchange.market_info(market)
-                    rules = {}
-                    for side, token in (("Up", market.up_token), ("Down", market.down_token)):
-                        try:
-                            book = self.exchange.rest_book(token)
-                            if book["token_id"] == token and book["tick_size"] == info["tick_size"]:
-                                rules[side] = {k: book[k] for k in ("token_id", "tick_size", "min_order_size")}
-                        except Exception:
-                            continue
+                    info, rules = self._public_rules(market)
                     with self.lock:
                         self.info, self.rules = info, rules
                         self.rules_checked_at = now

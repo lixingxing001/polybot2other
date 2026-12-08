@@ -25,7 +25,7 @@ from .managed_live_store import EXIT_SETTLE_LIVE
 from .forecast_paper import ForecastPaperPolicy
 from .strategy_league_policies import POLICIES, entry_decision, sample_frame
 from .buffered_ws import BufferedWebSocket
-from .managed_live_book import ReliableLiveBooks
+from .managed_live_book import ReliableLiveBooks, market_book_key
 from .shared_market_inputs import SharedMarketInputs
 
 SETTLEMENT_POLICY = next(policy for policy in POLICIES if policy.key == "exit_settle")
@@ -33,7 +33,7 @@ SETTLEMENT_POLICY = next(policy for policy in POLICIES if policy.key == "exit_se
 
 class LiveMarketFeed(OptimizedMainBot):
     """Use the verified reference/book readers without placing any Paper orders."""
-    def __init__(self, settings, path, book_reader=None):
+    def __init__(self, settings, path, book_reader=None, *, market_book_reader=None):
         settings = replace(settings, db_path=Path(path)/"market.sqlite3", strategy_experiments_enabled=False,
                            live_trading_runtime_enabled=False, managed_live_enabled=False,
                            market_scout_enabled=False, llm_super_agent_enabled=False)
@@ -43,7 +43,8 @@ class LiveMarketFeed(OptimizedMainBot):
         self.market_http=httpx.Client(timeout=httpx.Timeout(6,connect=3),follow_redirects=False)
         self.polymarket._get_json=self._market_json
         self.reference_feed.socket_factory=BufferedWebSocket.connect
-        self.books=ReliableLiveBooks(self._current_book_market,self._publish_book_quotes,self._book_quotes,book_reader)
+        self.books=ReliableLiveBooks(self._current_book_market,self._publish_book_quotes,self._book_quotes,book_reader,
+                                     market_book_reader=market_book_reader)
         self.research_observer=None
 
     def _current_book_market(self):
@@ -55,8 +56,8 @@ class LiveMarketFeed(OptimizedMainBot):
     def _publish_book_quotes(self,market,quotes):
         with self._lock:
             current=self.current_market
-            if (self._stop.is_set() or current is None or current.ends_at<=time.time() or current.round_id!=market.round_id
-                    or current.up_token!=market.up_token or current.down_token!=market.down_token):return False
+            if (self._stop.is_set() or current is None or current.ends_at<=time.time()
+                    or market_book_key(current)!=market_book_key(market)):return False
             changed=False
             for side,quote in quotes.items():
                 token=current.up_token if side=="Up" else current.down_token

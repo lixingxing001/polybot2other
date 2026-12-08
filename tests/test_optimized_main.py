@@ -212,6 +212,11 @@ class OptimizedTests(unittest.TestCase):
         ):
             with self.subTest(label), patch.object(client, "_get_event_by_slug", return_value=response):
                 self.assertIsNone(client.get_resolution(slug))
+        with patch.object(client, "_get_event_by_slug", return_value=event):
+            self.assertEqual(client.get_paper_position_resolution({"round_id": slug})["outcome"], "Up")
+        for meta in ({"priceToBeat": 100}, {"priceToBeat": 100, "finalPrice": 99}):
+            with patch.object(client, "_get_event_by_slug", return_value={**event, "eventMetadata": meta}):
+                self.assertIsNone(client.get_paper_position_resolution({"round_id": slug}))
 
     def test_resolved_paper_positions_settle_once_without_price_metadata(self):
         market = replace(self.market, condition_id="0xab")
@@ -246,6 +251,42 @@ class OptimizedTests(unittest.TestCase):
             self.assertEqual(row["payout"], win_shares if row["side"] == "Up" else 0)
             self.assertEqual(row["target_price"], market.target_price)
             self.assertIsNone(row["final_price"])
+
+    def test_v2_market_discovery_and_official_paper_settlement_use_position_ids(self):
+        client = StrictTwapMarketClient(self.settings, self.bot.references)
+        slug = self.market.round_id
+        up, down = str(2**248 + 13), str(2**248 + 14)
+        raw = {"slug": slug, "version": "v2", "closed": True, "resolutionStatus": "resolved",
+               "conditionId": "0x123", "outcomes": ["Down", "Up"], "outcomePrices": ["1", "0"],
+               "positionIds": [int(down), up], "clobTokenIds": [up, down]}
+        event = {"slug": slug, "resolutionSource": "https://data.chain.link/streams/btc-usd-twap-60s-streams",
+                 "markets": [raw]}
+        with patch.object(client, "_get_event_by_slug", return_value=event):
+            market = client.read_market(self.market.started_at)
+            self.assertEqual((market.up_token, market.down_token), (up, down))
+            self.store.upsert_round(market)
+            self.store.place_trade(SimpleNamespace(market=market, stake_dollars=5,
+                signal=Signal("BTC", "Down", .8, .5, 10, "V2 position")))
+            position = self.store.open_trades()[0]
+            self.assertEqual(client.get_paper_position_resolution(position)["outcome"], "Down")
+            self.assertIsNone(client.get_resolution(slug))
+            bot = PaperTradingBot(self.settings, self.store)
+            bot.bind_market_inputs(lambda: None, self.bot.references, client)
+            cash = self.store.account()["cash_balance"]
+            for _ in range(2):
+                bot._settle_due(market.ends_at + 200)
+            self.assertAlmostEqual(self.store.account()["cash_balance"], cash + position["shares"])
+            self.assertEqual(self.store.open_trade_count("BTC"), 0)
+        for change in ({"version": "v3"}, {"version": None}, {"closed": False},
+                       {"resolutionStatus": "proposed", "umaResolutionStatus": "resolved"},
+                       {"positionIds": None}, {"positionIds": [up, down]}, {"positionIds": [down, down]},
+                       {"positionIds": [float(down), up]}, {"conditionId": "0x456"},
+                       {"outcomePrices": [".9999999999999999999", ".0000000000000000001"]},
+                       {"outcomes": ["Down", "Down"]}, {"outcomePrices": [".5", ".5"]}):
+            for meta in ({}, {"priceToBeat": 100}):
+                response = {**event, "eventMetadata": meta, "markets": [{**raw, **change}]}
+                with self.subTest(change=change, meta=meta), patch.object(client, "_get_event_by_slug", return_value=response):
+                    self.assertIsNone(client.get_paper_position_resolution(position))
 
     def test_existing_ledger_and_adaptive_remain_separate(self):
         base=TradeStore(self.root/"main.sqlite3",100)

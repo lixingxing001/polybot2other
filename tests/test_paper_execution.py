@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from polybot2other.config import Settings
+from polybot2other.managed_live_client import ManagedExchange
 from polybot2other.models import MarketRound, Signal
 from polybot2other.storage import TradeStore
 from polybot2other.shared_market_inputs import MarketInputs
@@ -112,6 +113,34 @@ class PaperExecutionTests(unittest.TestCase):
         self.quote_changes={'best_ask':.45,'asks':[{'price':.45,'size':1000}]}
         self.confirm()
         self.assertAlmostEqual(self.store.open_trades()[0]['entry_price'],.45,places=6)
+
+    def test_same_round_replaced_condition_at_arrival_cancels_and_releases_cash(self):
+        self.queue()
+        self.market=replace(self.market,condition_id='replacement')
+        self.confirm()
+        self.assertEqual(self.store.open_trade_count(),0)
+        self.assertEqual(self.store.account()['cash_balance'],100)
+        self.assertEqual(self.store.recent_paper_orders(1)[0]['status'],'CANCELED')
+
+    def test_optimized_v2_signal_reaches_only_the_isolated_paper_ledger(self):
+        exchange=ManagedExchange(self.settings)
+        self.addCleanup(exchange.http.close)
+        self.engine=self.make_engine('MAIN_OPTIMIZED')
+        self.engine.info_reader=exchange.paper_market_info
+        self.engine.market_book_reader=exchange.paper_rest_book
+        self.engine.signals.evaluate=Mock(return_value=(self.signal,.5))
+        rules={'v':'v2','c':'condition','t':[{'t':'up','o':'Up'},{'t':'down','o':'Down'}],
+               'mts':.01,'mos':5,'fd':{'r':.07,'e':1,'to':True}}
+        book={**self.book(),'version':'v2','market':'condition','asset_id':'up','neg_risk':False,
+              'timestamp':self.now*1000}
+        with patch.object(exchange.http,'get',side_effect=[Mock(json=lambda:rules),Mock(json=lambda:book)]), \
+                patch.object(exchange,'client',side_effect=AssertionError('no wallet client')):
+            self.engine.decide()
+            self.assertEqual(self.store.reserved_cash(),3)
+            self.confirm()
+        self.assertEqual(self.store.open_trade_count(),1)
+        self.assertLessEqual(self.store.open_trades()[0]['stake'],3)
+        self.reader.assert_not_called()
 
     def test_price_above_limit_cancels_and_does_not_wait_for_later_recovery(self):
         self.queue();self.quote_changes={'best_ask':.6,'asks':[{'price':.6,'size':1000}]}
@@ -277,7 +306,7 @@ class PaperExecutionWiringTests(unittest.TestCase):
             root=Path(directory)
             settings=Settings(db_path=root/'main.sqlite3',managed_live_enabled=True,paper_realistic_execution=True,
                 managed_live_dir=root/'live',strategy_experiments_enabled=True,
-                strategy_experiments_variants='MAIN_TP_SL,MAIN_OPTIMIZED,MAIN_ADAPTIVE,VALUE_CONFIRM_V1',
+                strategy_experiments_variants='MAIN_TP_SL,MAIN_OPTIMIZED,MAIN_OPTIMIZED_FAST,MAIN_ADAPTIVE,VALUE_CONFIRM_V1',
                 strategy_experiments_db_dir=root/'experiments',btc_runtime_settings_path=root/'btc.json',
                 market_scout_enabled=False,llm_super_agent_enabled=False,live_trading_runtime_enabled=False)
             store=TradeStore(settings.db_path,100);live=ManagedLiveStore(root/'live/accounts.sqlite3')
@@ -296,9 +325,9 @@ class PaperExecutionWiringTests(unittest.TestCase):
                 bot=PaperTradingBot(settings,store)
             try:
                 engines=bot.paper_execution_service.engines
-                self.assertEqual(set(engines),{'MAIN','MAIN_OPTIMIZED','MAIN_ADAPTIVE'})
+                self.assertEqual(set(engines),{'MAIN','MAIN_OPTIMIZED','MAIN_OPTIMIZED_FAST','MAIN_ADAPTIVE'})
                 for engine in engines.values():
-                    if engine.strategy_id == 'MAIN':
+                    if engine.strategy_id in {'MAIN','MAIN_OPTIMIZED','MAIN_OPTIMIZED_FAST'}:
                         self.assertIs(engine.info_reader,exchange.paper_market_info)
                         self.assertIs(engine.market_book_reader,exchange.paper_rest_book)
                     else:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from decimal import Decimal, InvalidOperation
 import json
 import math
 from pathlib import Path
@@ -91,6 +92,34 @@ class StrictTwapMarketClient(PolymarketClient):
     def twap_contract(event):
         return "btc-usd-twap-60s" in str(event.get("resolutionSource") or "").lower()
 
+    @staticmethod
+    def _outcome_tokens(raw):
+        # V2 份额可能超出浮点数的精确范围。按协议读取官方字段，再按结果名称对应两侧。
+        version = raw.get("version")
+        if version is None and "positionIds" not in raw:
+            version = "v1"
+        if version not in ("v1", "v2"):
+            return None
+        values = _jsonish_list(raw.get("positionIds" if version == "v2" else "clobTokenIds"))
+        outcomes = _jsonish_list(raw.get("outcomes"))
+        if len(outcomes) != 2 or not all(isinstance(x, str) for x in outcomes) or set(outcomes) != {"Up", "Down"}:
+            return None
+        if len(values) != 2 or any(type(x) not in (str, int) or not str(x).strip() for x in values):
+            return None
+        tokens = [str(x) for x in values]
+        if version == "v2" and any(not t.isascii() or not t.isdigit() or len(t) > 78
+                                   or t.startswith("0") or int(t) >= 2**256 for t in tokens):
+            return None
+        return tokens if tokens[0] != tokens[1] else None
+
+    def _parse_market(self, raw):
+        if not raw:
+            return None
+        tokens = self._outcome_tokens(raw)
+        if tokens is None:
+            return None
+        return super()._parse_market({**raw, "clobTokenIds": tokens})
+
     def read_market(self, start):
         slug = "btc-updown-5m-"+str(int(start))
         event = self._get_event_by_slug(slug)
@@ -126,33 +155,48 @@ class StrictTwapMarketClient(PolymarketClient):
             return None
         outcomes = _jsonish_list(raw.get("outcomes"))
         prices = _jsonish_list(raw.get("outcomePrices"))
-        if len(outcomes) != len(prices):
+        if (len(outcomes) != 2 or len(prices) != 2 or not all(isinstance(x, str) for x in outcomes)
+                or set(outcomes) != {"Up", "Down"}):
             return None
         try:
-            prices = [float(p) for p in prices]
-        except (ValueError, TypeError, OverflowError):
+            prices = [Decimal(str(p)) for p in prices]
+        except InvalidOperation:
             return None
-        winners = [side for side, price in zip(outcomes, prices) if price >= .999]
+        # 最终兑付必须明确为一边 1、一边 0。收盘报价仍可能是待裁决的近似值。
+        if not all(p.is_finite() for p in prices) or set(prices) != {0, 1}:
+            return None
+        version = raw.get("version")
+        if version is None and "positionIds" not in raw:
+            version = "v1"
+        if version not in ("v1", "v2"):
+            return None
+        status = raw.get("resolutionStatus" if version == "v2" else "umaResolutionStatus")
+        if status != "resolved" and (version == "v2" or status is not None):
+            return None
         metadata = event.get("eventMetadata") or {}
         target = positive_price(metadata.get("priceToBeat"))
-        if len(winners)!=1 or winners[0] not in ("Up","Down"):
+        if target is None and (position is None or status != "resolved"):
             return None
-        if target is None:
-            # Gamma can omit BTC price metadata after paying out. An existing
-            # Paper position can be valued from its exact resolved outcome tokens.
-            if (position is None or raw.get("umaResolutionStatus") != "resolved"
-                    or sorted(prices) != [0.0, 1.0] or set(outcomes) != {"Up", "Down"}
-                    or not position.get("condition_id")
-                    or str(raw.get("conditionId") or "").lower() != position["condition_id"].lower()):
+        if position is not None:
+            # 仅凭胜负结算历史仓时也要核对原仓的条件和两侧份额，禁止串局入账。
+            tokens = self._outcome_tokens(raw)
+            stored_condition = str(position.get("condition_id") or "").lower()
+            stored_tokens = {"Up": position.get("up_token"), "Down": position.get("down_token")}
+            if stored_condition and str(raw.get("conditionId") or "").lower() != stored_condition:
                 return None
-            tokens = _jsonish_list(raw.get("clobTokenIds"))
-            if (len(tokens) != 2 or not all(tokens) or tokens[0] == tokens[1]
-                    or dict(zip(outcomes, tokens)) != {"Up": position.get("up_token"), "Down": position.get("down_token")}):
+            official_tokens = dict(zip(outcomes, tokens or ()))
+            if any(token and official_tokens.get(side) != token for side, token in stored_tokens.items()):
                 return None
+            if not stored_condition or not all(stored_tokens.values()):
+                # 兼容早期缺少标识的 V1 仓，只接受本局完整官方首尾价格与最终胜负相符。
+                final = positive_price(metadata.get("finalPrice"))
+                if (version != "v1" or target is None or final is None
+                        or ("Up" if final >= target else "Down") != outcomes[prices.index(1)]):
+                    return None
         return {
             "market_slug": raw["slug"],
             "price_source": "Gamma:outcomePrices",
-            "outcome": winners[0],
+            "outcome": outcomes[prices.index(1)],
             "target_price": target,
             "final_price": metadata.get("finalPrice"),
         }

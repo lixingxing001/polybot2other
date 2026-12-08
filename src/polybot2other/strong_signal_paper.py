@@ -65,12 +65,14 @@ class StrongSignalPaper:
                             market_scout_enabled=False, strategy_league_enabled=False, paper_realistic_execution=True)
         self.stop = threading.Event()
         self.exchange = ManagedExchange(settings)
-        self.feed = TrialFeed(source, self.exchange)
+        self.feed = TrialFeed(source, self.exchange, market_info_reader=self.exchange.paper_market_info,
+                              market_book_reader=self.exchange.paper_market_book)
         self.resolver = StrictTwapMarketClient(settings, self.feed.references)
         self.wallet = TrialWallet(settings.db_path, self.feed, self.stop)
         self.store = self.wallet.store
         self.engine = FirstStrongExecution(self.wallet, "MAIN", settings, frame_reader=self.feed.capture,
-            info_reader=self.exchange.market_info, book_reader=self.exchange.rest_book,
+            info_reader=self.exchange.paper_market_info, book_reader=self.exchange.rest_book,
+            market_book_reader=self.exchange.paper_rest_book,
             config_reader=lambda: {"revision": VERSION, "strategies": {"MAIN": RULE}},
             feed=self.feed, policy=ExecutionPolicy(**self.run["policy"]))
         self.interval = max(.25, settings.tick_seconds)
@@ -90,11 +92,12 @@ class StrongSignalPaper:
 
     def _settle(self):
         with self.store._lock:
-            rounds = self.store.conn.execute("""SELECT DISTINCT t.round_id FROM trades t JOIN market_rounds m
+            rounds = self.store.conn.execute("""SELECT DISTINCT m.round_id, m.condition_id, m.up_token, m.down_token
+                FROM trades t JOIN market_rounds m
                 USING(round_id) WHERE t.status='OPEN' AND m.ends_at<=?""", (time.time(),)).fetchall()
         for row in rounds:
             rid = row["round_id"]
-            data = self.resolver.get_resolution(rid) or {}
+            data = self.resolver.get_paper_position_resolution(dict(row)) or {}
             if (data.get("market_slug") == rid and data.get("price_source") == "Gamma:outcomePrices"
                     and data.get("outcome") in ("Up", "Down")):
                 with self.engine.lock:

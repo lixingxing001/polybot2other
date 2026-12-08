@@ -161,6 +161,22 @@ class BookRecoveryTests(unittest.TestCase):
             return self.quote(token)
         stream=self.reader(read);stream.repair_once(threading.Event());self.assertEqual(self.feed.paper_quotes,{})
 
+    def test_bound_recovery_discards_previous_condition_and_preserves_either_side_error(self):
+        def read(token, market):
+            self.assertIs(market,self.market)
+            if token == 'up':
+                raise ValueError('模拟盘口与官方市场规则不一致')
+            return self.quote(token)
+        legacy = Mock(side_effect=AssertionError)
+        stream=ReliableLiveBooks(self.feed._current_book_market,self.feed._publish_book_quotes,
+                                 self.feed._book_quotes,legacy,market_book_reader=read)
+        stream.repair_once(threading.Event())
+        self.assertEqual(set(self.feed.paper_quotes),{'Down'})
+        self.assertIn('正在重新核对',stream.health()['last_rest_error_detail'])
+        self.feed.current_market=replace(self.market,condition_id='replaced')
+        self.assertFalse(self.feed._publish_book_quotes(self.market,{'Up':self.quote('up')}))
+        legacy.assert_not_called()
+
     def test_late_rest_cannot_replace_newer_websocket_quote(self):
         def read(token):
             side='Up' if token=='up' else 'Down'

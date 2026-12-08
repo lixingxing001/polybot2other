@@ -89,6 +89,34 @@ def test_arrival_refresh_has_priority_over_coverage_retry_and_shares_inflight(mo
     assert feed._public_pool.submit.call_count == 2
 
 
+def test_r1_v2_empty_side_is_published_only_for_verified_market_and_current_receipt(monkeypatch):
+    monkeypatch.setattr(managed_live_client.time, "time", lambda: 100.)
+    now = [100.]
+    market = SimpleNamespace(round_id="btc-updown-5m-0", condition_id="condition", up_token="901", down_token="902")
+    raw = {**payload(99_900.), "asset_id": "901", "asks": [], "version": "v2",
+           "market": "condition", "neg_risk": False}
+    exchange = reader(raw, lambda: None)
+    public = object.__new__(PublicExchange)
+    public._reader = exchange
+    public.market_info = lambda _: {"paper_protocol": "v2", "condition_id": market.condition_id,
+                                    "up_token": "901", "down_token": "902", "tick_size": "0.01",
+                                    "min_order_size": 5., "neg_risk": False}
+    feed = object.__new__(R1TrialFeed)
+    feed.market, feed.exchange, feed.lock, feed.stop = market, public, RLock(), Event()
+    feed._reading = {"901"}
+    feed.publish = Mock()
+    feed._refresh_side(market, "Up", "901", now[0]+1)
+    observed = feed.publish.call_args.args[1]["Up"]
+    assert fresh_empty_side(market, "Up", observed, now[0])
+    with pytest.raises(ValueError, match="盘口缺失"):
+        public.paper_market_book("901", market)
+    for bad in (dict(raw, market="other"), dict(raw, timestamp=96_000.), dict(raw, asset_id="902")):
+        feed.publish.reset_mock()
+        exchange.http.get.return_value.json.side_effect = lambda: bad
+        feed._refresh_side(market, "Up", "901", now[0]+1)
+        feed.publish.assert_not_called()
+
+
 def test_pre_arrival_rest_receipt_cannot_be_relabelled_by_slow_parsing():
     case = execution_helpers.MainR1ExecutionTests(methodName="runTest")
     try:

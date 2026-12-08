@@ -120,6 +120,39 @@ def test_writer_lock_and_unknown_existing_directory_are_not_reused(config, tmp_p
     reopened.close()
 
 
+def test_market_repair_accepts_exact_paired_fingerprints_and_keeps_original_campaign(config, tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    root.mkdir()
+    old = runner.campaign(root, config, now=301)
+    campaign_bytes = (root / "campaign.json").read_bytes()
+    active = copy.deepcopy(old["runtime"])
+    module = "src/polybot2other/trial_market_feed.py"
+    active["source_sha256"][module] = "a" * 64
+    frozen = {k: v for k, v in old.items() if k not in ("config_id", "created_at", "start_at")}
+    repaired = {**frozen, "runtime": active}
+    pin = {"campaign_sha256": runner._digest(old), "from_config_id": old["config_id"],
+           "to_config_id": runner._digest(repaired), "changed_sources": [module]}
+    manifest = tmp_path / "image.json"
+    manifest.write_text(json.dumps(pin))
+    monkeypatch.setattr(runner, "MARKET_REPAIR_MANIFEST", manifest)
+    monkeypatch.setattr(runner, "runtime_fingerprint", lambda: active)
+    for _ in range(2):
+        run = runner.campaign(root, config, now=999)
+        assert run["market_repair"] == pin and run["config_id"] == old["config_id"]
+        assert run["runtime"] == active and (root / "campaign.json").read_bytes() == campaign_bytes
+    manifest.write_text(json.dumps({**pin, "changed_sources": []}))
+    with pytest.raises(ValueError, match="Frozen"):
+        runner.campaign(root, config, now=999)
+    manifest.write_text(json.dumps(pin))
+    active["source_sha256"][module] = "b" * 64
+    with pytest.raises(ValueError, match="Frozen"):
+        runner.campaign(root, config, now=999)
+    active["source_sha256"][module] = "a" * 64
+    (root / "campaign.json").write_text(json.dumps({**old, "created_at": 299.}))
+    with pytest.raises(ValueError, match="Frozen"):
+        runner.campaign(root, config, now=999)
+
+
 def test_source_open_is_readonly_and_paths_cannot_overlap(source, tmp_path):
     before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in source.rglob("*.sqlite3")}
     assert runner.validate_paths(source, tmp_path / "r1") == (source, tmp_path / "r1")
@@ -142,11 +175,11 @@ def test_public_exchange_exposes_no_wallet_signing_or_order_api(config, tmp_path
     factory = Mock(return_value=transport)
     monkeypatch.setattr(runner, "ManagedExchange", factory)
     public = runner.PublicExchange(settings)
-    market = SimpleNamespace(round_id="market")
+    market = SimpleNamespace(round_id="market", condition_id="c", up_token="up", down_token="down")
     public.market_info(market, force=True)
     public.rest_book("token")
     public.close()
-    transport.market_info.assert_called_once_with(market, force=True)
+    transport.paper_market_info.assert_called_once_with(market, force=True)
     transport.rest_book.assert_called_once_with("token", strict_received_time=True)
     transport.http.close.assert_called_once()
     for name in ("client", "identity", "read_wallet", "prepare", "submit", "reconcile", "token_balance"):
@@ -217,28 +250,28 @@ def test_wrong_wallet_owner_rejected_before_migration(tmp_path, monkeypatch):
 def test_public_metadata_ttl_is_shared_and_never_falls_back_to_stale_terms(config, tmp_path, monkeypatch):
     now = [0.]
     transport = Mock()
-    transport.market_info.return_value = {"fee_rate": .05, "fee_exponent": 1, "tick_size": "0.01"}
+    transport.paper_market_info.return_value = {"fee_rate": .05, "fee_exponent": 1, "tick_size": "0.01"}
     monkeypatch.setattr(runner, "ManagedExchange", lambda _: transport)
     public = runner.PublicExchange(runner.build_settings(config, tmp_path), clock=lambda: now[0])
-    market = SimpleNamespace(round_id="market")
+    market = SimpleNamespace(round_id="market", condition_id="c", up_token="up", down_token="down")
     try:
         with ThreadPoolExecutor(max_workers=5) as pool:
             replies = list(pool.map(lambda _: public.market_info(market), range(5)))
-        assert transport.market_info.call_count == 1
+        assert transport.paper_market_info.call_count == 1
         assert all(reply["fee_rate"] == .05 for reply in replies)
         replies[0]["fee_rate"] = .99
         assert public.market_info(market)["fee_rate"] == .05
         now[0] = 5.1
-        transport.market_info.return_value = {"fee_rate": .06, "fee_exponent": 1, "tick_size": "0.001"}
+        transport.paper_market_info.return_value = {"fee_rate": .06, "fee_exponent": 1, "tick_size": "0.001"}
         assert public.market_info(market)["tick_size"] == "0.001"
-        assert transport.market_info.call_count == 2
-        assert all(call.kwargs == {"force": True} for call in transport.market_info.call_args_list)
+        assert transport.paper_market_info.call_count == 2
+        assert all(call.kwargs == {"force": True} for call in transport.paper_market_info.call_args_list)
         now[0] = 10.2
-        transport.market_info.side_effect = RuntimeError("unavailable")
+        transport.paper_market_info.side_effect = RuntimeError("unavailable")
         for _ in range(5):
             with pytest.raises(ValueError, match="unavailable"):
                 public.market_info(market)
-        assert transport.market_info.call_count == 3  # Shared failure cooldown, never old fee/tick.
+        assert transport.paper_market_info.call_count == 3  # Shared failure cooldown, never old fee/tick.
     finally:
         public.close()
 
@@ -339,7 +372,7 @@ class FakeCohorts:
     def observe_cycle(self, frame, successes):
         self.cycles.append((frame.snapshot_id, dict(successes)))
 
-    def due_rounds(self, now=None):
+    def due_markets(self, now=None):
         return list(self.due)
 
     def record_resolution(self, round_id, result):
@@ -576,7 +609,8 @@ def test_settlement_requires_official_result_and_holds_each_engine_lock(isolated
     obj._drive_once()
     clock[0] = 901.
     round_id = "btc-updown-5m-600"
-    obj.cohorts.due = [round_id]
+    market = {"round_id": round_id, "condition_id": "condition", "up_token": "up", "down_token": "down"}
+    obj.cohorts.due = [market]
     calls = []
     for name, engine in obj.engines.items():
         def settle(*args, _name=name, _engine=engine):
@@ -584,7 +618,7 @@ def test_settlement_requires_official_result_and_holds_each_engine_lock(isolated
             calls.append((_name, args))
         engine.store.settle_round_outcome = settle
     result = {"market_slug": round_id, "price_source": "local-model", "outcome": "Up"}
-    obj.resolver = SimpleNamespace(get_resolution=lambda _: result)
+    obj.resolver = SimpleNamespace(get_paper_position_resolution=Mock(return_value=result))
     obj._settle_once()
     assert not calls and not obj.cohorts.resolutions
     result["price_source"] = "Gamma:outcomePrices"
@@ -593,9 +627,16 @@ def test_settlement_requires_official_result_and_holds_each_engine_lock(isolated
     for wallet in obj.wallets.values():
         wallet.paper_trading_paused = True
     obj._settle_once()
+    obj.resolver.get_paper_position_resolution.assert_called_with(market)
     assert len(calls) == 5
     assert len(obj.cohorts.resolutions) == 1
     assert all(args[-1] == "polymarket_official" for _, args in calls)
+    obj.cohorts.due.append({**market, "up_token": "changed"})
+    obj.retry.clear()
+    obj.resolver.get_paper_position_resolution.reset_mock()
+    obj._settle_once()
+    obj.resolver.get_paper_position_resolution.assert_not_called()
+    assert len(calls) == 5 and len(obj.cohorts.resolutions) == 1
 
 
 def test_unknown_router_candidate_is_rejected_and_none_stays_none():
@@ -672,8 +713,8 @@ def test_real_components_learn_only_completed_common_zero_trade_cohort(config, s
             obj._drive_once()
         assert obj.selector.status()["cohorts"] == 0
         clock[0] = 901.
-        obj.resolver = SimpleNamespace(get_resolution=lambda rid: {
-            "market_slug": rid, "price_source": "Gamma:outcomePrices", "outcome": "Up",
+        obj.resolver = SimpleNamespace(get_paper_position_resolution=lambda market: {
+            "market_slug": market["round_id"], "price_source": "Gamma:outcomePrices", "outcome": "Up",
             "target_price": 100., "final_price": 101.})
         obj._settle_once()
         assert obj.selector.status()["cohorts"] == 1

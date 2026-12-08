@@ -53,6 +53,30 @@ class CohortCollector:
                     status TEXT NOT NULL, reason TEXT NOT NULL, cohort_json TEXT)
             """)
 
+    def activate_market_repair(self, manifest):
+        """保留历史样本，在组合账本原子登记唯一升级回执和新样本起始局。"""
+        pin = json.dumps(manifest, sort_keys=True)
+        now = self.clock()
+        with self.store._lock, self.store.conn:
+            db = self.store.conn
+            db.execute("""CREATE TABLE IF NOT EXISTS main_r1_market_repair(
+                id INTEGER PRIMARY KEY CHECK(id=1), manifest TEXT NOT NULL,
+                activated_at REAL NOT NULL, first_full_round INTEGER NOT NULL)""")
+            row = db.execute("SELECT * FROM main_r1_market_repair WHERE id=1").fetchone()
+            if row:
+                activated, first = row["activated_at"], row["first_full_round"]
+                if (row["manifest"] != pin or not 0 < activated <= now
+                        or first < self.start_at or first != math.ceil(activated/300)*300):
+                    raise ValueError("MAIN-R1 Paper upgrade receipt differs from the verified release")
+            else:
+                activated, first = now, math.ceil(now/300)*300
+                db.execute("INSERT INTO main_r1_market_repair VALUES(1,?,?,?)", (pin, activated, first))
+                db.execute("""UPDATE main_r1_cohort_coverage SET status='EXCLUDED', reason=?
+                    WHERE started_at<? AND status NOT IN ('LEARNED','EXCLUDED')""",
+                    ("行情读取版本已切换，保留本轮记录并排除跨版本训练", first))
+        self.start_at = max(self.start_at, first)
+        return {**manifest, "activated_at": activated, "first_full_round": first}
+
     def observe_cycle(self, frame, per_arm_success):
         market = frame.market
         now = frame.observed_at
@@ -108,10 +132,17 @@ class CohortCollector:
         if row:
             self.observe_cycle(frame, dict.fromkeys(CANDIDATES, True))
 
-    def due_rounds(self, now=None):
+    def due_markets(self, now=None):
         at = self.clock() if now is None else now
         with self.store._lock:
-            return [r[0] for r in self.store.conn.execute("SELECT round_id FROM main_r1_cohort_coverage WHERE ends_at<=? AND outcome IS NULL ORDER BY ends_at", (at,))]
+            # 即使四个影子策略均未成交，采样时也保存了可核对官方结果的市场身份。
+            return self.store.conn.execute("""SELECT round_id,
+                json_extract(market_json,'$.condition_id') AS condition_id,
+                json_extract(market_json,'$.up_token') AS up_token,
+                json_extract(market_json,'$.down_token') AS down_token
+                FROM main_r1_cohort_coverage WHERE ends_at<=? AND outcome IS NULL AND status!='EXCLUDED'
+                ORDER BY ends_at""",
+                (at,)).fetchall()
 
     def record_resolution(self, round_id, result):
         now = self.clock()

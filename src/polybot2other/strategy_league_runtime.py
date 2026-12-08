@@ -41,11 +41,11 @@ class StrategyLeagueRunner:
 
     def _public_rules(self, market):
         exchange = self.manager.exchange
-        info = checked_info(exchange.market_info(market))
+        info = checked_info(exchange.paper_market_info(market))
         rules = {}
         for side, token in (("Up", market.up_token), ("Down", market.down_token)):
             try:
-                book = exchange.rest_book(token)
+                book = exchange.paper_rest_book(token, market, info)
                 minimum = float(book.get("min_order_size") or 0)
                 if (book["token_id"] == token and book["tick_size"] == info["tick_size"]
                         and math.isfinite(minimum) and minimum > 0):
@@ -55,11 +55,18 @@ class StrategyLeagueRunner:
                 continue
         return market.round_id, info, rules
 
-    def _resolution(self, rid):
+    def _resolution(self, rid, order_market=None):
         shared = self.owner.store.get_round(rid) or {}
-        if shared.get("settlement_source") == "polymarket_official" and shared.get("outcome") in ("Up", "Down"):
+        same_market = not order_market or all(shared.get(key) == value for key, value in order_market.items())
+        if (same_market and shared.get("settlement_source") == "polymarket_official"
+                and shared.get("outcome") in ("Up", "Down")):
             return shared["outcome"]
-        result = self.owner.polymarket.get_resolution(rid) or {}
+        # 独立候选局也可使用有官方目标价的结算；无目标价时必须核对已存代币。
+        paper_resolver = getattr(self.owner.polymarket, "get_paper_position_resolution", None)
+        market = order_market or shared
+        if order_market and not paper_resolver:
+            return None
+        result = (paper_resolver(market) if market and paper_resolver else self.owner.polymarket.get_resolution(rid)) or {}
         if result.get("market_slug") == rid and result.get("price_source") == "Gamma:outcomePrices":
             return result.get("outcome")
 
@@ -115,7 +122,7 @@ class StrategyLeagueRunner:
                         resolving = min(due, key=lambda key: retry_resolution.get(key, 0))
                         if retry_resolution.get(resolving, 0) <= now:
                             retry_resolution[resolving] = now + 45
-                            resolution = pool.submit(self._resolution, resolving)
+                            resolution = pool.submit(self._resolution, resolving, engine.order_market(resolving))
                 if self.owner.btc_runtime_is_paused() or self.owner.paper_trading_paused:
                     if not paused:
                         engine.cancel_pending(now)

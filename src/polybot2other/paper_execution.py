@@ -16,6 +16,7 @@ import threading
 import time
 
 from .managed_live_client import fee_amount, maximum_fee_ratio
+from .managed_live_book import market_book_key
 from .experiments import FORECAST_LIMIT_060_PAPER_ID, FORECAST_LIMIT_CONTROL_PAPER_ID, FORECAST_PAPER_NAMES
 from .models import MarketRound, Signal
 from .shared_market_inputs import quote_error
@@ -351,14 +352,14 @@ class PaperExecution:
                 config = self.config_reader()
                 rule = dict(config["strategies"][self.strategy_id])
                 self.rules = rule
-                info_round = frame.market.round_id
+                info_key = market_book_key(frame.market)
                 info = self._info(frame.market)
                 # Market info is an external read: recapture inputs afterwards.
                 frame = self.bot._sync_shared_market_inputs()
                 if frame.error:
                     self.event("DATA_WAIT", frame.error)
                     return frame
-                if frame.market.round_id != info_round:
+                if market_book_key(frame.market) != info_key:
                     self.event("DATA_WAIT", "市场已切换，重新读取本期参数")
                     return frame
                 self.manage_exits()
@@ -412,7 +413,7 @@ class PaperExecution:
         if self.bot.paper_trading_paused or (getattr(self.bot, "_stop", None) and self.bot._stop.is_set()):
             raise ValueError("Paper 已暂停或服务停止，取消本次提交")
         fresh = self.frame_reader()
-        if fresh.error or not fresh.market or fresh.market.round_id != market.round_id:
+        if fresh.error or not fresh.market or market_book_key(fresh.market) != market_book_key(market):
             raise ValueError(fresh.error or "市场已切换")
         if evidence is not None:
             evidence["recheck_frame"] = fresh
@@ -504,6 +505,9 @@ class PaperExecution:
         now = self.clock()
         if frame.error or not market or market.round_id != order["round_id"] or now >= market.ends_at:
             self._finish_empty(order, frame.error or "订单到达时市场已结束或切换")
+            return
+        if market_book_key(market) != market_book_key(MarketRound(**order["market"])):
+            self._finish_empty(order, "订单到达时市场或方向代币已变化")
             return
         error = frame.quote_error(order["side"], now)
         book = frame.quotes.get(order["side"], {})
@@ -759,7 +763,7 @@ class PaperExecutionService:
             exchange = manager.exchange
             info_reader = exchange.market_info
             market_book_reader = None
-            if key == "MAIN" and hasattr(exchange, "paper_rest_book"):
+            if key in {"MAIN", "MAIN_OPTIMIZED", "MAIN_OPTIMIZED_FAST"} and hasattr(exchange, "paper_rest_book"):
                 info_reader = exchange.paper_market_info
                 market_book_reader = exchange.paper_rest_book
             engine = engine_type(bot, key, owner.settings, frame_reader=manager.market_input_snapshot,

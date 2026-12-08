@@ -107,7 +107,11 @@ def forward_case(tmp_path, monkeypatch):
             self.available = True
             self.calls = []
 
-        def get_resolution(self, round_id):
+        def get_paper_position_resolution(self, market):
+            round_id = market["round_id"]
+            start = round_id.rsplit("-", 1)[-1]
+            assert (market["condition_id"], market["up_token"], market["down_token"]) == (
+                f"condition-{start}", f"up-{start}", f"down-{start}")
             self.calls.append(round_id)
             if not self.available:
                 return None

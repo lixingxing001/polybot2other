@@ -427,7 +427,7 @@ def test_default_collector_keeps_legacy_processing_timestamp(monkeypatch, receiv
 
 def test_only_r1_default_feed_opts_in_and_factory_keeps_two_arguments(monkeypatch, tmp_path):
     monkeypatch.setattr(trial_market_feed, "TrialReferences", Mock())
-    exchange = SimpleNamespace(rest_book=Mock())
+    exchange = SimpleNamespace(rest_book=Mock(), paper_market_book=Mock())
     legacy = trial_market_feed.TrialFeed(tmp_path, exchange)
     assert legacy.books.strict_received_time is False
     default_factory = inspect.signature(main_r1_paper.MainR1Runner).parameters["feed_factory"].default

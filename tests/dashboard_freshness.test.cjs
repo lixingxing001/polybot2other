@@ -6,6 +6,21 @@ const { test } = require("node:test");
 
 const staticDir = path.resolve(__dirname, "../src/polybot2other/static");
 
+test("BTC Paper rows distinguish the current execution block, cash shortfall and normal wait per account", () => {
+  const src = readFileSync(path.join(staticDir, "app.js"), "utf8");
+  const reason = vm.runInNewContext(src.slice(src.indexOf("function paperStrategyReason("),
+    src.indexOf("function renderExperimentRow(")) + "\npaperStrategyReason", {fmtMoneyCell: n => "$" + Number(n).toFixed(2)});
+  const row = {metrics: {cash_balance: 2.82}, last_signal: {reason: "弱信号"}};
+  const full = {...row, metrics: {cash_balance: 20}};
+  const account = {rules: {stake_dollars: 20}, last_event: {code: "EXECUTION_WAIT", message: "市场协议待核对"}};
+  assert.equal(reason(full, account), "市场协议待核对");
+  assert.match(reason(row, account), /\$2.82.*\$20.00.*市场协议待核对/);
+  const wait = {...account, last_event: {code: "SIGNAL_WAIT", message: "弱信号"}};
+  assert.match(reason(row, wait), /模拟资金不足/);
+  assert.equal(reason(full, wait), "弱信号");
+  assert.equal(reason(row, undefined), "弱信号");
+});
+
 function liveStatus(deliveryAge, runtimeEnabled, executionState) {
   const env = {
     document: { addEventListener() {} }, window: {}, setInterval() {},

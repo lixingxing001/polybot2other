@@ -27,5 +27,8 @@ polybot2other-main-r1-paper = "polybot2other.main_r1_paper:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+polybot2other = ["main_r1_market_repair.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

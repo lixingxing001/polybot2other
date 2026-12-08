@@ -3448,7 +3448,8 @@ function renderStrategyExperiments(runtime = {}) {
     ? "各账户使用独立模拟钱包，金额和风控见「真实执行模拟」"
     : "各账户独立核算";
 
-  ids.strategyExperiments.innerHTML = rows.map(row => renderExperimentRow(row)).join("");
+  const accounts = new Map((runtime.paper_execution?.accounts || []).map(account => [account.strategy_id, account]));
+  ids.strategyExperiments.innerHTML = rows.map(row => renderExperimentRow(row, accounts.get(row.variant_id))).join("");
 }
 
 function renderPaperExecution(runtime = {}) {
@@ -4012,7 +4013,22 @@ function rankExperimentVariants(variants) {
   });
 }
 
-function renderExperimentRow(row) {
+function paperStrategyReason(row, account) {
+  const event = account?.last_event;
+  const blocking = ["DATA_WAIT", "EXECUTION_WAIT", "ENTRY_LIMIT", "PAUSED"].includes(event?.code);
+  const reason = row.last_error || (blocking && event.message) || row.last_signal?.reason || event?.message || "等待新行情";
+  const cash = row.metrics?.cash_balance;
+  const stake = account?.rules?.stake_dollars;
+  // 资金检查发生在有信号之后。页面也显示持续存在的预算缺口，便于区分资金和行情。
+  if (cash != null && stake != null && Number.isFinite(Number(cash)) && Number(stake) > 0 &&
+      Number(cash) + 0.000001 < Number(stake)) {
+    const budget = `模拟资金不足，可用 ${fmtMoneyCell(cash)}，每笔需 ${fmtMoneyCell(stake)}`;
+    return row.last_error || (blocking && event.code !== "ENTRY_LIMIT") ? `${budget} · ${reason}` : budget;
+  }
+  return reason;
+}
+
+function renderExperimentRow(row, account) {
   const metrics = row.metrics || {};
   const summary = row.recent_trades_summary || {};
   const isMain = row.variant_id === "MAIN";
@@ -4025,7 +4041,7 @@ function renderExperimentRow(row) {
     <td>${fmtNumberCell(summary.settled_count, 0)}</td>
     <td>${fmtPctCell(summary.win_rate)}</td>
     <td>${fmtNumberCell(metrics.open_trades, 0)}</td>
-    <td class="reason-cell">${safe(row.last_error || row.last_signal?.reason || "等待新行情")}</td>
+    <td class="reason-cell">${safe(paperStrategyReason(row, account))}</td>
     <td>${row.variant_id === window.FirstStrongPaper?.id ? '<button class="table-action" type="button" data-first-strong-account>查看账户</button>' :
       isMain ? '<button class="table-action" type="button" data-main-strategy>查看主账户</button>' :
       `<button class="table-action" type="button" data-experiment-id="${safe(row.variant_id)}">${detailOpen ? "收起" : "详情"}</button>`}</td>

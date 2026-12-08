@@ -67,6 +67,9 @@ class LeagueEngineTests(unittest.TestCase):
         positions=self.engine.db.execute("select count(*),count(distinct strategy_id),min(cost),max(cost) from league_positions").fetchone()
         self.assertGreater(positions[0],3)
         self.assertEqual(positions[0],positions[1])
+        self.assertEqual(self.engine.order_market(self.market.round_id), {
+            "round_id": self.market.round_id, "condition_id": self.market.condition_id,
+            "up_token": self.market.up_token, "down_token": self.market.down_token})
         self.assertEqual(positions[2],positions[3])
         self.engine.close()
         self.engine=self.engine_for(START+600)
