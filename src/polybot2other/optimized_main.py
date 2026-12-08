@@ -375,20 +375,23 @@ class OptimizedMainBot(PaperTradingBot):
         if now<self._next_resolution_check:
             return
         self._next_resolution_check=now+15
-        due={r["round_id"] for r in self.store.open_trades() if r["ends_at"]<=now}
+        due = {row["round_id"]: row for row in self.store.open_trades() if row["ends_at"] <= now}
         boundary=int(now)//300*300
         for start in set((boundary-300,boundary-600,*self.references.completed_openings(now))):
             start=int(start)
             slug="btc-updown-5m-"+str(start)
             if slug not in self._validated_rounds and self.references.opening(start) is not None:
-                due.add(slug)
+                due.setdefault(slug, None)
         for slug in sorted(due):
-            resolution=self.polymarket.get_resolution(slug)
+            # 独立优化策略有自己的调度器。保留原仓身份，纯参考价验证才只用期次。
+            position = due[slug]
+            resolution = (self.polymarket.get_paper_position_resolution(position)
+                          if position is not None else self.polymarket.get_resolution(slug))
             if not resolution:
                 continue
             start=int(slug.rsplit("-",1)[1])
-            verified=self.references.verify(slug,start,resolution["target_price"])
-            if verified is not None:
+            target = resolution["target_price"]
+            if target is not None and self.references.verify(slug, start, target) is not None:
                 self._validated_rounds.add(slug)
             self.store.settle_round_outcome(slug,resolution["outcome"],now,
                                            final_price=resolution["final_price"],

@@ -15,6 +15,7 @@ from polybot2other.optimized_reference import ReferenceCache, SPOT, TWAP
 from polybot2other.optimized_main import OptimizedMainBot, OptimizedTradeStore, StrictTwapMarketClient, forecast_twap, trusted_book_update
 from polybot2other.clob_ws import ClobMarketOrderBook
 from polybot2other.optimized_comparison import MainComparison
+from polybot2other.optimized_fast import FastMainBot
 from polybot2other.bot import PaperTradingBot
 
 
@@ -287,6 +288,37 @@ class OptimizedTests(unittest.TestCase):
                 response = {**event, "eventMetadata": meta, "markets": [{**raw, **change}]}
                 with self.subTest(change=change, meta=meta), patch.object(client, "_get_event_by_slug", return_value=response):
                     self.assertIsNone(client.get_paper_position_resolution(position))
+
+    def test_both_optimized_workers_settle_historical_position_through_normal_tick(self):
+        boundary = int(self.now) // 300 * 300
+        market = replace(self.market, round_id=f"btc-updown-5m-{boundary - 300}",
+                         started_at=boundary - 300, ends_at=boundary, condition_id="0xab")
+        raw = {"slug": market.round_id, "closed": True, "version": "v1", "umaResolutionStatus": "resolved",
+               "conditionId": market.condition_id, "clobTokenIds": ["up", "down"],
+               "outcomes": ["Up", "Down"], "outcomePrices": ["1", "0"]}
+        event = {"slug": market.round_id, "resolutionSource": "btc-usd-twap-60s", "markets": [raw]}
+        for cls in (OptimizedMainBot, FastMainBot):
+            with self.subTest(worker=cls.__name__):
+                settings = replace(self.settings, db_path=self.root / (cls.__name__ + ".sqlite3"))
+                store = OptimizedTradeStore(settings.db_path, 100)
+                self.addCleanup(store.conn.close)
+                bot = cls(settings, store)
+                self.addCleanup(bot.references.conn.close)
+                bot.paper_execution = SimpleNamespace(decide=lambda: None)
+                store.upsert_round(market)
+                store.place_trade(SimpleNamespace(market=market, stake_dollars=5, signal=Signal("BTC", "Up", .8, .5, 10, "test")))
+                before = store.account()["cash_balance"]
+                shares = store.open_trades()[0]["shares"]
+                with patch.object(bot.polymarket, "_get_event_by_slug", side_effect=lambda slug: event if slug == market.round_id else None), \
+                        patch.object(bot.references, "opening", return_value=100), \
+                        patch.object(bot.references, "verify") as verify:
+                    bot.optimized_tick()
+                    bot._next_resolution_check = 0
+                    bot.optimized_tick()
+                self.assertEqual(store.open_trade_count("BTC"), 0)
+                self.assertAlmostEqual(store.account()["cash_balance"], before + shares)
+                self.assertEqual(store.recent_trades()[0]["settlement_source"], "polymarket_official")
+                verify.assert_not_called()
 
     def test_existing_ledger_and_adaptive_remain_separate(self):
         base=TradeStore(self.root/"main.sqlite3",100)
