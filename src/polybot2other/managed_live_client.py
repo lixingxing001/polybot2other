@@ -17,6 +17,7 @@ from py_clob_client_v2.exceptions import PolyApiException
 from .live import PolymarketLiveClient
 from .managed_live_recovery import (normalize_error, FINALIZE_AFTER_END_SECONDS,
                                     is_fak_no_match,response_acceptance_evidence,saved_fak_no_match)
+from .copy_live_protocol import CONDITIONAL_V2
 from .managed_live_receipts import ReceiptPending, confirmed_receipt_fills
 from .managed_live_store import TAIL_LIVE
 
@@ -497,7 +498,8 @@ class ManagedExchange:
             ident=trade.get("id")
             if not ident:pending=True;continue
             if not isinstance(ident,str):raise ValueError("官方成交编号格式无效")
-            status=str(trade.get("status","")).upper()
+            # 官方 CLOB 同时存在简写及 TRADE_STATUS_ 前缀；仅最终确认的成交可进入链上对账。
+            status=str(trade.get("status","")).upper().removeprefix("TRADE_STATUS_")
             fingerprint=(status,trade.get("transaction_hash"),number(trade["size"]))
             if ident in seen:
                 if fingerprint!=seen[ident]:pending=True
@@ -527,7 +529,8 @@ class ManagedExchange:
             linked = raw.get("associate_trades") or []
             if not isinstance(linked,list) or not set(linked).issubset(seen):
                 pending = True
-        terminal=status in {"MATCHED","FILLED","CANCELED","CANCELLED","EXPIRED"} or (not passive and status=="UNMATCHED")
+        # 市场结算时撤销的是剩余未成交量，已成交部分仍须逐笔核对。
+        terminal=status in {"MATCHED","FILLED","CANCELED","CANCELLED","CANCELED_MARKET_RESOLVED","EXPIRED"} or (not passive and status=="UNMATCHED")
         actual=sum(t["shares"] for t in confirmed)
         reconciled=bool(complete and terminal and evidence["trades"]=="checked" and not pending
                         and (seen or (status not in {"MATCHED","FILLED"} and not matched_ack))
@@ -543,7 +546,9 @@ class ManagedExchange:
                 opened=self.read_open_orders();evidence["open_orders"]="checked"
                 evidence["matching_open_order"]=any(o["id"].lower()==remote_id.lower() for o in opened)
             except Exception as exc:evidence["open_orders_error"]=type(exc).__name__
-            try:evidence["token_balance"]=self.token_balance(order["token_id"])["balance"]
+            # 查询签名订单所对应的份额合约，避免用旧 CTF 的零余额误导 V2 排查。
+            asset_params = {"asset_type": CONDITIONAL_V2} if info.get("protocol") == "v2" else {}
+            try:evidence["token_balance"]=self.token_balance(order["token_id"], **asset_params)["balance"]
             except Exception as exc:evidence["token_balance_error"]=type(exc).__name__
             # Missing lookup alone is never proof of a no-fill. A saved successful
             # FAK acknowledgement plus all its final receipts is independent proof.
@@ -649,9 +654,9 @@ class ManagedExchange:
                 seen_cursors.add(next_cursor);cursor=next_cursor
         raise ValueError("钱包活动分页尚未完成")
 
-    def token_balance(self, token_id):
+    def token_balance(self, token_id, *, asset_type=None):
         sdk,client=self.client()
-        params=self.legacy._balance_allowance_params(sdk,sdk["AssetType"].CONDITIONAL,token_id=token_id)
+        params=self.legacy._balance_allowance_params(sdk,asset_type or sdk["AssetType"].CONDITIONAL,token_id=token_id)
         raw=client.get_balance_allowance(params)
         allowance=max([fixed_collateral(x) for x in (raw.get("allowances") or {}).values()]+[fixed_collateral(raw.get("allowance",0))])
         return {"balance":fixed_collateral(raw["balance"]),"allowance":allowance}

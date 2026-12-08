@@ -597,7 +597,7 @@ class CopyLiveWorker:
             payout = self.payout_reader(dict(pos))
         except (OSError, HTTPException, ValueError, TypeError, LookupError, ArithmeticError):
             return  # An unavailable official resolution never changes the live wallet or inventory.
-        if type(payout) is not int or payout not in (0, SCALE // 2, SCALE):
+        if type(payout) is not int or not 0 <= payout <= SCALE:
             return
         with self.ledger.connection(write=True) as db:
             claim = pos["qty"] * payout // SCALE

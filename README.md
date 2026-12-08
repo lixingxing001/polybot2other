@@ -57,7 +57,7 @@ The default mode still runs Paper trading continuously. Live trading is opt-in a
 
 `compose.yaml` 运行五个独立 Paper 账户，使用全新的持久化数据目录。它固定关闭进程级实盘开关，不读取完整的本机 `.env.live`，不加载钱包私钥或签名地址。行情仍使用与本机相同的统一采集和真实执行模拟逻辑；新账户需要重新积累行情和自适应样本，不继承本机收益或训练记录。
 
-镜像使用 Python 3.12，并固定当前本机使用的 `py_clob_client_v2==1.0.1`。构建上下文只包含源码和构建文件，排除 `work/ecs.txt`、环境文件、账本、备份、日志和虚拟环境。服务以 UID/GID `10001:10001` 运行，数据写入 `/app/data`，容器日志自动轮转。
+镜像使用 Python 3.12，并按 `pyproject.toml` 安装固定版本的交易 SDK。构建上下文只包含源码和构建文件，排除 `work/ecs.txt`、环境文件、账本、备份、日志和虚拟环境。服务以 UID/GID `10001:10001` 运行，数据写入 `/app/data`，容器日志自动轮转。
 
 统一行情源即使运行 Paper 也要求现有的 CLOB API 认证。单独在服务器 `/opt/edgepulse/secrets/market-data.env` 配置以下三项，不要复制整个 `.env.live`：
 
@@ -118,7 +118,7 @@ On macOS, keep an imported Linux virtual environment intact and install a native
 
 ```bash
 uv venv --python 3.12 .venv/macos
-uv pip install --python .venv/macos/bin/python -e . 'py_clob_client_v2==1.0.1'
+uv pip install --python .venv/macos/bin/python -e .
 ./start-macos.sh
 # Stop the Mac process when needed:
 ./stop-macos.sh

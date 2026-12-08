@@ -7,13 +7,18 @@ from unittest.mock import Mock
 import pytest
 
 pytest.importorskip("py_clob_client_v2")
-from py_clob_client_v2.clob_types import AssetType, PartialCreateOrderOptions
-from py_clob_client_v2.order_builder.builder import OrderBuilder, get_contract_config
+import httpx
+from eth_account import Account
+from eth_account.messages import encode_typed_data
+from eth_utils import keccak
+from py_clob_client_v2.clob_types import ApiCreds, AssetType, BalanceAllowanceParams, OrderType, PartialCreateOrderOptions
+from py_clob_client_v2.order_builder.builder import ExchangeOrderBuilderV2, OrderBuilder, get_contract_config
 from py_clob_client_v2.order_utils import Side
 from py_clob_client_v2.signer import Signer
 
 from polybot2other.copy_live_broker import CopyLiveBroker, CopyUnsupported, CopyWait
-from polybot2other.managed_live_client import ManagedExchange
+from polybot2other.copy_live_protocol import EXCHANGE_V3
+from polybot2other.managed_live_client import ManagedClobClient, ManagedExchange
 
 
 @pytest.fixture
@@ -284,3 +289,118 @@ def test_manual_sell_respects_outstanding_wallet_sells_and_verifies_order_asset(
     with pytest.raises(CopyWait):
         broker.prepare_manual_sell(pos, quote)
     client.create_order.assert_not_called()
+
+
+def enable_v2(setup_broker):
+    broker, signal, gamma, meta, book, client, _ = setup_broker
+    # 两组 ID 故意不同，防止签名路径意外改用同一 Gamma 响应内的 CTF 标识。
+    gamma.update(version="v2", positionIds=["123", "456"], clobTokenIds='["998","999"]')
+    meta["v"] = book["version"] = "v2"
+    client.get_balance_allowance.return_value["allowances"] = {EXCHANGE_V3: "500000000"}
+    return broker, signal, gamma, meta, book, client
+
+
+@pytest.mark.parametrize("action,price", [("BUY", "0.51"), ("SELL", "0.50"), ("MANUAL_SELL", "0.50"),
+                                         ("BUY", "0.01"), ("SELL", "0.99")])
+def test_v2_official_sdk_signs_hashes_and_serializes_fak_offline(setup_broker, action, price):
+    broker, signal, _, meta, book, _ = enable_v2(setup_broker)
+    book["asks"], book["bids"] = [], []
+    book["asks" if action == "BUY" else "bids"] = [{"price": price, "size": "1500"}]
+    sdk, _ = broker.exchange.client.return_value
+    sdk.update(OrderType=OrderType, BalanceAllowanceParams=BalanceAllowanceParams)
+    posts, assets = [], []
+    gross = "500000000"
+
+    def transport(request):
+        if request.url.path.startswith("/clob-markets/"):
+            return httpx.Response(200, json=meta)
+        if request.url.path == "/balance-allowance":
+            assets.append((request.url.params["asset_type"], request.url.params.get("token_id")))
+            return httpx.Response(200, json={"balance": gross, "allowances": {EXCHANGE_V3: gross}})
+        if request.url.path == "/data/orders":
+            return httpx.Response(200, json={"next_cursor": "LTE=", "data": []})
+        assert request.method == "POST" and request.url.path == "/order"
+        posts.append(json.loads(request.content))
+        return httpx.Response(200, json={"success": True, "orderID": order.external_id, "status": "matched"})
+
+    # 合成签名人及 Safe 地址。SDK 全部网络请求限定到内存传输。
+    http = httpx.Client(transport=httpx.MockTransport(transport))
+    client = ManagedClobClient(http, host="https://offline.invalid", chain_id=137, key="1"*64,
+                               signature_type=2, funder="0x"+"2"*40,
+                               creds=ApiCreds("offline", "dGVzdA==", "test"))
+    broker.exchange.client.return_value = sdk, client
+    broker.exchange.legacy._balance_allowance_params.side_effect = (
+        lambda _, asset, token_id=None: BalanceAllowanceParams(asset_type=asset, token_id=token_id)
+    )
+    if action == "MANUAL_SELL":
+        position = dict(signal, qty=8_000_000, basis=2_000_000)
+        quote = broker.preview_manual_sell(position)
+        order, ctx = broker.prepare_manual_sell(position, quote)
+    else:
+        signal.update(side=action, price=int(Decimal(price) * 1_000_000))
+        order, ctx = broker.prepare(signal, 10_000_000)
+    expected_asset = ("COLLATERAL", None) if action == "BUY" else ("CONDITIONAL-V2", "123")
+    assert assets and all(asset == expected_asset for asset in assets)
+    assert posts == []
+    assert ctx["protocol"] == ctx["info"]["protocol"] == "v2"
+    assert ctx["info"]["domain_version"] == "3" and ctx["info"]["exchange"] == EXCHANGE_V3
+
+    builder = ExchangeOrderBuilderV2(EXCHANGE_V3, 137, client.signer, domain_version="3")
+    typed = builder.build_order_typed_data(order.signed)
+    assert typed["domain"] == {"version": "3", "name": "Polymarket CTF Exchange",
+                               "chainId": 137, "verifyingContract": EXCHANGE_V3}
+    encoded = encode_typed_data(full_message=typed)
+    assert "0x"+keccak(b"\x19"+encoded.version+encoded.header+encoded.body).hex() == order.external_id
+    assert Account.recover_message(encoded, signature=order.signed.signature) == client.signer.address()
+    broker.exchange.submit.side_effect = lambda prepared: ManagedExchange.submit(broker.exchange, prepared)
+    assert broker.submit(order)["identity_mismatch"] is False
+    assert len(posts) == 1 and posts[0]["orderType"] == "FAK" and posts[0]["postOnly"] is False
+    payload = posts[0]["order"]
+    assert payload["tokenId"] == "123" and payload["signature"] == order.signed.signature
+    assert payload["side"] == ("BUY" if action == "BUY" else "SELL")
+    assert payload["maker"] == "0x"+"2"*40 and int(payload["signatureType"]) == 2
+
+
+@pytest.mark.parametrize("cause", ["missing-position", "wrong-outcome", "wrong-version", "wrong-book",
+                                    "other-spender", "unaffordable", "slippage"])
+def test_v2_rejects_unmatched_metadata_authority_or_limits(setup_broker, cause):
+    broker, signal, gamma, meta, book, client = enable_v2(setup_broker)
+    signal["price"] = 510_000
+    if cause == "missing-position":
+        gamma.pop("positionIds")
+    elif cause == "wrong-outcome":
+        gamma["positionIds"].reverse()
+    elif cause == "wrong-version":
+        meta["v"] = "v1"
+    elif cause == "wrong-book":
+        book.pop("version")
+    elif cause == "other-spender":
+        client.get_balance_allowance.return_value["allowances"] = {get_contract_config(137).exchange_v2: "5000000"}
+    elif cause == "unaffordable":
+        client.get_balance_allowance.return_value["balance"] = "400000"
+    else:
+        signal["price"] = 450_000
+    with pytest.raises((CopyUnsupported, CopyWait)):
+        broker.prepare(signal, 200_000, first_buy_cap_micro=8_000_000)
+    client.create_market_order.assert_not_called()
+    broker.exchange.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("cause", ["protocol", "exchange", "domain_version", "legacy-missing-domain"])
+def test_copy_reconciliation_preserves_original_domain_including_legacy(setup_broker, cause):
+    broker, signal, _, _, _, _ = enable_v2(setup_broker)
+    signal["price"] = 510_000
+    order, ctx = broker.prepare(signal, 10_000_000)
+    row = {"token_id": "123", "external_id": order.external_id, "action": "BUY"}
+    if cause == "legacy-missing-domain":
+        ctx["protocol"] = "v1"
+        for k in ("protocol", "exchange", "domain_version"):
+            ctx["info"].pop(k)
+        broker.reconcile(row, ctx)
+        broker.exchange.reconcile.assert_called_once()
+        return
+    ctx["info"][cause] = {"protocol": "v1", "exchange": get_contract_config(137).exchange_v2,
+                          "domain_version": "2"}[cause]
+    with pytest.raises(ValueError):
+        broker.reconcile(row, ctx)
+    broker.exchange.reconcile.assert_not_called()

@@ -462,7 +462,7 @@
       details.push("实际下单取决于剩余额度、盘口深度和含费限价。");
     }
     if (d.geo_blocked === true) details.push("交易所地区检查限制下单。");
-    details.push("实盘跟单支持 CTF（V1）市场，新协议（V2）市场会跳过。");
+    details.push("实盘支持 V1 和 V2 市场，按账户额度和当前盘口跟随新成交。");
     byId("live-example").textContent = details.join(" ");
   }
 

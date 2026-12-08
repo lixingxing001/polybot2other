@@ -1,4 +1,4 @@
-"""Price-bounded FAK execution of confirmed Tsamam signals on CTF markets."""
+"""按官方市场协议及含费限价，为跟单信号准备 FAK 委托。"""
 from __future__ import annotations
 
 import time
@@ -8,10 +8,11 @@ from types import SimpleNamespace
 from urllib.parse import quote
 
 from py_clob_client_v2.clob_types import MarketOrderArgsV2, OpenOrderParams, OrderArgsV2, OrderType
-from py_clob_client_v2.order_builder.builder import ROUNDING_CONFIG, get_contract_config
+from py_clob_client_v2.order_builder.builder import ROUNDING_CONFIG, ExchangeOrderBuilderV2
 
 from .copy_ledger import FOLLOW_SECS, LOT
-from .copy_market import SCALE, fee_for
+from .copy_live_protocol import CONDITIONAL_V2, exchange_domain
+from .copy_market import SCALE, copy_outcome_tokens, fee_for
 from .james_feed import fees
 from .managed_live_client import PreparedOrder, maximum_fee_ratio
 from .tail_market import array, cost, parse_book, units
@@ -50,10 +51,13 @@ class CopyLiveBroker:
     def _market(self, signal, client):
         condition, token, slug = signal["cond"], signal["token"], signal["slug"]
         gamma = self._get(self.exchange.settings.gamma_url.rstrip("/") + "/markets/slug/" + quote(slug, safe=""))
-        if gamma.get("version") != "v1":
-            # Protocol V2 uses positionIds, the ExchangeV3 signing domain and different receipts.
-            raise CopyUnsupported("该市场协议未接入实盘跟单，目前支持 CTF v1 市场")
-        tokens, outcomes = array(gamma["clobTokenIds"]), array(gamma["outcomes"])
+        protocol = gamma.get("version")
+        if protocol not in ("v1", "v2"):
+            raise CopyUnsupported("Gamma 未确认支持的跟单市场协议")
+        try:
+            tokens, outcomes = copy_outcome_tokens(gamma), array(gamma["outcomes"])
+        except (KeyError, ValueError, TypeError) as exc:
+            raise CopyUnsupported("官方市场的交易份额 ID 或方向无效") from exc
         if (gamma.get("slug") != slug or str(gamma.get("conditionId")).lower() != condition
                 or len(tokens) != len(outcomes) or len(set(tokens)) != len(tokens) or token not in tokens
                 or outcomes[tokens.index(token)] != signal["outcome"]):
@@ -62,24 +66,31 @@ class CopyLiveBroker:
                 or gamma.get("acceptingOrders") is not True or gamma.get("enableOrderBook") is not True):
             raise CopyWait("市场目前未接受订单")
         meta = client.get_clob_market_info(condition)
-        if meta.get("v") != "v1":
-            raise CopyUnsupported("CLOB 未确认 CTF v1 市场协议")
+        if meta.get("v") != protocol:
+            raise CopyUnsupported("CLOB 与 Gamma 的市场协议不一致")
         rate, exponent = fees(meta, {"tokens": tokens, "outcomes": outcomes, "condition": condition}, gamma)
         neg_risk = meta.get("nr", False)
         if type(neg_risk) is not bool or gamma.get("negRisk") is not neg_risk:
             raise CopyUnsupported("市场结算合约类型不一致")
-        info = {"fee_rate": rate, "fee_exponent": exponent, "neg_risk": neg_risk,
+        domain_version, exchange = exchange_domain(protocol, neg_risk)
+        info = {"protocol": protocol, "domain_version": domain_version, "exchange": exchange,
+                "fee_rate": rate, "fee_exponent": exponent, "neg_risk": neg_risk,
                 "tick_size": str(meta["mts"])}
         return info, units(meta["mos"])
 
     def _spendable(self, sdk, client, token, buy, info):
-        contracts = get_contract_config(self.exchange.settings.live_trading_chain_id)
-        spender = contracts.neg_risk_exchange_v2 if info["neg_risk"] else contracts.exchange_v2
-        asset = sdk["AssetType"].COLLATERAL if buy else sdk["AssetType"].CONDITIONAL
+        asset = sdk["AssetType"].COLLATERAL
+        if not buy:
+            # 两种份额合约有独立的持仓及授权，pUSD 买单共用余额但各查自己的 spender。
+            asset = CONDITIONAL_V2 if info["protocol"] == "v2" else sdk["AssetType"].CONDITIONAL
         params = self.exchange.legacy._balance_allowance_params(sdk, asset, token_id=None if buy else token)
         raw = client.get_balance_allowance(params)
         allowances = {key.lower(): int(value) for key, value in (raw.get("allowances") or {}).items()}
-        return min(int(raw["balance"]), allowances.get(spender.lower(), 0))
+        allowance = allowances.get(info["exchange"].lower(), 0)
+        if info["protocol"] == "v2" and allowance == 0:
+            asset_name = "pUSD" if buy else "该市场份额"
+            raise CopyWait(f"尚未查到钱包对 V2 交易所的{asset_name}授权")
+        return min(int(raw["balance"]), allowance)
 
     @staticmethod
     def _buy_quote(price, depth, minimum, amount, spendable, first_cap, info):
@@ -155,7 +166,9 @@ class CopyLiveBroker:
             if spendable <= 0:
                 raise CopyWait("钱包可卖份额已被现有卖单占用")
         raw = self._get(self.exchange.settings.clob_url.rstrip("/") + "/book", token_id=token)
-        if raw.get("version") not in (None, "v1", "ctf") or raw.get("neg_risk") is not info["neg_risk"]:
+        # 历史 CTF 盘口可能省略版本；V2 盘口须与 Gamma 和 CLOB 声明的协议相同。
+        book_versions = ("v2",) if info["protocol"] == "v2" else (None, "v1", "ctf")
+        if raw.get("version") not in book_versions or raw.get("neg_risk") is not info["neg_risk"]:
             raise CopyUnsupported("盘口协议与所选交易合约不符")
         book = parse_book(raw, {"token": token, "condition": market["cond"]}, int(time.time() * 1000))
         if book["minimum"] != minimum or book["tick"] != units(info["tick_size"]):
@@ -207,7 +220,7 @@ class CopyLiveBroker:
                 or (not buy and net * SCALE < qty * (leader - tolerance))):
             raise CopyWait("含费成交价超出对方成交的跟单价差限制")
         prepared = self._sign(sdk, client, info, side, token, price, qty, gross, valid_until)
-        context = {"condition": condition, "token": token, "action": side, "protocol": "v1", "limit": limit,
+        context = {"condition": condition, "token": token, "action": side, "protocol": info["protocol"], "limit": limit,
                    "amount_micro": reserved, "first_buy_uplift": uplift, "expires_at": valid_until, "info": info}
         return prepared, context
 
@@ -215,15 +228,22 @@ class CopyLiveBroker:
         if time.time() >= valid_until:
             raise CopyWait("签名前盘口已过期")
         buy = side == "BUY"
-        options = sdk["PartialCreateOrderOptions"](tick_size=info["tick_size"], neg_risk=info["neg_risk"])
-        if hasattr(options, "version"):
-            options.version = 2
+        options = sdk["PartialCreateOrderOptions"](tick_size=info["tick_size"], neg_risk=info["neg_risk"],
+                                                   version=int(info["domain_version"]))
+        # 官方 SDK 使用 position_id 选择 ExchangeV3；签名消息和 POST 仍使用 tokenId 字段。
+        asset = {"position_id": token} if info["protocol"] == "v2" else {"token_id": token}
+        sdk_price = Decimal(price) / SCALE
+        tick = Decimal(info["tick_size"])
+        # SDK 用 float 校验两端边界，Decimal("0.01") 会小于 float("0.01")。
+        # 中间档仍传 Decimal，避免 SDK 向下取整时把 0.29 一类报价误降一档。
+        if sdk_price in (tick, 1 - tick):
+            sdk_price = float(sdk_price)
         if buy:
-            args = MarketOrderArgsV2(token_id=token, price=Decimal(price) / SCALE,
+            args = MarketOrderArgsV2(**asset, price=sdk_price,
                                      amount=Decimal(gross) / SCALE, side=sdk["Side"].BUY, order_type=OrderType.FAK)
             signed = client.create_market_order(args, options)
         else:
-            args = OrderArgsV2(token_id=token, price=Decimal(price) / SCALE, size=Decimal(qty) / SCALE,
+            args = OrderArgsV2(**asset, price=sdk_price, size=Decimal(qty) / SCALE,
                                side=sdk["Side"].SELL)
             signed = client.create_order(args, options)
         cash, shares = ((int(signed.makerAmount), int(signed.takerAmount)) if buy
@@ -231,10 +251,16 @@ class CopyLiveBroker:
         if (not 0 < cash or str(signed.tokenId) != token or int(signed.side) != (0 if buy else 1)
                 or int(signed.expiration) != 0 or shares != qty or cash != gross):
             raise CopyUnsupported("签名订单与跟单方向、份额或限价不一致")
-        prepared = self.exchange._prepared(client, signed, info, side, token)
+        if info["protocol"] == "v2":
+            # 提交前保存与 SDK 签名同域的订单哈希，重启或响应丢失后可按原委托核对。
+            builder = ExchangeOrderBuilderV2(info["exchange"], client.signer.get_chain_id(), client.signer,
+                                             domain_version=info["domain_version"])
+            external_id = builder.build_order_hash(builder.build_order_typed_data(signed))
+        else:
+            external_id = self.exchange._prepared(client, signed, info, side, token).external_id
         if time.time() >= valid_until:
             raise CopyWait("签名时盘口已过期")
-        return CopyPreparedOrder(prepared.external_id, signed, side, token, valid_until=valid_until)
+        return CopyPreparedOrder(external_id, signed, side, token, valid_until=valid_until)
 
     def _manual_quote(self, position, qty_limit=None):
         held, basis = position["qty"], position["basis"]
@@ -274,7 +300,7 @@ class CopyLiveBroker:
             raise CopyWait("可卖份额、买价或扣费后可收金额已变化，请重新获取报价")
         valid_until = min(quote["expires_at"], source_ms / 1000 + BOOK_TTL)
         prepared = self._sign(sdk, client, info, "SELL", position["token"], price, qty, fresh["gross"], valid_until)
-        context = {"condition": position["cond"], "token": position["token"], "action": "SELL", "protocol": "v1",
+        context = {"condition": position["cond"], "token": position["token"], "action": "SELL", "protocol": info["protocol"],
                    "limit": price / SCALE, "limit_price": price, "amount_micro": qty, "gross": fresh["gross"],
                    "fee": fresh["fee"], "net": fresh["net"], "expires_at": valid_until, "info": info}
         return prepared, context
@@ -288,12 +314,18 @@ class CopyLiveBroker:
         return self.exchange.submit(prepared)
 
     def reconcile(self, order, context):
-        if (context["protocol"] != "v1" or context["token"] != order["token_id"]
+        protocol, info = context["protocol"], context["info"]
+        if (protocol not in ("v1", "v2") or info.get("protocol", "v1") != protocol
+                or context["token"] != order["token_id"]
                 or context["action"] != order["action"]):
             raise ValueError("跟单订单的市场、协议或方向不匹配")
+        # 旧 CTF 委托尚未记录签名域，仍按原有规则核对。新委托须与固化的交易所和域一致。
+        if protocol == "v2" or any(key in info for key in ("protocol", "exchange", "domain_version")):
+            if exchange_domain(protocol, info["neg_risk"]) != (info.get("domain_version"), info.get("exchange")):
+                raise ValueError("跟单订单的交易所与签名域不匹配")
         # The managed BTC expiry heuristic has no equivalent across copied markets.
         # Only reconcile by the signed hash, official order and Polygon fills.
         read_order = {**order, "strategy_id": "TSAMAM_COPY_LIVE", "state": "PENDING",
                       "limit_price": context["limit"]}
         market = SimpleNamespace(condition_id=context["condition"])
-        return self.exchange.reconcile(read_order, market, context["info"])
+        return self.exchange.reconcile(read_order, market, info)

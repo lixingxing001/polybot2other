@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import httpx
 from py_clob_client_v2.config import get_contract_config
 
+from polybot2other.copy_live_protocol import EXCHANGE_V3
 from polybot2other.managed_live_client import ManagedExchange
 from polybot2other.managed_live_receipts import (
     ORDER_FILLED, ReceiptPending, order_receipt_amounts, read_polygon_receipt,
@@ -125,6 +126,109 @@ class ExactReconciliation(unittest.TestCase):
         self.assertEqual((fill["trade_id"],fill["notional"],fill["fee"]),("polygon:"+TX,9.52,.47275))
         self.assertEqual(result["evidence"]["receipt_groups"],{"polygon:"+TX:["one","two"]})
         self.assertEqual(result["evidence"]["receipt_details"]["polygon:"+TX]["shares_units"],1_398_000_000)
+
+    def test_protocol_v2_books_partial_buy_and_sell_from_exchange_v3(self):
+        # FAK 部分成交后余量取消。相同 CLOB 成交和链上日志重复到达仍只记一次。
+        self.client.get_order.return_value.update(size_matched="5", status="CANCELED")
+        for side, neg_risk in (("BUY", False), ("SELL", True)):
+            with self.subTest(side=side):
+                self.order["action"] = side
+                self.info.update(protocol="v2", neg_risk=neg_risk)
+                ours = event(side=side, shares=5_000_000, notional=2_500_000, fee=31_250, exchange=EXCHANGE_V3)
+                row = {**self.clob("partial", 5), "side": side}
+                with patch("polybot2other.managed_live_receipts.read_polygon_receipt",
+                           return_value=receipt(ours, copy.deepcopy(ours))):
+                    result = self.reconcile(row, row)
+                self.assertTrue(result["terminal"])
+                self.assertFalse(result["no_fill"])
+                self.assertEqual(len(result["fills"]), 1)
+                fill = result["fills"][0]
+                self.assertEqual((fill["shares"], fill["notional"], fill["fee"], fill["fee_source"]),
+                                 (5, 2.5, .03125, "polygon_order_filled_v3"))
+                details = result["evidence"]["receipt_details"]["polygon:" + TX]
+                self.assertEqual((details["protocol"], details["exchange"], details["log_indexes"]),
+                                 ("v2", EXCHANGE_V3, [3]))
+
+    def test_protocol_v2_never_uses_ctf_fill_and_legacy_order_never_uses_v3(self):
+        for protocol, wrong_exchange in (("v2", EXCHANGE), ("v2", NEG_EXCHANGE), (None, EXCHANGE_V3)):
+            with self.subTest(protocol=protocol, wrong_exchange=wrong_exchange):
+                self.info = {"neg_risk": False}
+                if protocol:
+                    self.info["protocol"] = protocol
+                with patch("polybot2other.managed_live_receipts.read_polygon_receipt",
+                           return_value=receipt(event(exchange=wrong_exchange))), self.assertRaises(ValueError):
+                    self.reconcile(self.clob("one", 1398))
+        self.info["protocol"] = "v2"
+        wrong_signature = {**event(exchange=EXCHANGE_V3), "topics": [TX2, ORDER, address_topic(OWNER),
+                                                                    address_topic(EXCHANGE_V3)]}
+        with patch("polybot2other.managed_live_receipts.read_polygon_receipt", return_value=receipt(wrong_signature)):
+            with self.assertRaises(ValueError):
+                self.reconcile(self.clob("one", 1398))
+        self.exchange.settings.live_trading_chain_id = 1
+        with patch("polybot2other.managed_live_receipts.read_polygon_receipt") as read, self.assertRaises(ValueError):
+            self.reconcile(self.clob("one", 1398))
+        read.assert_not_called()
+
+    def test_protocol_v2_only_books_no_fill_when_official_status_and_trades_agree(self):
+        self.info["protocol"] = "v2"
+        with patch("polybot2other.managed_live_receipts.read_polygon_receipt") as read:
+            self.assertFalse(self.reconcile()["terminal"])
+            self.client.get_order.return_value.update(status="CANCELED", size_matched="0")
+            result = self.reconcile()
+            self.assertTrue(result["terminal"])
+            self.assertTrue(result["no_fill"])
+            self.assertEqual(result["fills"], [])
+        read.assert_not_called()
+
+    def test_missing_or_quarantined_order_queries_its_position_contract_without_inferring_a_fill(self):
+        self.exchange.legacy = Mock()
+        self.exchange.legacy._balance_allowance_params.side_effect = lambda sdk, asset, token_id: (asset, token_id)
+        self.exchange.client.return_value[0]["AssetType"] = SimpleNamespace(CONDITIONAL="CONDITIONAL")
+        self.client.get_open_orders.return_value = []
+        self.client.get_balance_allowance.side_effect = lambda params: {
+            "balance": "7500000" if params[0] == "CONDITIONAL-V2" else "0"
+        }
+        self.market.ends_at = float("inf")
+        for protocol, raw, state in ((None, None, "PENDING"), ("v2", None, "PENDING"),
+                                     ("v2", {"id": ORDER, "status": "LIVE", "size_matched": "0"}, "QUARANTINED")):
+            with self.subTest(protocol=protocol, state=state):
+                self.info = {"neg_risk": False, **({"protocol": protocol} if protocol else {})}
+                self.order["state"] = state
+                self.client.get_order.return_value = raw
+                result = self.reconcile()
+                asset = "CONDITIONAL-V2" if protocol == "v2" else "CONDITIONAL"
+                self.client.get_balance_allowance.assert_called_with((asset, TOKEN))
+                self.assertEqual(result["evidence"]["token_balance"], 7.5 if protocol == "v2" else 0.)
+                self.assertEqual(result["fills"], [])
+                self.assertFalse(result["terminal"])
+                self.assertFalse(result["no_fill"])
+
+    def test_prefixed_trade_statuses_and_market_resolution_preserve_only_confirmed_fills(self):
+        self.info["protocol"] = "v2"
+        self.client.get_order.return_value.update(status="CANCELED_MARKET_RESOLVED", size_matched="1398")
+        confirmed = self.clob("kept", 1398, status="TRADE_STATUS_CONFIRMED")
+        failed = self.clob("failed", 2, status="TRADE_STATUS_FAILED")
+        with patch("polybot2other.managed_live_receipts.read_polygon_receipt",
+                   return_value=receipt(event(exchange=EXCHANGE_V3))) as read:
+            for status in ("TRADE_STATUS_MINED", "TRADE_STATUS_MATCHED", "TRADE_STATUS_RETRYING",
+                           "TRADE_STATUS_MATCHED_NOT_BROADCASTED", "TRADE_STATUS_UNRECOGNIZED"):
+                with self.subTest(status=status):
+                    deferred = self.reconcile(confirmed, {**failed, "status": status})
+                    self.assertFalse(deferred["terminal"])
+                    self.assertFalse(deferred["no_fill"])
+                    self.assertEqual(deferred["fills"], [])
+            read.assert_not_called()
+            result = self.reconcile(confirmed, {**confirmed, "status": "CONFIRMED"}, failed)
+            read.assert_called_once()
+        self.assertTrue(result["terminal"])
+        self.assertFalse(result["no_fill"])
+        self.assertEqual([fill["shares"] for fill in result["fills"]], [1398])
+        self.assertEqual(result["evidence"]["failed_trade_ids"], ["failed"])
+        self.client.get_order.return_value.update(size_matched="0")
+        empty = self.reconcile(failed)
+        self.assertTrue(empty["terminal"])
+        self.assertTrue(empty["no_fill"])
+        self.assertEqual(empty["fills"], [])
 
     def test_missing_unavailable_or_partial_receipts_defer_full_batch(self):
         rows=[self.clob("one",1000),self.clob("two",398,TX2)]

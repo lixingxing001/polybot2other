@@ -11,9 +11,8 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY src/ ./src/
 
-# Match the SDK version used by the current macOS runtime. PYTHONPATH keeps
-# the dashboard's bundled static files available from the copied source tree.
-RUN python -m pip install --no-cache-dir --disable-pip-version-check . 'py_clob_client_v2==1.0.1' \
+# The project pins the trading SDK for both market protocols.
+RUN python -m pip install --no-cache-dir --disable-pip-version-check . \
     && groupadd --gid 10001 edgepulse \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin edgepulse \
     && mkdir -p /app/data \

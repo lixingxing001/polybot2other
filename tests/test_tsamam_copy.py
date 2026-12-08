@@ -321,6 +321,70 @@ def test_resolved_non_yes_no_and_unresolved_market(monkeypatch):
     assert f.payout(dict(m, token="1", outcome="Up")) == SCALE
 
 
+@pytest.mark.parametrize("reply,expected", [(0, 0), (SCALE, SCALE), (420000, 420000)])
+def test_v2_settlement_uses_finalized_position_manager_payout(monkeypatch, reply, expected):
+    cond = "0x01b51f6c56895aed3c891c3402eb67aa58000000000000000000000000000000"
+    ids = [str(int(cond, 16) + i) for i in range(2)]
+    row = dict(version="v2", conditionId=cond, slug="m", positionIds=ids, clobTokenIds=["1", "2"],
+               outcomes=["Yes", "No"], closed=False, resolutionStatus="active")
+    monkeypatch.setattr(copy_market, "public_json", lambda *args: row)
+    calls = []
+    def rpc(url, method, params):
+        calls.append((method, params))
+        return "0x89" if method == "eth_chainId" else f"0x{reply:064x}"
+    monkeypatch.setattr(copy_market, "rpc", rpc)
+    market = dict(cond=cond, token=ids[1], outcome="No", slug="m")
+    feed = copy_market.CopyFeed()
+    assert feed.payout(market) is None and not calls
+    row.update(closed=True, resolutionStatus="resolved")
+    assert feed.payout(market) == expected
+    call, block = calls[-1][1]
+    assert block == "finalized" and call["to"] == copy_market.POSITION_MANAGER
+    assert call["data"] == "0x4c619e4c" + f"{int(ids[1]):064x}{SCALE:064x}"
+    with pytest.raises(ValueError):
+        feed.payout(dict(market, token="2"))
+    row["positionIds"] = ids[::-1]
+    with pytest.raises(ValueError):
+        feed.payout(dict(market, outcome="Yes"))
+
+
+@pytest.mark.parametrize("invalid", ["0x", "0x1", "0x" + "f" * 64, None])
+def test_v2_rpc_failure_or_invalid_amount_never_settles(monkeypatch, invalid):
+    def rpc(url, method, params):
+        if method == "eth_chainId":
+            return "0x89"
+        if url == copy_market.RPCS[0]:
+            raise KeyError("result")  # 未决市场的合约回退，JSON-RPC 只返回 error。
+        return invalid
+    monkeypatch.setattr(copy_market, "rpc", rpc)
+    with pytest.raises(ValueError, match="尚待核实"):
+        copy_market.v2_payout("1")
+
+
+def test_fractional_v2_payout_is_credited_once(ledger):
+    observe(ledger, [event(1)])
+    ledger.book("1", book(), ZERO_FEE)
+    # 20 份含费成本 1 美元，每份兑付 0.42 美元。
+    for moment in (30, 31):
+        ledger.settle("1", 420_000, (START + moment) * 1000)
+    snapshot = ledger.snapshot(ledger.path, START + 31)
+    assert snapshot["account"]["cash"] == units(1007.4)
+    assert snapshot["account"]["realized"] == units(7.4) and not snapshot["holdings"]
+
+
+@pytest.mark.parametrize("row", [
+    {"version": "v3", "clobTokenIds": ["1", "2"]},
+    {"version": "v2", "clobTokenIds": ["1", "2"]},
+    {"version": "v2", "positionIds": ["2", 2]},
+    {"version": "v2", "positionIds": [1.2, "2"]},
+    {"version": "v2", "positionIds": [2**256, "2"]},
+    {"positionIds": ["3", "4"], "clobTokenIds": ["1", "2"]},
+])
+def test_invalid_identifiers_cannot_select_another_position(row):
+    with pytest.raises(ValueError):
+        copy_market.copy_outcome_tokens(row)
+
+
 def test_quote_state_rolls_back_on_failed_fill(ledger):
     observe(ledger, [event(1)])
     ledger.db.execute("""CREATE TRIGGER reject_insert BEFORE INSERT ON fills

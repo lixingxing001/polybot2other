@@ -16,6 +16,9 @@ from .tail_market import GAMMA, SCALE, TAPE, PublicFeed, array, public_json, tim
 
 WALLET = "0x1e461ad274aba0ad9f20730572386acc331624e3"
 PUSD = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+# Polygon PositionManager 的 getPayout(uint256,uint256) 对已决份额返回六位精度的 pUSD。
+POSITION_MANAGER = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+GET_PAYOUT_SELECTOR = "0x4c619e4c"
 RPCS = ("https://polygon-bor-rpc.publicnode.com", "https://polygon.drpc.org")
 STRATEGY = "TSAMAM_COPY_PAPER_V1"
 
@@ -158,6 +161,40 @@ def fee_for(shares, price, fee):
     )
 
 
+def copy_outcome_tokens(row):
+    """按官方结果顺序取份额 ID。V2 只取 positionIds，避免串用旧协议标识。"""
+    version = row.get("version")
+    if version is None and not row.get("positionIds"):
+        version = "v1"  # 兼容只返回 clobTokenIds 的旧市场响应。
+    field = {"v1": "clobTokenIds", "v2": "positionIds"}.get(version)
+    if field is None:
+        raise ValueError("官方市场协议无法确认")
+    tokens = []
+    for value in array(row.get(field)):
+        if (type(value) not in (str, int) or not re.fullmatch(r"[1-9][0-9]{0,77}", str(value))
+                or int(value) >= 2**256):
+            raise ValueError("官方份额标识无效")
+        tokens.append(str(value))
+    if not tokens or len(set(tokens)) != len(tokens):
+        raise ValueError("官方份额标识缺失或重复")
+    return tokens
+
+
+def v2_payout(token):
+    data = GET_PAYOUT_SELECTOR + f"{int(token):064x}{SCALE:064x}"
+    for url in RPCS:
+        try:
+            if int(rpc(url, "eth_chainId", []), 16) != 137:
+                continue
+            # 已最终确认的区块才可入账。RPC 错误或合约回退均不能记为零兑付。
+            value = rpc(url, "eth_call", [{"to": POSITION_MANAGER, "data": data}, "finalized"])
+            if re.fullmatch(r"0x[0-9a-fA-F]{64}", value) and int(value, 16) <= SCALE:
+                return int(value, 16)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    raise ValueError("V2 官方链上兑付尚待核实")
+
+
 class CopyFeed(PublicFeed):
     def __init__(self, wallet=WALLET):
         super().__init__()
@@ -226,16 +263,24 @@ class CopyFeed(PublicFeed):
 
     def _position_market(self, m):
         row = public_json(GAMMA + "/markets/slug/" + quote(m["slug"], safe=""))
-        tokens = list(map(str, array(row["clobTokenIds"])))
+        tokens = copy_outcome_tokens(row)
         outcomes = array(row["outcomes"])
         if (
             row["conditionId"].lower() != m["cond"]
+            or row.get("slug", m["slug"]) != m["slug"]
             or len(tokens) != len(outcomes)
-            or len(set(tokens)) != len(tokens)
+            or len(set(outcomes)) != len(outcomes)
             or m["token"] not in tokens
             or outcomes[tokens.index(m["token"])] != m["outcome"]
         ):
             raise ValueError("官方结算方向与持仓不匹配")
+        if row.get("version") == "v2":
+            # V2 条件标识最低一字节为零，份额标识的同一字节表示结果序号。
+            cond = m["cond"]
+            if (not re.fullmatch(r"0x[0-9a-f]{62}00", cond)
+                    or len(tokens) != 2
+                    or any(int(token) != int(cond, 16) + i for i, token in enumerate(tokens))):
+                raise ValueError("V2 份额与官方结算条件不匹配")
         return row, tokens
 
     def manual_sell_inputs(self, m):
@@ -258,7 +303,11 @@ class CopyFeed(PublicFeed):
 
     def payout(self, m):
         row, tokens = self._position_market(m)
-        if not row.get("closed") or row.get("umaResolutionStatus") != "resolved":
+        if row.get("closed") is not True:
+            return None
+        if row.get("version") == "v2":
+            return v2_payout(m["token"])
+        if row.get("umaResolutionStatus") != "resolved":
             return None
         payouts = [Decimal(str(v)) for v in array(row["outcomePrices"])]
         if len(tokens) != 2 or sorted(payouts) not in (

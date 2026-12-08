@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 PYTHON_BIN=".venv/macos/bin/python"
 if [[ ! -x "$PYTHON_BIN" ]]; then
-  printf '%s\n' 'Mac Python environment missing. Run:' 'uv venv --python 3.12 .venv/macos' "uv pip install --python .venv/macos/bin/python -e . 'py_clob_client_v2==1.0.1'" >&2
+  printf '%s\n' 'Mac Python environment missing. Run:' 'uv venv --python 3.12 .venv/macos' "uv pip install --python .venv/macos/bin/python -e ." >&2
   exit 1
 fi
 

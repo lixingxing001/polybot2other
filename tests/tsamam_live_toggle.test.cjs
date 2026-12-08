@@ -138,7 +138,7 @@ test("activation and wallet card explain the real-wallet cap, limits and first-b
   const preview = ui.nodes.get("copy-live-example").textContent;
   assert.match(preview, /当前跟单本金 \$0\.749725/);
   assert.match(preview, /按当前比例试算 \$0\.001416/);
-  assert.match(preview, /新协议（V2）市场会跳过/);
+  assert.match(preview, /实盘支持 V1 和 V2 市场/);
   assert.equal(ui.writes().length, 0);
 });
 

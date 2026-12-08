@@ -1,4 +1,4 @@
-"""Exact six-decimal pUSD and conditional-token amounts from Polygon CTF Exchange V2."""
+"""Exact six-decimal fill amounts from Polymarket's Polygon settlement contracts."""
 from __future__ import annotations
 
 from decimal import Decimal
@@ -6,12 +6,12 @@ import re
 
 import httpx
 from eth_utils import keccak
-from py_clob_client_v2.config import get_contract_config
 
+from .copy_live_protocol import EXCHANGE_V3, exchange_domain
 
 POLYGON_CHAIN_ID = 137
 POLYGON_RPCS = ("https://polygon-bor-rpc.publicnode.com", "https://polygon.drpc.org")
-# Layout emitted by Polymarket/ctf-exchange-v2, src/exchange/mixins/Events.sol.
+# CTF Exchange V2 与 ExchangeV3 的 OrderFilled 签名及字段布局相同，按实际发出事件的合约区分。
 ORDER_FILLED = "0x" + keccak(
     text="OrderFilled(bytes32,address,address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32)"
 ).hex()
@@ -121,7 +121,7 @@ def order_receipt_amounts(receipt, *, tx_hash, order_hash, owner, exchange, side
             raise ValueError("Polygon 成交日志与交易回执不一致")
         data = log.get("data")
         if not isinstance(data, str) or not re.fullmatch(r"0x[0-9a-fA-F]{448}", data):
-            raise ValueError("Polygon V2 成交事件长度或格式无效")
+            raise ValueError("Polygon OrderFilled 成交事件长度或格式无效")
         log_side, token, making, taking, fee, _, _ = [
             int(data[i:i+64], 16) for i in range(2, len(data), 64)
         ]
@@ -137,13 +137,14 @@ def order_receipt_amounts(receipt, *, tx_hash, order_hash, owner, exchange, side
         events[index] = event
 
     if not events:
-        raise ValueError("Polygon 交易未包含匹配本订单的官方 V2 成交事件")
+        raise ValueError("Polygon 交易未包含匹配本订单及结算合约的官方成交事件")
     shares = sum(event[0] for event in events.values())
     notional = sum(event[1] for event in events.values())
     fee = sum(event[2] for event in events.values())
     fill = {"trade_id": "polygon:" + tx_hash, "shares": _amount(shares),
             "price": float(Decimal(notional) / Decimal(shares)), "notional": _amount(notional),
-            "fee": _amount(fee), "fee_source": "polygon_order_filled_v2"}
+            "fee": _amount(fee), "fee_source": ("polygon_order_filled_v3" if exchange.lower() == EXCHANGE_V3.lower()
+                                                else "polygon_order_filled_v2")}
     details = {"block_hash": block_hash, "block_number": block_number, "log_indexes": sorted(events),
                "shares_units": shares, "notional_units": notional, "fee_units": fee}
     return fill, details
@@ -151,9 +152,10 @@ def order_receipt_amounts(receipt, *, tx_hash, order_hash, owner, exchange, side
 
 def confirmed_receipt_fills(http, order, info, trades, *, chain_id, funder):
     if chain_id != POLYGON_CHAIN_ID:
-        raise ValueError("当前仅支持 Polygon 主网 V2 成交对账")
-    contracts = get_contract_config(chain_id)
-    exchange = contracts.neg_risk_exchange_v2 if info["neg_risk"] else contracts.exchange_v2
+        raise ValueError("当前仅支持 Polygon 主网成交对账")
+    # 旧订单及 BTC 策略未保存 protocol，签名域都属于 CTF。V2 无论是否负风险只认 ExchangeV3。
+    protocol = info.get("protocol", "v1")
+    _, exchange = exchange_domain(protocol, info["neg_risk"])
     groups = {}
     for trade in trades:
         tx_hash = str(trade.get("transaction_hash") or "").lower()
@@ -179,5 +181,5 @@ def confirmed_receipt_fills(http, order, info, trades, *, chain_id, funder):
         key = fill["trade_id"]
         fills.append(fill)
         associations[key] = sorted(row["id"] for row in rows)
-        details[key] = detail
+        details[key] = {**detail, "protocol": protocol, "exchange": exchange}
     return fills, associations, details

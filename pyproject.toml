@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Paper trading dashboard for real Polymarket BTC 5-minute prediction markets"
 requires-python = ">=3.11"
 dependencies = [
-  "py_clob_client_v2>=1.0.1",
+  "py_clob_client_v2==1.2.2",
   "jsonschema==4.25.1",
   "PyYAML==6.0.2",
 ]

@@ -693,7 +693,7 @@ class CopyLedger:
             a = db.execute("SELECT * FROM assets WHERE token=?", (token,)).fetchone()
             if not a or a["payout"] is not None:
                 return
-            if payout not in (0, SCALE // 2, SCALE):
+            if type(payout) is not int or not 0 <= payout <= SCALE:
                 raise ValueError("兑付价格无效")
             db.execute("UPDATE assets SET payout=? WHERE token=?", (payout, token))
             db.execute(
