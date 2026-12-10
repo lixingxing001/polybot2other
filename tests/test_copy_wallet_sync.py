@@ -81,6 +81,22 @@ def test_sale_needs_final_matching_order_shares_and_net_cash(protocol):
         read()
 
 
+def test_activity_scan_waits_for_canonical_receipt_and_skips_known_transaction(monkeypatch):
+    now = int(time.time())
+    receipt, row = receipt_data("v2", now-10)
+    block = chain.WalletBlock("rpc", "0x14", BH, now, {})
+    monkeypatch.setattr(chain, "pages", lambda *args, **kw: [row])
+    canonical = {"hash": TX, "timestamp": hex(now-10)}
+    monkeypatch.setattr(chain, "rpc", lambda url, method, params: receipt if method.endswith("Receipt") else canonical)
+    def read(known):
+        return chain.read_sales(FUNDER, {TOKEN: (COND, "v2")}, block, {TOKEN: now-60}, known)
+    assert read(set()) == ({}, {TOKEN})
+    canonical["hash"] = BH
+    sales, incomplete = read(set())
+    assert not incomplete and [r.net for r in sales[TOKEN]] == [710000]
+    assert read({TX}) == ({}, set())
+
+
 def seed(ledger, qty, basis, at):
     with ledger.connection(write=True) as db:
         db.execute("UPDATE control SET wallet='wallet'")
@@ -103,7 +119,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "read_balances", lambda wallet, protocols: e.block)
     def read_sales(wallet, markets, block, start, known):
         e.calls.append(known)
-        return {TOKEN: [r for r in e.sales if r.tx not in known]}
+        return {TOKEN: [r for r in e.sales if r.tx not in known]}, set()
     monkeypatch.setattr(sync, "read_sales", read_sales)
     return e
 
@@ -199,7 +215,7 @@ def test_concurrent_scans_of_same_receipt_do_not_duplicate_cash_or_cost(env, mon
     barrier = threading.Barrier(2, timeout=5)
     def simultaneous(*args):
         barrier.wait()
-        return {TOKEN: [env.sale]}
+        return {TOKEN: [env.sale]}, set()
     monkeypatch.setattr(sync, "read_sales", simultaneous)
     with ThreadPoolExecutor(max_workers=2) as pool:
         scans = [pool.submit(m.wallet_sync.refresh) for _ in range(2)]
@@ -220,3 +236,23 @@ def test_partial_failure_rolls_back_receipt_and_position_in_same_transaction(env
     assert ledger.wallet_sales(FUNDER) == []
     assert ledger.status()["positions"][0]["qty"] == 1401500
     assert ledger.realized_pnl() == 0
+
+
+def test_external_sale_with_offsetting_wallet_purchase_is_journaled_without_guessing_cost(env, monkeypatch):
+    m = env.manager
+    seed(m.primary, 1401500, 700750, env.now-60)
+    env.block = replace(env.block, balances={TOKEN: 1401500})
+    calls = []
+    def delayed(wallet, markets, block, starts, known):
+        calls.append(starts[TOKEN])
+        return ({}, {TOKEN}) if len(calls) == 1 else ({TOKEN: [env.sale]}, set())
+    monkeypatch.setattr(sync, "read_sales", delayed)
+    m.wallet_sync.refresh()
+    assert not m.primary.wallet_sales(FUNDER) and m.wallet_sync.peer_shares(WALLET, TOKEN, 1401500) is None
+    m.wallet_sync.refresh()
+    m.wallet_sync.refresh()
+    assert calls == [env.now-60, env.now-60]
+    history = m.wallet_sync.sale_history(m.all())
+    assert len(history) == 1 and history[0]["cash"] == 710000 and history[0]["basis_sold"] is None
+    assert m.primary.status()["open_basis"] == 700750 and m.primary.realized_pnl() == 0
+    assert m.wallet_sync.peer_shares(WALLET, TOKEN, 1401500) is None

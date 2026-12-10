@@ -139,16 +139,16 @@ def sale_receipt(wallet, token, protocol, rows, receipt, block):
     return WalletSale(tx, token, at, height, bh, shares, cash, frozenset(order_hashes))
 
 
-def read_sales(wallet, markets, block, start, known):
-    rows = pages("activity", {"type": "TRADE", "start": int(start), "end": block.at}, wallet=wallet)
+def read_sales(wallet, markets, block, starts, known):
+    rows = pages("activity", {"type": "TRADE", "start": min(starts.values()), "end": block.at}, wallet=wallet)
     grouped = defaultdict(list)
     for row in rows:
         token, tx = str(row["token_id"]), row["transaction_hash"].lower()
-        if token in markets and row["side"] == "SELL" and tx not in known:
+        if token in markets and row["side"] == "SELL" and tx not in known and int(row["timestamp"]) >= starts[token]:
             if row["condition_id"].lower() != markets[token][0].lower() or not HASH.fullmatch(tx):
                 raise ValueError("官方活动的交易或市场标识不符")
             grouped[token, tx].append(row)
-    sales = defaultdict(list)
+    sales, incomplete = defaultdict(list), set()
     for (token, tx), parts in grouped.items():
         try:
             receipt = rpc(block.url, "eth_getTransactionReceipt", [tx])
@@ -156,6 +156,8 @@ def read_sales(wallet, markets, block, start, known):
             canonical = rpc(block.url, "eth_getBlockByNumber", [receipt["blockNumber"], False])
             if canonical["hash"].lower() == sale.block_hash and int(canonical["timestamp"], 16) == sale.at:
                 sales[token].append(sale)
+            else:
+                incomplete.add(token)
         except READ_ERRORS:
-            continue  # 不完整的回执不入账；份额差额继续显示待核对，下轮重读。
-    return sales
+            incomplete.add(token)  # 未确认的交易保留读取起点，下次仍核对原回执。
+    return sales, incomplete

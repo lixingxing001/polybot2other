@@ -15,6 +15,9 @@ from .copy_wallet_chain import BLOCK_TTL, READ_ERRORS, read_balances, read_sales
 LOG = logging.getLogger(__name__)
 # 后台轮询，页面请求只读最近一次结果；每个代币只读取一份钱包余额。
 SYNC_INTERVAL = 30
+# 余额没变也按两分钟核对钱包活动，重读最近一小时以覆盖官方索引延迟。
+ACTIVITY_INTERVAL = 120
+ACTIVITY_OVERLAP = 3600
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,9 @@ class CopyWalletSync:
         self._thread = None
         self.checked = (None, 0, {})
         self._last_error = None
+        self._scan_identity = None
+        self._scanned = {}
+        self._retry = set()
 
     def start(self):
         self._stop.clear()
@@ -66,6 +72,10 @@ class CopyWalletSync:
         runner = self.accounts.runner
         identity = runner.exchange.identity
         wallet = address(os.getenv("POLYBOT2OTHER_LIVE_FUNDER_ADDRESS"))
+        if identity != self._scan_identity:
+            self._scanned.clear()
+            self._retry.clear()
+            self._scan_identity = identity
         members = self.accounts.all()
         inventory = self._inventory(members, identity)
         if not inventory:
@@ -87,7 +97,7 @@ class CopyWalletSync:
         block = read_balances(wallet, {t: m[1] for t, m in markets.items()})
         if set(markets) != block.balances.keys():
             raise ValueError("钱包余额响应与本次核对的份额清单不一致")
-        checks, missing = {}, {}
+        checks, starts = {}, {}
         for token, qty in block.balances.items():
             owners = inventory[token]
             quantities = {k: p["qty"] for k, p in owners.items()}
@@ -95,14 +105,22 @@ class CopyWalletSync:
             reason = ""
             if any(p["last_at"] >= block.at for p in owners.values()):
                 reason = "等待成交所在区块最终确认"
-            elif deficit > 0 or pending_qty[token]:
-                reason = "钱包份额与跟单账本的差额待核对"
+            else:
+                if deficit > 0:
+                    reason = "钱包份额与跟单账本的差额待核对"
                 if pending_qty[token]:
                     reason = "外部卖出的账户归属待核对"
-                if deficit > pending_qty[token]:
-                    missing[token] = deficit - pending_qty[token]
+                if token in self._retry:
+                    reason = "等待核实外部卖出的链上回执"
+                scanned = self._scanned.get(token, 0)
+                unexplained = deficit > pending_qty[token]
+                if unexplained or token in self._retry or block.at-scanned >= ACTIVITY_INTERVAL:
+                    first = int(min(p["first_at"] for p in owners.values()))
+                    starts[token] = first if unexplained else max(first, scanned-ACTIVITY_OVERLAP)
+                    if not scanned and not reason:
+                        reason = "正在核对钱包成交记录"
             checks[token] = HoldingCheck(qty, quantities, reason)
-        if not missing or self._stop.is_set():
+        if not starts or self._stop.is_set():
             self.checked = (identity, block.at, checks)
             return
 
@@ -110,16 +128,15 @@ class CopyWalletSync:
         self.checked = (identity, block.at, checks)
         known = {r["tx"] for r in history}
         order_ids, last_fill = {}, {}
-        for token in missing:
+        for token in starts:
             order_ids[token], last_fill[token] = set(), 0
             for ledger in ledgers.values():
                 orders, txs, at = ledger.sale_identifiers(token)
                 order_ids[token].update(orders)
                 known.update(txs)
                 last_fill[token] = max(last_fill[token], at)
-        first = min(p["first_at"] for t in missing for p in inventory[t].values())
         try:
-            evidence = read_sales(wallet, {t: markets[t] for t in missing}, block, first, known)
+            evidence, incomplete = read_sales(wallet, {t: markets[t] for t in starts}, block, starts, known)
         except READ_ERRORS:
             return
         with ExitStack() as locks:
@@ -133,25 +150,37 @@ class CopyWalletSync:
                     or self._inventory(members, identity) != inventory
                     or time.time() - block.at > BLOCK_TTL):
                 return
-            for token, deficit in missing.items():
+            for token in starts:
                 owners = inventory[token]
+                current = checks[token]
+                deficit = sum(current.owners.values()) - current.qty - pending_qty[token]
+                reason = "钱包份额与跟单账本的差额待核对" if deficit > 0 else ""
+                if pending_qty[token]:
+                    reason = "外部卖出的账户归属待核对"
+                if token in incomplete:
+                    self._retry.add(token)
+                    reason = "等待核实外部卖出的链上回执"
+                else:
+                    self._retry.discard(token)
                 first_at = min(p["first_at"] for p in owners.values())
                 sales = [s for s in evidence.get(token, [])
                          if s.at >= first_at and not s.order_hashes.intersection(order_ids[token])]
-                sold = sum(s.qty for s in sales)
-                if not sales or sold > deficit or (len(owners) == 1 and sold != deficit):
-                    continue
-                # 中间有新的机器人成交时，当前成本无法重建历史归属；保留钱包级凭证。
-                assign = (len(owners) == 1 and sold == deficit and not pending_qty[token]
-                          and last_fill[token] < min(s.at for s in sales))
-                source = next(iter(owners))
-                target = ledgers[source] if assign else self.accounts.primary
-                target.record_wallet_sales(wallet, sales, sorted(owners), owners[source], assign=assign)
-                qty = block.balances[token]
-                checks = {**checks, token: HoldingCheck(qty, {source: qty} if assign else checks[token].owners,
-                          "" if assign else "外部卖出的账户归属待核对")}
-                LOG.info("跟单钱包外部卖出已记录 token=%s count=%s qty=%s net=%s assigned=%s",
-                         token, len(sales), sum(s.qty for s in sales), sum(s.net for s in sales), assign)
+                if sales:
+                    sold = sum(s.qty for s in sales)
+                    # 同期额外买入、转账或其它账户成交都可能抵消卖出。只在差额完全对上时结转成本。
+                    assign = (len(owners) == 1 and sold == deficit and not pending_qty[token]
+                              and token not in incomplete and last_fill[token] < min(s.at for s in sales))
+                    source = next(iter(owners))
+                    target = ledgers[source] if assign else self.accounts.primary
+                    target.record_wallet_sales(wallet, sales, sorted(owners), owners[source], assign=assign)
+                    reason = "" if assign else "外部卖出的账户归属待核对"
+                    LOG.info("跟单钱包外部卖出已记录 token=%s count=%s qty=%s net=%s assigned=%s",
+                             token, len(sales), sold, sum(s.net for s in sales), assign)
+                    if assign:
+                        current = HoldingCheck(current.qty, {source: current.qty}, reason)
+                checks = {**checks, token: HoldingCheck(current.qty, current.owners, reason)}
+                if token not in incomplete:
+                    self._scanned[token] = block.at
             self.checked = (identity, block.at, checks)
 
     def _current(self):
