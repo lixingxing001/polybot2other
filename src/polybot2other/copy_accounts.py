@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 from .copy_live import mark_positions, read_leader, register_paper_account, snapshot
 from .copy_live_worker import CopyLiveWorker
 from .copy_market import GAMMA, WALLET, address, public_json
+from .copy_wallet_sync import CopyWalletSync
 
 
 def resolve_account(reference):
@@ -78,6 +79,7 @@ class CopyAccounts:
         self.runner = runner
         self.lock = threading.RLock()
         self.running = False
+        self.wallet_sync = CopyWalletSync(self)
         primary = CopyLiveWorker(runner, read_leader, accounts=self)
         self.primary = primary.ledger
         self.members = {WALLET: FollowedAccount(WALLET, "Tsamam", primary)}
@@ -144,6 +146,7 @@ class CopyAccounts:
             if self.running:
                 return
             self.running = True
+            self.wallet_sync.start()
             for member in self.members.values():
                 member.worker.start()
 
@@ -153,6 +156,7 @@ class CopyAccounts:
             members = tuple(self.members.values())
         for m in members:
             m.worker.stop()
+        self.wallet_sync.stop()
 
     def reservations(self, read_started_at):
         total, orders = 0, set()
@@ -170,7 +174,8 @@ class CopyAccounts:
 
     def view(self, selected, *, quotes=True):
         positions, history, accounts, sales = [], [], [], []
-        for member in self.all():
+        members = self.all()
+        for member in members:
             ledger = member.worker.ledger
             state = member.worker.status()
             label = {"leader": member.wallet, "leader_name": member.name}
@@ -183,6 +188,10 @@ class CopyAccounts:
             history.extend({**row, **label} for row in ledger.recent_history())
             if member.wallet == selected.wallet:
                 execution = state
+        positions, reviews = self.wallet_sync.project(positions)
+        execution["positions"] = [p for p in positions if p["leader"] == selected.wallet]
+        execution["positions_pending"] = any(selected.wallet in r["leaders"] for r in reviews)
+        history.extend(self.wallet_sync.sale_history(members))
         if quotes and positions:
             mark_positions(self.runner.exchange, positions)
         execution["block_reason"] = self.runner._access_block(require_wallet=True, require_btc_feed=False)
@@ -192,6 +201,7 @@ class CopyAccounts:
         history.sort(key=lambda r: (r["at"], r["id"], r["leader"]), reverse=True)
         return {**view, "mode": "LIVE_COPY", "leader": selected.wallet, "leader_name": selected.name,
                 "accounts": accounts, "all_positions": positions, "all_history": history[:50],
+                "position_reviews": reviews,
                 "manual_sales": sales,
                 "pending_anywhere": self.peer_pending(selected.wallet) or bool(execution["pending_count"]),
                 "orders_enabled": execution["orders_enabled"], "revision": execution["revision"],

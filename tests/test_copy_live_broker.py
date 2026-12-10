@@ -149,6 +149,19 @@ def test_expiry_before_post_and_signed_amount_mismatch(setup_broker):
     broker.exchange.submit.assert_not_called()
 
 
+def test_sell_preserves_other_followers_shares_when_wallet_changed_since_sync(setup_broker):
+    broker, signal, _, _, _, client, _ = setup_broker
+    signal.update(side="SELL", price=500000, peer_qty=6000000, qty=10000000, basis=4500000)
+    client.get_balance_allowance.return_value["balance"] = "10000000"
+    with pytest.raises(CopyWait, match="最低份额"):
+        broker.prepare(signal, 10000000)
+    with pytest.raises(CopyWait, match="最低卖出份额"):
+        broker.preview_manual_sell(signal)
+    client.create_order.assert_not_called()
+    client.get_balance_allowance.return_value["balance"] = "12000000"
+    assert broker.preview_manual_sell(signal)["qty"] == 6000000
+
+
 @pytest.mark.parametrize("ask,tick,gross,shares,fee_reserve", [
     ("0.51","0.01",2_550_000,5_000_000,25_500),
     ("0.11","0.01",1_000_000,9_090_900,10_000),

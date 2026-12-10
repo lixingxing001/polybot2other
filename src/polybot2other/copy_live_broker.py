@@ -159,6 +159,9 @@ class CopyLiveBroker:
         sdk, client = self.exchange.client()
         info, minimum = self._market(market, client)
         spendable = self._spendable(sdk, client, token, buy, info)
+        if not buy:
+            # 交易所返回整个钱包的余额，先保留同币其它来源的份额，再按本账户报价。
+            spendable -= market.get("peer_qty", 0)
         if spendable <= 0:
             raise CopyWait("该合约可用余额或交易所授权不足")
         if deduct_sell_orders:

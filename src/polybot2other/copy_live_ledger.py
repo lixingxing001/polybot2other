@@ -44,6 +44,11 @@ CREATE TABLE IF NOT EXISTS manual_sell_quotes (
  position_version INTEGER NOT NULL, expires_at REAL NOT NULL, quote TEXT NOT NULL,
  order_hash TEXT UNIQUE REFERENCES orders(external_id));
 CREATE INDEX IF NOT EXISTS copy_manual_sell_token ON manual_sell_quotes(token);
+CREATE TABLE IF NOT EXISTS external_wallet_sales (
+ tx TEXT NOT NULL, token TEXT NOT NULL, wallet TEXT NOT NULL, at INTEGER NOT NULL,
+ block_number INTEGER NOT NULL, block_hash TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
+ net INTEGER NOT NULL CHECK(net>0), basis_sold INTEGER, sources TEXT NOT NULL,
+ title TEXT NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(wallet,tx,token));
 """
 
 LIVE_CAPITAL_CEILING = 100 * SCALE
@@ -176,11 +181,69 @@ class CopyLiveLedger:
                     UNION ALL
                     SELECT p.checked_at, p.title, p.outcome, 'SETTLE',
                            (SELECT sum(CASE o.action WHEN 'BUY' THEN f.qty ELSE -f.qty END)
-                            FROM orders o JOIN fills f ON f.order_hash=o.external_id WHERE o.token_id=p.token),
+                            FROM orders o JOIN fills f ON f.order_hash=o.external_id WHERE o.token_id=p.token)
+                           - (SELECT coalesce(sum(e.qty),0) FROM external_wallet_sales e
+                              WHERE e.token=p.token AND e.basis_sold IS NOT NULL),
                            p.claim, p.token FROM positions p WHERE p.payout IS NOT NULL
                 ) ORDER BY at DESC, id DESC LIMIT ?
             """, (limit,))
             return [dict(r) for r in rows]
+
+    def wallet_inventory(self, identity):
+        with self.connection() as db:
+            db.execute("BEGIN")
+            control = db.execute("SELECT wallet FROM control").fetchone()[0]
+            rows = db.execute("""SELECT p.token,p.cond,p.qty,p.basis,p.title,p.outcome,
+                     (SELECT min(created_at) FROM orders WHERE token_id=p.token AND state='FILLED') AS first_at,
+                     (SELECT max(updated_at) FROM orders WHERE token_id=p.token AND state='FILLED') AS last_at,
+                     (SELECT coalesce(json_extract(context,'$.protocol'),'v1') FROM orders WHERE token_id=p.token
+                      AND action='BUY' AND state='FILLED' ORDER BY created_at DESC LIMIT 1) AS protocol
+                     FROM positions p WHERE p.qty>0 AND p.payout IS NULL""").fetchall()
+            if rows and control != identity:
+                raise ValueError("真实钱包与跟单持仓账本不一致")
+            return [dict(r) for r in rows]
+
+    def wallet_sales(self, wallet, *, limit=-1):
+        with self.connection() as db:
+            return [dict(r) for r in db.execute("""SELECT * FROM external_wallet_sales WHERE wallet=?
+                    ORDER BY at DESC,tx DESC LIMIT ?""", (wallet, limit))]
+
+    def sale_identifiers(self, token):
+        with self.connection() as db:
+            rows = db.execute("""SELECT o.external_id,o.updated_at,o.state,f.trade_id FROM orders o
+                LEFT JOIN fills f ON f.order_hash=o.external_id WHERE o.token_id=?""", (token,)).fetchall()
+        orders = {r["external_id"].lower() for r in rows}
+        txs = {r["trade_id"][8:].lower() for r in rows if (r["trade_id"] or "").startswith("polygon:")}
+        return orders, txs, max((r["updated_at"] for r in rows if r["state"] == "FILLED"), default=0)
+
+    def record_wallet_sales(self, wallet, sales, sources, position, *, assign):
+        # 同一事务保存成交凭证、成本分摊及盈亏。真实现金由交易所读取，此处只记净收入历史。
+        with self.connection(write=True) as db:
+            for sale in sorted(sales, key=lambda s: (s.at, s.height, s.tx)):
+                existing = db.execute("SELECT qty,net,block_hash FROM external_wallet_sales WHERE wallet=? AND tx=? AND token=?",
+                                      (wallet, sale.tx, sale.token)).fetchone()
+                if existing:
+                    if tuple(existing) != (sale.qty, sale.net, sale.block_hash):
+                        raise ValueError("同一外部成交回执发生冲突")
+                    continue
+                basis = None
+                if assign:
+                    pos = db.execute("SELECT qty,basis FROM positions WHERE token=? AND payout IS NULL",
+                                     (sale.token,)).fetchone()
+                    if not pos or pos["qty"] < sale.qty:
+                        raise ValueError("外部卖出超过当前可归属份额")
+                    basis = pos["basis"] * sale.qty // pos["qty"]
+                db.execute("""INSERT INTO external_wallet_sales
+                    (tx,token,wallet,at,block_number,block_hash,qty,net,basis_sold,sources,title,outcome)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           (sale.tx, sale.token, wallet, sale.at, sale.height, sale.block_hash, sale.qty,
+                            sale.net, basis, json.dumps(sources), position["title"], position["outcome"]))
+                if assign:
+                    db.execute("UPDATE positions SET qty=qty-?,basis=basis-?,pnl=pnl+? WHERE token=?",
+                               (sale.qty, basis, sale.net-basis, sale.token))
+                    db.execute("DELETE FROM manual_sell_quotes WHERE token=? AND order_hash IS NULL", (sale.token,))
+                    db.execute("""UPDATE signals SET allocation=0,state='STOPPED' WHERE token=? AND side='SELL'
+                                  AND at<=? AND state IN ('NEW','WAIT')""", (sale.token, sale.at))
 
     def reservations(self, read_started_at):
         with self.connection() as db:

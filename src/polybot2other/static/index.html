@@ -749,6 +749,7 @@
           <div class="panel-head"><h2 id="copy-live-title">Tsamam 跟单 · 实盘钱包</h2>
             <button type="button" id="copy-live-toggle" disabled>正在读取实盘开关</button></div>
           <div class="copy-monitor"><strong id="copy-live-status" role="status">正在读取真实钱包</strong><span id="copy-live-clock"></span></div>
+          <div id="copy-live-pnl" class="copy-metrics" role="group" aria-label="所选跟单账户的实盘盈亏"></div>
           <div id="copy-live-metrics" class="copy-metrics"></div>
           <div class="copy-rules"><p id="copy-live-execution" role="status"></p>
             <p id="copy-live-feedback" role="status"></p><p id="copy-live-plan"></p><p id="copy-live-example"></p></div>
@@ -756,6 +757,15 @@
         <section class="panel copy-panel" aria-labelledby="copy-live-holdings-title">
           <div class="panel-head"><h2 id="copy-live-holdings-title">我的实盘跟单持仓</h2><span id="copy-live-exposure"></span></div>
           <div id="copy-live-holdings"><p class="copy-empty">正在核对实盘持仓…</p></div>
+          <details id="copy-live-review" class="copy-rules" hidden>
+            <summary id="copy-live-review-summary">持仓待核对</summary>
+            <div id="copy-live-review-rows"></div>
+          </details>
+          <details id="copy-live-dust" class="copy-rules" hidden>
+            <summary id="copy-live-dust-summary">不可卖零头</summary>
+            <p>每笔不足 0.01 份，仍计入所属账户的持仓和盈亏。</p>
+            <div id="copy-live-dust-holdings"></div>
+          </details>
           <p id="copy-sell-result" class="copy-sell-notice" role="status"></p>
           <p id="copy-sell-feedback" class="copy-sell-notice" role="status"></p>
         </section>
@@ -862,7 +872,7 @@
     <script src="/static/strategy-league.js?v=20261122-settle"></script>
     <script src="/static/forecast-observations.js?v=20261119-forward"></script>
     <script src="/static/paper-growth.js?v=20261122-settle"></script>
-    <script src="/static/tsamam-copy.js?v=13"></script>
+    <script src="/static/tsamam-copy.js?v=14-wallet"></script>
     <script src="/static/paper-limit.js?v=2"></script>
     <script src="/static/kelly-tab.js?v=4"></script>
     <script src="/static/app.js?v=20261208-btc-paper"></script>

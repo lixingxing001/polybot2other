@@ -2,6 +2,9 @@
   "use strict";
   const byId = (id) => document.getElementById("copy-" + id);
   const scale = 1000000;
+  // 实盘账本按微份记录，卖单沿用 copy_ledger.LOT 的 0.01 份步长。
+  const liveSellLot = scale / 100;
+  const isLiveDust = qty => Number.isSafeInteger(qty) && qty > 0 && qty < liveSellLot;
   const valid = (x) => x !== null && x !== undefined && Number.isFinite(Number(x));
   const number = (n, decimals = 2) => valid(n) ? Number(n).toLocaleString("zh-CN", { maximumFractionDigits: decimals }) : "—";
   const money = (n) => valid(n) ? (n < 0 ? "−$" : "$") + number(Math.abs(n) / scale, n && Math.abs(n) < 10000 ? 6 : 2) : "—";
@@ -17,7 +20,7 @@
   const qty = (q) => valid(q) ? number(q / scale, 4) : "—";
   const fmtTime = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
   const when = (t) => t ? fmtTime.format(t * 1000) : "—";
-  const nameSide = (side) => ({BUY:"买入", SELL:"卖出", MANUAL_SELL:"手动模拟卖出", SETTLE:"官方结算"})[side] || side;
+  const nameSide = (side) => ({BUY:"买入", SELL:"卖出", EXTERNAL_SELL:"钱包外部卖出", MANUAL_SELL:"手动模拟卖出", SETTLE:"官方结算"})[side] || side;
   const cache = new Map();
   let visible = false;
   let timer;
@@ -54,6 +57,20 @@
     div.append(figure);
     if (detail) div.append(node("small", detail));
     return div;
+  }
+  function renderMetrics(id, metrics) {
+    const host = byId(id);
+    const key = JSON.stringify(metrics);
+    if (!host || cache.get(id) === key) return;
+    cache.set(id, key);
+    host.replaceChildren(...metrics.map(([label, value, detail, pnl]) => {
+      const box = node("div");
+      const amount = node("strong", value);
+      amount.className = profitColor(pnl);
+      box.append(node("span", label), amount);
+      if (detail) box.append(node("small", detail));
+      return box;
+    }));
   }
   const holdingHeaders = ["市场 / 方向","跟单账户","浮动盈亏","持仓估值","含费成本","份额","盘口买价","盘口时间","操作"];
   const selectedName = () => accountNames.get(selectedLeader) || selectedLeader;
@@ -239,30 +256,58 @@
     return button;
   }
 
+  function liveHoldingCells(p) {
+    const marked = Number.isSafeInteger(p.floating_pnl);
+    const value = marked && Number.isSafeInteger(p.basis) ? p.basis + p.floating_pnl : null;
+    const quoteNote = !marked ? "暂无最新买价" : p.cached ? "上次读取" : "";
+    return [market(p), sourceCell(p), holdingProfitCell(p.floating_pnl, p.basis, quoteNote), precise(value),
+      precise(p.basis), shares(p.qty), price(p.mark_price), when(p.mark_at)];
+  }
+
   function renderSellPositions() {
     const execution = liveSnapshot?.execution;
     const positions = liveSnapshot?.all_positions || execution?.positions;
     const canSell = manualSellAllowed("live");
     const cached = !liveReadAt || Date.now() - liveReadAt > 20000;
-    const rows = (positions || []).map((p) => ({...p, canSell, cached}));
+    const rows = [], dust = [];
+    for (const p of positions || []) {
+      if (isLiveDust(p.qty)) dust.push({...p, cached});
+      else rows.push({...p, canSell, cached});
+    }
     const groups = Object.entries(execution?.exposure?.groups || {})
       .filter(([, amount]) => Number.isSafeInteger(amount) && amount > 0)
       .map(([group, amount]) => group + " " + money(amount));
     const notes = ["按买一估值，未扣卖出费"];
-    if (groups.length) notes.push(selectedName() + " 持仓与挂买占用 · " + groups.join(" · "));
+    if (groups.length) notes.push(selectedName() + (execution?.positions_pending ? " 账本预留（含待核对成本） · " : " 持仓与挂买占用 · ") + groups.join(" · "));
     if (execution && cached) notes.push("显示上次读取");
     const exposure = byId("live-exposure");
     if (exposure) exposure.textContent = notes.join(" · ");
     const empty = !liveReadAt || !Array.isArray(positions) ? "正在核对实盘持仓…" : "暂无实盘跟单持仓。";
-    table("live-holdings", holdingHeaders, rows, (p) => {
-      const marked = Number.isSafeInteger(p.floating_pnl);
-      const value = marked && Number.isSafeInteger(p.basis) ? p.basis + p.floating_pnl : null;
-      const quoteNote = !marked ? "暂无最新买价" : p.cached ? "上次读取" : "";
-      return [market(p), sourceCell(p), holdingProfitCell(p.floating_pnl, p.basis, quoteNote), precise(value),
-        precise(p.basis), shares(p.qty), price(p.mark_price), when(p.mark_at), sellButton("live", p)];
-    }, empty);
+    byId("live-holdings").hidden = rows.length === 0 && dust.length > 0;
+    table("live-holdings", holdingHeaders, rows, p => [...liveHoldingCells(p), sellButton("live", p)], empty);
+    const details = byId("live-dust");
+    details.hidden = dust.length === 0;
+    if (dust.length) {
+      byId("live-dust-summary").textContent = "不可卖零头 · " + dust.length + " 笔";
+      table("live-dust-holdings", holdingHeaders.slice(0, -1), dust, liveHoldingCells, "");
+    } else {
+      details.open = false;
+    }
+    const reviews = liveSnapshot?.position_reviews || [];
+    const review = byId("live-review");
+    review.hidden = !reviews.length;
+    if (reviews.length) {
+      byId("live-review-summary").textContent = "持仓待核对 · " + reviews.length + " 个市场";
+      table("live-review-rows", ["市场 / 方向","涉及账户","钱包实际份额","账本份额","原因"], reviews,
+        r => [market(r), r.leader_names.join("、"), Number.isSafeInteger(r.wallet_qty) ? shares(r.wallet_qty) : "待核对",
+          shares(r.ledger_qty), r.reason], "");
+    }
+    if (Array.isArray(liveSnapshot?.position_reviews) && liveReadAt && !rows.length) {
+      byId("live-holdings").hidden = false;
+      table("live-holdings", holdingHeaders, [], () => [], "当前没有已核实可卖的跟单持仓。");
+    }
     table("live-history", ["市场 / 方向","跟单账户","动作","时间（北京）","份额","含费支出 / 应收金额"],
-      liveSnapshot?.all_history || [], r => [market(r), sourceCell(r), nameSide(r.action), when(r.at),
+      liveSnapshot?.all_history || [], r => [market(r, true), sourceCell(r), nameSide(r.action), when(r.at),
         qty(r.qty), precise(r.cash)], "暂无实盘成交与结算记录。");
     const last = liveSnapshot?.execution?.last_manual_sell;
     if (liveReadAt) reconcileManualSale("live", liveSnapshot?.manual_sales, last);
@@ -317,6 +362,7 @@
     if (!manualSellAllowed(scope)) return;
     const position = positionFor(scope, token, leader || primaryLeader);
     if (!position || !((scope === "paper" ? position.shares : position.qty) > 0)) return;
+    if (scope === "live" && isLiveDust(position.qty)) return;
     closeSell();
     sellScope = scope;
     sellToken = token;
@@ -466,12 +512,30 @@
     byId("live-example").textContent = details.join(" ");
   }
 
+  function renderLivePnl(fresh) {
+    const execution = liveSnapshot?.execution;
+    const realized = execution?.realized_pnl;
+    const positions = execution?.positions;
+    const fullyPriced = !execution?.positions_pending && Array.isArray(positions) && positions.every(p => Number.isSafeInteger(p.floating_pnl));
+    const floating = fullyPriced ? positions.reduce((sum, p) => sum + p.floating_pnl, 0) : null;
+    const total = Number.isSafeInteger(realized) && Number.isSafeInteger(floating) ? realized + floating : null;
+    const ledgerNote = Number.isSafeInteger(realized) ? "" : "等待核对实盘账本";
+    const markNote = execution?.positions_pending ? "钱包持仓或成本归属待核对" : !Array.isArray(positions) ? "等待核对实盘持仓" : fullyPriced ? "" : "持仓缺少有效买价";
+    const cached = execution && !fresh ? "上次读取 " + when(liveSnapshot.as_of) : "";
+    renderMetrics("live-pnl", [
+      ["总盈亏", profit(total), cached || ledgerNote || markNote || "已实现盈亏 ＋ 持仓浮动盈亏", total],
+      ["持仓浮动盈亏", profit(floating), cached || markNote || "按买一估值，未扣未来卖出费", floating],
+      ["已实现盈亏", profit(realized), cached || ledgerNote || (execution?.positions_pending ? "已入账部分，待核对成交另列" : "卖出或官方结算时计入，已扣成交费"), realized],
+    ]);
+  }
+
   function liveControls() {
     accountControls();
     renderSellPositions();
     const button = byId("live-toggle");
     const enabled = liveSnapshot?.orders_enabled === true;
     const fresh = liveReadAt > 0 && Date.now() - liveReadAt <= 20000;
+    renderLivePnl(fresh);
     // A stale ON snapshot can still request OFF with revision checking.
     button.disabled = !liveSnapshot || liveWrite || addingAccount || (!fresh && !enabled);
     button.textContent = liveWrite ? "正在更新开关" : enabled ? "关闭实盘跟单" :

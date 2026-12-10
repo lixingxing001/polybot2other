@@ -59,6 +59,7 @@ class CopyLiveWorker:
         self._stop = threading.Event()
         self._step_lock = threading.Lock()
         self._thread = None
+        self._payout_seen = {}
 
     def status(self):
         return self.ledger.status()
@@ -80,7 +81,12 @@ class CopyLiveWorker:
         wallet = db.execute("SELECT wallet FROM control").fetchone()[0]
         if not identity or identity != wallet:
             raise ValueError("真实钱包与跟单账本不一致")
-        return self.ledger.sell_position(db, token)
+        position = self.ledger.sell_position(db, token)
+        if self.accounts:
+            position["peer_qty"] = self.accounts.wallet_sync.peer_shares(self.source_wallet, token, position["qty"])
+            if position["peer_qty"] is None:
+                raise ValueError("钱包实际持仓或跟单账户归属待核对")
+        return position
 
     @staticmethod
     def _manual_quote_call(method, *args):
@@ -193,6 +199,7 @@ class CopyLiveWorker:
                         current["version"] != pos["version"]
                         or current["qty"] != pos["qty"]
                         or current["basis"] != pos["basis"]
+                        or current.get("peer_qty") != pos.get("peer_qty")
                     ):
                         raise ValueError("跟单持仓已变化，请重新获取报价")
                     context["manual_quote_id"] = quote_id
@@ -403,6 +410,10 @@ class CopyLiveWorker:
         limits, free = self._funds()
         with self.ledger.connection() as db:
             amount, first_buy_cap = self._budget(db, group, limits, free, equity)
+            if signal["side"] == "SELL":
+                signal["peer_qty"] = self._peer_shares(db, latest["token"])
+                if signal["peer_qty"] is None:
+                    return False
         if not amount:
             return False
         keys = [(r["key"],) for r in group]
@@ -446,6 +457,8 @@ class CopyLiveWorker:
                     return True
                 cap = context["amount_micro"]
                 new_amount, new_first_cap = self._budget(db, group, limits, free, equity)
+                if signal["side"] == "SELL" and signal["peer_qty"] != self._peer_shares(db, latest["token"]):
+                    return False
                 approved = min(amount, new_amount)
                 if context.get("first_buy_uplift") is True and new_amount and new_first_cap and first_buy_cap:
                     approved = min(first_buy_cap, new_first_cap)
@@ -464,6 +477,12 @@ class CopyLiveWorker:
                 )
             self._submit_recorded(prepared)
         return True
+
+    def _peer_shares(self, db, token):
+        if not self.accounts:
+            return 0
+        pos = db.execute("SELECT qty FROM positions WHERE token=?", (token,)).fetchone()
+        return self.accounts.wallet_sync.peer_shares(self.source_wallet, token, pos["qty"]) if pos else None
 
     @staticmethod
     def _insert_order(db, order_hash, side, token, context, now):
@@ -593,6 +612,8 @@ class CopyLiveWorker:
             return
         with self.ledger.connection(write=True) as db:
             db.execute("UPDATE positions SET checked_at=? WHERE token=?", (now, pos["token"]))
+        if self.accounts and self.accounts.wallet_sync.peer_shares(self.source_wallet, pos["token"], pos["qty"]) is None:
+            return
         try:
             payout = self.payout_reader(dict(pos))
         except (OSError, HTTPException, ValueError, TypeError, LookupError, ArithmeticError):
@@ -600,6 +621,11 @@ class CopyLiveWorker:
         if type(payout) is not int or not 0 <= payout <= SCALE:
             return
         with self.ledger.connection(write=True) as db:
+            if self.accounts:
+                # 最后一次交易可能紧贴封盘。只按首次读到官方结果之后最终确认的份额记兑付。
+                observed = self._payout_seen.setdefault(pos["token"], self.clock())
+                if self.accounts.wallet_sync.checked[1] < observed or self._peer_shares(db, pos["token"]) is None:
+                    return
             claim = pos["qty"] * payout // SCALE
             db.execute(
                 """UPDATE positions SET pnl=pnl+?-basis,qty=0,basis=0,claim=claim+?,payout=?
@@ -610,3 +636,4 @@ class CopyLiveWorker:
                 "UPDATE signals SET state='SETTLED',allocation=0 WHERE state='WAIT' AND token=?",
                 (pos["token"],),
             )
+            self._payout_seen.pop(pos["token"], None)

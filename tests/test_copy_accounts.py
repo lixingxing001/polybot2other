@@ -1,4 +1,5 @@
 from contextlib import closing
+import time
 
 import pytest
 
@@ -6,6 +7,7 @@ from polybot2other import copy_accounts, copy_paper
 from polybot2other.copy_accounts import CopyAccounts
 from polybot2other.copy_ledger import CopyLedger
 from polybot2other.copy_market import SCALE, WALLET
+from polybot2other.copy_wallet_sync import HoldingCheck
 from test_copy_live_worker import Broker, Rig
 from test_tsamam_copy import START, ZERO_FEE, book, event, observe, portfolio
 
@@ -50,6 +52,8 @@ def test_sources_size_and_sell_independently_on_the_same_wallet(tmp_path, monkey
     b.step()
     assert b.broker.prepared[-1][1] == 2 * SCALE and b.broker.submits
     fill(b, 4, 2)
+    manager.wallet_sync.checked = ("wallet", time.time(), {
+        "up": HoldingCheck(12 * SCALE, {WALLET: 8 * SCALE, OTHER: 4 * SCALE}, "")})
     view = manager.view(manager.member(OTHER), quotes=False)
     assert {(p["leader"], p["token"], p["qty"]) for p in view["all_positions"]} == {
         (WALLET, "up", 8 * SCALE), (OTHER, "up", 4 * SCALE)}

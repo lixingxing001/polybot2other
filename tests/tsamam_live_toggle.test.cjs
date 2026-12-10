@@ -160,6 +160,26 @@ const quote = () => ({quote_id:"q1", token:"123", title:position.title, outcome:
 function walk(el) { return [el, ...el.children.flatMap(walk)]; }
 function positionButton(ui) { return walk(ui.nodes.get("copy-live-holdings")).find(el => el.tag === "button"); }
 const saleButton = (ui, name) => ui.nodes.get("copy-sell-" + name);
+test("shared external sales show wallet shares once, unknown reads stay unknown, and review has no sell action", async () => {
+  const ui = setup();
+  const row = {title:"BTC 目标", outcome:"Yes", leader_names:["Tsamam","Berkaja"],
+    wallet_qty:4408, ledger_qty:52164408, reason:"外部卖出的账户归属待核对"};
+  const view = {...held([], {positions_pending:true, realized_pnl:100}), position_reviews:[row],
+    all_history:[{title:row.title,outcome:"Yes",action:"EXTERNAL_SELL",tx:"0x"+"4".repeat(64),
+      cash:8227710,qty:52160000,leader_name:"归属待核对"}]};
+  ui.reads()[0].resolve(reply(view)); await turn();
+  const cells = () => walk(ui.nodes.get("copy-live-review-rows"));
+  assert.equal(positionButton(ui), undefined);
+  assert.equal(cells().filter(el => el.textContent === "0.004408 份").length, 1);
+  assert.ok(cells().some(el => el.textContent === "Tsamam、Berkaja"));
+  assert.ok(!cells().some(el => el.tag === "button"));
+  assert.ok(walk(ui.nodes.get("copy-live-history")).some(el => el.textContent === "钱包外部卖出"));
+  ui.cycle(); ui.reads().at(-1).resolve(reply({...view, position_reviews:[{...row,wallet_qty:null}]})); await turn();
+  assert.ok(cells().some(el => el.textContent === "待核对"));
+  assert.ok(!cells().some(el => el.textContent === "0 份"));
+  assert.equal(ui.writes().length, 0);
+});
+
 async function startQuote(ui) {
   ui.reads()[0].resolve(reply(held())); await turn();
   await positionButton(ui).handlers.click();
