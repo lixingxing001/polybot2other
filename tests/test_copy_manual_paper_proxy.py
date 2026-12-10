@@ -29,6 +29,9 @@ def test_paper_controls_route_only_to_isolated_paper_worker(monkeypatch):
         def do_POST(self):
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             forwards.append((self.path, data, dict(self.headers)))
+            if "principal" in data:
+                return self.reply(200, {"mode": "PAPER_ONLY", "leader": data["leader"],
+                                         "principal": data["principal"], "paper_revision": data["revision"] + 1})
             if data.get("quote_id") == "e" * 32:
                 return self.reply(409, {"error": "报价过期"})
             self.reply(200, {"mode": "PAPER_ONLY", "quote_id": "a" * 32})
@@ -72,3 +75,9 @@ def test_paper_controls_route_only_to_isolated_paper_worker(monkeypatch):
             for _, _, fields in forwards:
                 assert fields["X-Paper-Action"] == "manual-sell"
                 assert "X-Paper-Control" not in fields and "X-Live-Control" not in fields
+            change = {"leader": "0x" + "12"*20, "revision": 3, "principal": 1200_000_000}
+            assert call("POST", "/paper/settings", change)[0] == 403
+            assert call("POST", "/paper/settings", {**change, "enabled": False}, **headers)[0] == 400
+            assert call("POST", "/paper/settings", change, **headers)[1]["principal"] == change["principal"]
+            assert len(forwards) == 4 and forwards[-1][:2] == ("/api/settings", change)
+            assert forwards[-1][2]["X-Paper-Action"] == "follow-account"

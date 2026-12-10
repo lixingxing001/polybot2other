@@ -786,6 +786,12 @@
             <div class="copy-account-actions"><a id="copy-source-link" class="report-link" href="https://polymarket.com/@tsamam" target="_blank" rel="noopener noreferrer">查看对方账户 ↗</a>
             <button type="button" id="copy-paper-toggle" disabled>正在读取模拟开关</button></div></div>
           <p id="copy-paper-feedback" class="copy-sell-notice" role="status"></p>
+          <form id="copy-principal-form" class="copy-accounts">
+            <label for="copy-principal-input">模拟本金（美元）</label>
+            <input id="copy-principal-input" type="number" min="0.000001" step="0.000001" inputmode="decimal" required disabled>
+            <button id="copy-principal-save" type="submit" disabled>保存本金</button>
+            <small>仅调整所选模拟账户的现金，历史盈亏保留。</small>
+          </form>
           <div class="copy-monitor"><strong id="copy-status" role="status">正在读取跟单状态</strong><span id="copy-clock"></span></div>
           <div id="copy-metrics" class="copy-metrics"></div>
           <details class="copy-rules"><summary>跟单资金怎么分配</summary>
@@ -872,7 +878,7 @@
     <script src="/static/strategy-league.js?v=20261122-settle"></script>
     <script src="/static/forecast-observations.js?v=20261119-forward"></script>
     <script src="/static/paper-growth.js?v=20261122-settle"></script>
-    <script src="/static/tsamam-copy.js?v=14-wallet"></script>
+    <script src="/static/tsamam-copy.js?v=15-capital"></script>
     <script src="/static/paper-limit.js?v=2"></script>
     <script src="/static/kelly-tab.js?v=4"></script>
     <script src="/static/app.js?v=20261208-btc-paper"></script>

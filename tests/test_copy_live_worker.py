@@ -164,6 +164,7 @@ def test_off_revision_source_boundary_and_unknown_receipts(tmp_path):
     assert r.worker.status()["exposure"] == {
         "open_cost": 3_020_000,
         "open_buy_reserved": 0,
+        "waiting_buy_reserved": 0,
         "markets": {"btc": 3_020_000},
         "groups": {"group": 3_020_000},
     }
@@ -242,6 +243,35 @@ def test_concurrent_off_while_preparing_prevents_post(tmp_path):
     assert r.worker.status()["order_count"] == 0
 
 
+def test_preview_and_worker_share_real_wallet_limits_with_own_held_waiting_and_external_cash(tmp_path):
+    from polybot2other.copy_live import snapshot
+
+    r = Rig(tmp_path)
+    r.runner.geo = {}
+    r.cash = r.free = 200.869354
+    r.enable()
+    r.advance()
+    with r.worker.ledger.connection(write=True) as db:
+        db.execute("""INSERT INTO positions(token,cond,grp,slug,title,outcome,qty,basis,pnl)
+                   VALUES('held','btc','group','market','Market','Up',1000000,2503020,-10000000)""")
+    preview = snapshot(r.runner, r.source(), r.clock(), execution=r.worker.status())
+    assert preview["budget_basis"] == r.worker._funds()[0]["budget_basis"] == 200_869_354
+    assert preview["available"] == 158_192_464
+    r.broker.minimum = 100*SCALE
+    r.signal("waiting", notional=20)
+    r.worker.step()
+    allocation = r.worker.status()["exposure"]["waiting_buy_reserved"]
+    assert allocation == 1_606_954
+    r.free = 50
+    r.advance()
+    r.signal("another", token="another", cond="btc", grp="group", notional=2000)
+    preview = snapshot(r.runner, r.source(), r.clock(), execution=r.worker.status())
+    assert preview["available"] == preview["latest_buy"]["target"] == 9_826_130 - allocation
+    r.worker.step()
+    assert r.broker.prepared[-1][1] == preview["latest_buy"]["target"]
+    assert not r.broker.submits
+
+
 def test_wallet_free_cash_caps_and_stale_authority(tmp_path):
     r = Rig(tmp_path)
     r.enable()
@@ -269,8 +299,8 @@ def test_first_buy_uplift_once_per_market_even_after_sell_and_restart(tmp_path):
     r.advance()
     r.signal("dust", notional=1)
     r.worker.step()
-    assert r.broker.prepared[0][1] == 40_000  # $100 strategy principal, $80 usable.
-    assert r.broker.caps == [10 * SCALE]  # Despite $1,200 actual wallet cash.
+    assert r.broker.prepared[0][1] == 480_000  # $1,200 cash, $960 deployable.
+    assert r.broker.caps == [120 * SCALE]
     assert r.worker.status()["exposure"]["open_buy_reserved"] == 5 * SCALE
     r.fill(shares=10, notional=4.9, fee=0.1)
     r.advance()
@@ -335,7 +365,7 @@ def test_first_buy_uplift_preserves_other_wait_allocations(tmp_path):
     assert r.worker.status()["exposure"]["open_buy_reserved"] == 5 * SCALE
 
 
-def test_realized_losses_are_not_topped_up_from_excess_wallet_cash(tmp_path):
+def test_realized_loss_already_reflected_in_verified_wallet_cash(tmp_path):
     r = Rig(tmp_path)
     r.cash = r.free = 2000
     r.enable()
@@ -347,12 +377,12 @@ def test_realized_losses_are_not_topped_up_from_excess_wallet_cash(tmp_path):
     r.advance()
     r.worker.step()
     assert r.worker.status()["realized_pnl"] == -10 * SCALE
+    r.cash = r.free = 1990
     r.advance()
     r.signal("next", token="other", cond="other", notional=100)
     r.worker.step()
-    # $90 strategy capital, $72 deployable, $9 maximum market exposure.
-    assert r.broker.prepared[-1][1] == 3_600_000
-    assert r.broker.caps[-1] == 9 * SCALE
+    assert r.broker.prepared[-1][1] == 79_600_000
+    assert r.broker.caps[-1] == 199 * SCALE
 
 
 def test_regular_order_resize_after_wallet_change_during_preparation(tmp_path):

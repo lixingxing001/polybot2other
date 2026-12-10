@@ -48,10 +48,10 @@ def test_sources_size_and_sell_independently_on_the_same_wallet(tmp_path, monkey
     fill(a, 8, 4)
     rig.cash = rig.free = 96
     rig.advance()
-    assert b._funds()[0]["budget_basis"] == 100 * SCALE
+    assert b._funds()[0]["budget_basis"] == a._funds()[0]["budget_basis"] == 96 * SCALE
     b.step()
-    assert b.broker.prepared[-1][1] == 2 * SCALE and b.broker.submits
-    fill(b, 4, 2)
+    assert b.broker.prepared[-1][1] == 1_920_000 and b.broker.submits
+    fill(b, 4, 1.92)
     manager.wallet_sync.checked = ("wallet", time.time(), {
         "up": HoldingCheck(12 * SCALE, {WALLET: 8 * SCALE, OTHER: 4 * SCALE}, "")})
     view = manager.view(manager.member(OTHER), quotes=False)

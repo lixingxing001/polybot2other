@@ -7,20 +7,13 @@ import sqlite3
 import threading
 import time
 from contextlib import suppress
-from decimal import Decimal
 from http.client import HTTPException
 
 from .copy_ledger import FOLLOW_SECS, PORTFOLIO_TTL, proportional_buy
-from .copy_live_ledger import PENDING, CopyLiveLedger, live_capital_limits
+from .copy_live import live_units, wallet_budget
+from .copy_live_ledger import PENDING, CopyLiveLedger
 from .copy_market import SCALE, STRATEGY, WALLET, CopyFeed
 from .managed_live_recovery import response_acceptance_evidence
-
-
-def _units(value):
-    amount = Decimal(str(value)) * SCALE
-    if not amount.is_finite() or amount < 0 or amount != amount.to_integral_value():
-        raise ValueError("金额精度无效")
-    return int(amount)
 
 
 def _source_equity(data, now, wallet=WALLET):
@@ -188,7 +181,7 @@ class CopyLiveWorker:
                     or context["token"] != pos["token"]
                     or context["condition"] != pos["cond"]
                     or context["amount_micro"] != quote["qty"]
-                    or _units(context["limit"]) < quote["limit_price"]
+                    or live_units(context["limit"]) < quote["limit_price"]
                     or context["net"] < quote["net"]
                     or context["net"] != context["gross"] - context["fee"]
                 ):
@@ -309,20 +302,10 @@ class CopyLiveWorker:
         block = self.runner._access_block(require_wallet=True, require_btc_feed=False)
         if block:
             raise ValueError(block)
-        with self.runner._lock:
-            wallet = dict(self.runner.wallet)
-            at = self.runner.open_orders_at
-        if wallet.get("stale") or not 0 <= self.clock() - wallet.get("checked_at", 0) <= 25:
-            raise ValueError("等待真实钱包余额刷新")
-        free = _units(self.runner.available_cash())
-        with self.runner._lock:
-            if (
-                self.runner.wallet.get("checked_at") != wallet["checked_at"]
-                or self.runner.open_orders_at != at
-            ):
-                raise ValueError("钱包余额或挂单已更新，重新核对")
-        peer_cash = self.accounts.peer_cash_used(self.source_wallet) if self.accounts else 0
-        return live_capital_limits(_units(wallet["balance"]) + peer_cash, self.ledger.realized_pnl()), free
+        funds = wallet_budget(self.runner, self.clock())
+        if funds["reason"]:
+            raise ValueError(funds["reason"])
+        return funds["limits"], funds["wallet_free"]
 
     def step(self):
         with self._step_lock:
@@ -544,7 +527,7 @@ class CopyLiveWorker:
             ident = f["trade_id"]
             if not ident or ident in receipts:
                 raise ValueError("重复或缺失成交编号")
-            n, cost, charge = _units(f["shares"]), _units(f["notional"]), _units(f["fee"])
+            n, cost, charge = live_units(f["shares"]), live_units(f["notional"]), live_units(f["fee"])
             if not n or not cost:
                 raise ValueError("待核对链上成交量")
             qty += n

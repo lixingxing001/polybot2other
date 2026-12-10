@@ -333,6 +333,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _tsamam_paper_sell(self, confirm=False, *, settings=False, add=False):
         from .copy_market import WALLET, address
+        from .copy_paper_settings import PaperSettingsChange
 
         provided = self.headers.get("X-Paper-Control", "")
         expected = self.server.tsamam_paper_control_token
@@ -353,9 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"leader": wallet, "leader_name": name})
             wallet = address(payload.get("leader", WALLET))
             if settings:
-                if (set(payload) - {"leader"} != {"enabled", "revision"} or type(payload["enabled"]) is not bool
-                        or type(payload["revision"]) is not int or payload["revision"] < 0):
-                    raise ValueError
+                change = PaperSettingsChange.parse(payload)
                 path = "/api/settings"
             else:
                 value = payload.get(field)
@@ -386,8 +385,13 @@ class Handler(BaseHTTPRequestHandler):
             if (response.status != 200 or result.get("mode") != "PAPER_ONLY"
                     or result.get("leader", WALLET) != wallet):
                 raise ValueError
+            if settings and change.principal is not None and (
+                result.get("leader") != change.leader or result.get("principal") != change.principal
+                or type(result.get("paper_revision")) is not int
+            ):
+                raise ValueError
         except (OSError, HTTPException, ValueError):
-            message = "模拟开关待核实，请刷新查看" if settings else (
+            message = "模拟设置待核实，请刷新查看" if settings else (
                 "模拟卖出结果暂未核实，请查看模拟成交记录" if confirm else "模拟报价暂不可用")
             return self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, message)
         finally:

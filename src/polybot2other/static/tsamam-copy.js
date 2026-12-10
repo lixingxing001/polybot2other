@@ -36,6 +36,7 @@
   const primaryLeader = "0x1e461ad274aba0ad9f20730572386acc331624e3";
   let selectedLeader = primaryLeader, accountNames = new Map([[primaryLeader, "Tsamam"]]);
   let paperWrite = false, addingAccount = false, sellLeader = null;
+  let principalEditRevision = null;
   let sellScope, sellToken = null, sellQuote = null, quoteRead = null, quoteTimer;
   const submittingSell = new Set();
   const uncertainSales = new Map();
@@ -475,8 +476,8 @@
   byId("sell-dialog").addEventListener("cancel", ev => { ev.preventDefault(); closeSell(); });
 
   function liveBudgetRules(d) {
-    const ceiling = Number.isSafeInteger(d.capital_ceiling) ? d.capital_ceiling : 100 * scale;
-    return "每个账户独立计算，跟单本金上限 " + precise(ceiling) + "，本账户累计净亏损会调低上限。按该本金预留 20%，单一市场最多 10%，相关方向合计最多 25%。所有实际订单共用钱包可用余额。";
+    const basis = Number.isSafeInteger(d.budget_basis) ? "（当前 " + precise(d.budget_basis) + "）" : "";
+    return "每个账户独立计算，跟单本金随真实钱包现金更新" + basis + "。预留 20%，单一市场最多 10%，相关方向合计最多 25%。本账户的持仓成本、挂买及待买预留继续占用额度，所有实际订单共用钱包可用余额。";
   }
   const firstBuyRule = "同一市场首次实盘买入时，若比例金额低于交易所最低要求，将在剩余额度内尝试当前盘口的最小可成交单。该市场已有实盘买入成交后，后续买入按比例跟随。";
   const sellRule = "对方减仓时，按其卖出比例卖出本策略的持仓。关闭后停止跟买和跟卖，保留已有持仓。";
@@ -500,6 +501,12 @@
     byId("live-plan").textContent = liveBudgetRules(d) + firstBuyRule + sellRule;
     const details = [];
     if (Number.isSafeInteger(d.budget_basis)) details.push("当前跟单本金 " + precise(d.budget_basis) + "。");
+    const exposure = d.execution?.exposure;
+    if (exposure) {
+      details.push("本账户持仓成本 " + precise(exposure.open_cost) +
+        (d.execution.positions_pending ? "（含待核对成本）" : "") + "，挂买 " +
+        precise(exposure.open_buy_reserved) + "，待买预留 " + precise(exposure.waiting_buy_reserved) + "。");
+    }
     if (d.reason) details.push(d.reason);
     if (d.leader_equity > 0) {
       const buy = d.latest_buy;
@@ -651,6 +658,13 @@
     }
   });
 
+  function principalMicro(value) {
+    const match = /^(\d*)(?:\.(\d{1,6}))?$/.exec(value);
+    if (!match || (!match[1] && !match[2])) return null;
+    const micro = Number(match[1] + (match[2] || "").padEnd(6, "0"));
+    return Number.isSafeInteger(micro) && micro > 0 ? micro : null;
+  }
+
   function accountControls() {
     const picker = byId("account-select"), paper = byId("paper-toggle");
     const busy = liveWrite || paperWrite || addingAccount || submittingSell.size > 0;
@@ -676,7 +690,7 @@
     const enabled = paperSnapshot?.paper_enabled;
     const fresh = paperReadAt > 0 && Date.now() - paperReadAt <= 20000;
     paper.disabled = busy || typeof enabled !== "boolean" || !paperSnapshot?.paper_control_token || (!fresh && !enabled);
-    paper.textContent = paperWrite ? "正在更新模拟开关" : enabled === true ? "关闭模拟跟单" :
+    paper.textContent = paperWrite === "enabled" ? "正在更新模拟开关" : enabled === true ? "关闭模拟跟单" :
       enabled === false && fresh ? "开启模拟跟单" : "等待读取模拟开关";
     if (fresh && typeof enabled === "boolean") {
       paper.setAttribute("role", "switch");
@@ -685,6 +699,21 @@
     } else {
       for (const attr of ["role", "aria-label", "aria-checked"]) paper.removeAttribute(attr);
     }
+    const input = byId("principal-input"), save = byId("principal-save");
+    const initial = paperSnapshot?.rules?.initial, revision = paperSnapshot?.paper_revision;
+    if (fresh && principalEditRevision !== null && principalEditRevision !== revision && !paperWrite) {
+      principalEditRevision = null;
+      byId("paper-feedback").textContent = "模拟设置已在其他页面更新，请按最新本金重新填写。";
+    }
+    if (principalEditRevision === null) {
+      const digits = Number.isSafeInteger(initial) ? String(initial).padStart(7, "0") : "";
+      input.value = digits ? (digits.slice(0,-6) + "." + digits.slice(-6)).replace(/\.?0+$/, "") : "";
+    }
+    input.disabled = busy || !fresh || !paperSnapshot?.paper_control_token || !Number.isSafeInteger(initial) ||
+      !Number.isSafeInteger(revision);
+    const target = principalMicro(input.value);
+    save.disabled = input.disabled || target === null || target === initial;
+    save.textContent = paperWrite === "principal" ? "正在保存本金" : "保存本金";
   }
 
   function selectAccount(wallet) {
@@ -693,6 +722,7 @@
     stopLiveRead();
     stopPaperRead();
     selectedLeader = wallet;
+    principalEditRevision = null;
     liveSnapshot = paperSnapshot = null;
     liveReadAt = paperReadAt = lastGood = 0;
     unconfirmedChange = null;
@@ -754,10 +784,24 @@
   byId("paper-toggle").addEventListener("click", async () => {
     accountControls();
     if (!visible || byId("paper-toggle").disabled) return;
-    const enabled = !paperSnapshot.paper_enabled;
+    await savePaperSetting("enabled", !paperSnapshot.paper_enabled);
+  });
+
+  byId("principal-input").addEventListener("input", () => {
+    if (principalEditRevision === null) principalEditRevision = paperSnapshot?.paper_revision ?? null;
+    accountControls();
+  });
+  byId("principal-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    accountControls();
+    if (!visible || byId("principal-save").disabled) return;
+    await savePaperSetting("principal", principalMicro(byId("principal-input").value));
+  });
+
+  async function savePaperSetting(field, value) {
     const feedback = byId("paper-feedback");
     stopPaperRead();
-    paperWrite = true;
+    paperWrite = field;
     accountControls();
     feedback.textContent = "";
     const ctrl = new AbortController();
@@ -765,16 +809,22 @@
     try {
       const response = await fetch("/api/tsamam-copy/paper/settings", {method:"POST", cache:"no-store", signal:ctrl.signal,
         headers:{"Content-Type":"application/json","X-Paper-Control":paperSnapshot.paper_control_token},
-        body:JSON.stringify({leader:selectedLeader, enabled, revision:paperSnapshot.paper_revision})});
+        body:JSON.stringify({leader:selectedLeader, [field]:value, revision:paperSnapshot.paper_revision})});
       const data = await response.json();
-      if (!response.ok) throw Error(data.error || "模拟开关尚未更新");
-      if (data.mode !== "PAPER_ONLY" || data.leader !== selectedLeader || data.paper_enabled !== enabled)
-        throw Error("模拟开关待核实");
-      feedback.textContent = selectedName() + (enabled ? " 已开启模拟跟单。" : " 已关闭模拟跟单。");
-      paperSnapshot.paper_enabled = enabled;
+      if (!response.ok) throw Error(data.error || "模拟设置尚未更新");
+      if (data.mode !== "PAPER_ONLY" || data.leader !== selectedLeader || !Number.isSafeInteger(data.paper_revision) ||
+          (field === "enabled" ? data.paper_enabled : data.principal) !== value) throw Error("模拟设置待核实");
+      if (field === "enabled") {
+        feedback.textContent = selectedName() + (value ? " 已开启模拟跟单。" : " 已关闭模拟跟单。");
+        paperSnapshot.paper_enabled = value;
+      } else {
+        feedback.textContent = selectedName() + " 的模拟本金已调整为 " + precise(value) + "。";
+        principalEditRevision = null;
+        paperSnapshot.rules.initial = value;
+      }
       paperSnapshot.paper_revision = data.paper_revision;
     } catch (err) {
-      feedback.textContent = err.name === "AbortError" ? "模拟开关待核实，正在重新读取。" : err.message;
+      feedback.textContent = err.name === "AbortError" ? "模拟设置待核实，正在重新读取。" : err.message;
     } finally {
       clearTimeout(timeout);
       paperWrite = false;
@@ -782,7 +832,7 @@
       accountControls();
       if (visible) refresh();
     }
-  });
+  }
 
   function stopPaperRead() {
     clearTimeout(timer);

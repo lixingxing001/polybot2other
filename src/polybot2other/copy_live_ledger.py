@@ -51,12 +51,16 @@ CREATE TABLE IF NOT EXISTS external_wallet_sales (
  title TEXT NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(wallet,tx,token));
 """
 
-LIVE_CAPITAL_CEILING = 100 * SCALE
+def live_capital_limits(wallet_cash):
+    """每个跟单账户按同一笔已核实的钱包现金独立计算比例，单位为百万分之一美元。"""
+    return {**capital_limits(wallet_cash), "budget_basis": wallet_cash}
 
 
-def live_capital_limits(wallet_cash, realized_pnl=0):
-    budget_basis = min(wallet_cash, LIVE_CAPITAL_CEILING, max(0, LIVE_CAPITAL_CEILING + realized_pnl))
-    return {**capital_limits(budget_basis), "budget_basis": budget_basis}
+def live_buy_capacity(limits, wallet_free, exposure):
+    # 已提交挂单已占用钱包可用现金，也计入本账户敞口。两个上限取小值，避免重复扣款。
+    strategy_free = limits["deploy"] - exposure.get("open_cost", 0) - exposure.get("open_buy_reserved", 0)
+    cash_free = wallet_free - limits["reserve"]
+    return max(0, min(strategy_free, cash_free) - exposure.get("waiting_buy_reserved", 0))
 
 
 class CopyLiveLedger:
@@ -86,19 +90,9 @@ class CopyLiveLedger:
                 "count(CASE WHEN state='FILLED' THEN 1 END) FROM orders"
             ).fetchone()
             totals = db.execute(
-                "SELECT coalesce(sum(pnl),0),coalesce(sum(claim),0),coalesce(sum(basis),0) FROM positions"
+                "SELECT coalesce(sum(pnl),0),coalesce(sum(claim),0) FROM positions"
             ).fetchone()
-            markets, groups = {}, {}
-            reserved = 0
-            for r in db.execute(f"""SELECT p.cond,p.grp,p.basis AS held,coalesce(o.pending,0) AS pending
-                        FROM positions p LEFT JOIN (SELECT token_id,sum(amount) AS pending FROM orders
-                            WHERE action='BUY' AND state IN {PENDING} GROUP BY token_id) o ON o.token_id=p.token
-                        WHERE p.basis>0 OR o.pending>0"""):
-                exposure = r["held"] + r["pending"]
-                if exposure:
-                    markets[r["cond"]] = markets.get(r["cond"], 0) + exposure
-                    groups[r["grp"]] = groups.get(r["grp"], 0) + exposure
-                reserved += r["pending"]
+            exposure = self.buy_exposure(db)
             positions = [
                 dict(r)
                 for r in db.execute("SELECT token,cond,title,outcome,qty,basis FROM positions WHERE qty>0")
@@ -114,15 +108,10 @@ class CopyLiveLedger:
                 "filled_count": counts[2],
                 "realized_pnl": totals[0],
                 "settled_claim_value": totals[1],
-                "open_basis": totals[2],
+                "open_basis": exposure["open_cost"],
                 "positions": positions,
                 "last_manual_sell": self.manual_sell_order(db),
-                "exposure": {
-                    "open_cost": totals[2],
-                    "open_buy_reserved": reserved,
-                    "markets": markets,
-                    "groups": groups,
-                },
+                "exposure": exposure,
             }
 
     @staticmethod
@@ -156,13 +145,6 @@ class CopyLiveLedger:
     def realized_pnl(self):
         with self.connection() as db:
             return db.execute("SELECT coalesce(sum(pnl),0) FROM positions").fetchone()[0]
-
-    def capital_in_use(self):
-        # Attribute open cost and net losses to this follower when estimating another
-        # follower's sizing base. Only actual available wallet cash can fund an order.
-        with self.connection() as db:
-            return db.execute("""SELECT coalesce(sum(basis),0) - min(0,coalesce(sum(pnl),0))
-                                 FROM positions""").fetchone()[0]
 
     def has_pending_order(self):
         with self.connection() as db:
@@ -263,28 +245,32 @@ class CopyLiveLedger:
         )
 
     @staticmethod
+    def buy_exposure(db, exclude_wait_token=None):
+        """页面和下单共用本账户敞口。释放同一合约的累计买单时排除该笔已预留金额。"""
+        markets, groups = {}, {}
+        basis = submitted = waiting = 0
+        for cond, grp, cost, pending, allocation in db.execute(f"""
+            SELECT cond,grp,basis,0,0 FROM positions WHERE basis>0
+            UNION ALL SELECT p.cond,p.grp,0,o.amount,0 FROM orders o JOIN positions p ON p.token=o.token_id
+                WHERE o.action='BUY' AND o.state IN {PENDING}
+            UNION ALL SELECT cond,grp,0,0,allocation FROM signals WHERE side='BUY' AND state='WAIT'
+                AND allocation>0 AND (? IS NULL OR token!=?)""", (exclude_wait_token, exclude_wait_token)):
+            used = cost + pending + allocation
+            markets[cond] = markets.get(cond, 0) + used
+            groups[grp] = groups.get(grp, 0) + used
+            basis += cost
+            submitted += pending
+            waiting += allocation
+        return {"open_cost": basis, "open_buy_reserved": submitted, "waiting_buy_reserved": waiting,
+                "markets": markets, "groups": groups}
+
+    @staticmethod
     def cap_buys(db, rows, limits, available, *, exclude_wait_token=None):
-        by_market, by_group = {}, {}
-        basis = 0
-        for r in db.execute("SELECT cond,grp,basis FROM positions WHERE basis>0"):
-            by_market[r["cond"]] = by_market.get(r["cond"], 0) + r["basis"]
-            by_group[r["grp"]] = by_group.get(r["grp"], 0) + r["basis"]
-            basis += r["basis"]
-        waiting = 0
-        for r in db.execute(
-            """SELECT cond,grp,allocation FROM signals WHERE state='WAIT' AND side='BUY'
-                AND (? IS NULL OR token!=?)""",
-            (exclude_wait_token, exclude_wait_token),
-        ):
-            by_market[r["cond"]] = by_market.get(r["cond"], 0) + r["allocation"]
-            by_group[r["grp"]] = by_group.get(r["grp"], 0) + r["allocation"]
-            waiting += r["allocation"]
-        cap_groups(rows, "cond", by_market, limits["market_cap"])
-        cap_groups(rows, "grp", by_group, limits["group_cap"])
+        exposure = CopyLiveLedger.buy_exposure(db, exclude_wait_token)
+        cap_groups(rows, "cond", exposure["markets"], limits["market_cap"])
+        cap_groups(rows, "grp", exposure["groups"], limits["group_cap"])
         weights = [r["allocation"] for r in rows]
-        budget = max(
-            0, min(sum(weights), limits["deploy"] - basis - waiting, available - limits["reserve"] - waiting)
-        )
+        budget = min(sum(weights), live_buy_capacity(limits, available, exposure))
         for r, n in zip(rows, distribute(budget, weights)):
             r["allocation"] = n
 

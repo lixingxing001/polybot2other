@@ -11,6 +11,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .copy_market import SCALE, STRATEGY, WALLET, fee_for
+from .copy_paper_settings import validate_principal
 from .tail_market import cost
 
 LEGACY_PRINCIPAL = 100 * SCALE
@@ -24,6 +25,8 @@ MANUAL_SELL_QUOTE_MS = 20_000
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS wallet (id INTEGER PRIMARY KEY CHECK(id=1), cash INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS paper_principal_changes (
+ revision INTEGER PRIMARY KEY, previous INTEGER NOT NULL, principal INTEGER NOT NULL, changed_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS assets (
  token TEXT PRIMARY KEY, cond TEXT, title TEXT, slug TEXT, outcome TEXT, grp TEXT,
  leader INTEGER DEFAULT 0, leader_at INTEGER DEFAULT 0, shares INTEGER DEFAULT 0,
@@ -130,7 +133,8 @@ class CopyLedger:
                 if self.db.execute("SELECT 1 FROM wallet WHERE id=1").fetchone() is None:
                     self.db.execute("INSERT INTO wallet(id,cash) VALUES(1,?)", (PRINCIPAL,))
                     self.put("principal", PRINCIPAL)
-                elif wallet == WALLET:
+                elif wallet == WALLET and not self.db.execute("SELECT 1 FROM paper_principal_changes LIMIT 1").fetchone():
+                    # 仅历史默认本金需要补足；用户已调低的本金在重启后继续生效。
                     old_principal = self.get("principal", LEGACY_PRINCIPAL)
                     if old_principal < PRINCIPAL:
                         self.db.execute(
@@ -138,7 +142,11 @@ class CopyLedger:
                             (PRINCIPAL - old_principal,),
                         )
                         self.put("principal", PRINCIPAL)
-        self.limits = capital_limits(self.get("principal", LEGACY_PRINCIPAL))
+
+    @property
+    def limits(self):
+        # 采集和撮合持有各自的长期连接，每次事务读取当前本金。
+        return capital_limits(self.get("principal", LEGACY_PRINCIPAL))
 
     @contextmanager
     def transaction(self):
@@ -173,8 +181,44 @@ class CopyLedger:
                 self.put("paper_enabled_at", now)
                 self.db.execute("""UPDATE signals SET state='DONE',remaining=0,reason='模拟跟单开关已更新'
                                    WHERE state IN ('WAIT','NEW')""")
-        return {"mode": "PAPER_ONLY", "wallet": self.get("source_wallet", WALLET),
-                "paper_enabled": enabled, "paper_revision": self.get("paper_revision", 0)}
+            return {"mode": "PAPER_ONLY", "wallet": self.get("source_wallet", WALLET),
+                    "paper_enabled": enabled, "paper_revision": self.get("paper_revision", 0)}
+
+    def set_principal(self, principal, revision, now):
+        """按新旧本金的差额增减模拟现金，调整金额不计入交易盈亏。"""
+        validate_principal(principal)
+        if type(revision) is not int or revision < 0:
+            raise ValueError("模拟设置版本无效")
+        with self.transaction():
+            current = self.get("paper_revision", 0)
+            previous = self.get("principal", LEGACY_PRINCIPAL)
+            if current != revision:
+                # 回执丢失后，完全相同的上一次调资请求返回已入账的结果。
+                replay = current == revision + 1 and previous == principal and self.db.execute(
+                    "SELECT 1 FROM paper_principal_changes WHERE revision=? AND principal=?", (current, principal)
+                ).fetchone()
+                if not replay:
+                    raise ValueError("模拟设置已经更新，请刷新确认")
+            elif previous != principal:
+                cash = self.db.execute("SELECT cash FROM wallet WHERE id=1").fetchone()[0] + principal - previous
+                if cash < 0:
+                    raise ValueError("可提取的模拟现金不足，请提高本金或先释放持仓")
+                if principal < previous:
+                    waiting = [dict(r) for r in self.db.execute("""
+                        SELECT a.cond,a.grp,s.remaining AS allocation FROM signals s JOIN assets a USING(token)
+                        WHERE s.side='BUY' AND s.state IN ('WAIT','NEW') AND s.remaining>0 ORDER BY s.key""")]
+                    if waiting:
+                        reserved = sum(r["allocation"] for r in waiting)
+                        fitted = self._fit_buys(waiting, capital_limits(principal), cash, include_waiting=False)
+                        if sum(fitted) != reserved:
+                            raise ValueError("待买金额已占用额度，请提高本金或等这些信号处理完再下调")
+                current += 1
+                self.db.execute("UPDATE wallet SET cash=? WHERE id=1", (cash,))
+                self.put("principal", principal)
+                self.put("paper_revision", current)
+                self.db.execute("INSERT INTO paper_principal_changes VALUES(?,?,?,?)", (current, previous, principal, now))
+            return {"mode": "PAPER_ONLY", "wallet": self.get("source_wallet", WALLET),
+                    "principal": principal, "paper_revision": current}
 
     def portfolio(self, view):
         with self.transaction():
@@ -324,21 +368,8 @@ class CopyLedger:
         ]
         if not rows:
             return
-        by_market, by_group = defaultdict(int), defaultdict(int)
-        for r in db.execute("""SELECT cond,grp,basis+COALESCE((SELECT SUM(remaining) FROM signals s
-            WHERE s.token=a.token AND state='WAIT' AND side='BUY'),0) AS used FROM assets a"""):
-            by_market[r["cond"]] += r["used"]
-            by_group[r["grp"]] += r["used"]
-        cap_groups(rows, "cond", by_market, self.limits["market_cap"])
-        cap_groups(rows, "grp", by_group, self.limits["group_cap"])
-        capital = sum(by_market.values())
-        basis = db.execute("SELECT COALESCE(SUM(basis),0) FROM assets").fetchone()[0]
         cash = db.execute("SELECT cash FROM wallet").fetchone()[0]
-        capacity = max(0, min(
-            self.limits["deploy"] - capital, cash - self.limits["reserve"] - (capital - basis)
-        ))
-        weights = [r["allocation"] for r in rows]
-        for r, n in zip(rows, distribute(min(capacity, sum(weights)), weights)):
+        for r, n in zip(rows, self._fit_buys(rows, self.limits, cash, include_waiting=True)):
             db.execute(
                 "UPDATE signals SET state=?,reason=?,planned=?,remaining=? WHERE key=?",
                 (
@@ -349,6 +380,26 @@ class CopyLedger:
                     r["key"],
                 ),
             )
+
+    def _fit_buys(self, rows, limits, cash, *, include_waiting):
+        # 分配新信号要扣除既有待买，下调本金时把这些待买本身作为待验证的一批。
+        markets, groups = defaultdict(int), defaultdict(int)
+        for cond, grp, basis in self.db.execute("SELECT cond,grp,basis FROM assets WHERE basis>0"):
+            markets[cond] += basis
+            groups[grp] += basis
+        reserved = 0
+        if include_waiting:
+            for cond, grp, remaining in self.db.execute("""
+                SELECT a.cond,a.grp,s.remaining FROM signals s JOIN assets a USING(token)
+                WHERE s.state='WAIT' AND s.side='BUY' AND s.remaining>0"""):
+                markets[cond] += remaining
+                groups[grp] += remaining
+                reserved += remaining
+        cap_groups(rows, "cond", markets, limits["market_cap"])
+        cap_groups(rows, "grp", groups, limits["group_cap"])
+        capacity = max(0, min(limits["deploy"] - sum(markets.values()), cash - limits["reserve"] - reserved))
+        weights = [r["allocation"] for r in rows]
+        return distribute(min(capacity, sum(weights)), weights)
 
     def expire(self, now):
         # Sub-minimum signals can be combined with a subsequent fresh source fill for up to a day.

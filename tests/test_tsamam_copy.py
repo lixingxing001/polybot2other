@@ -1,5 +1,6 @@
 import sqlite3
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 import pytest
@@ -145,6 +146,59 @@ def test_legacy_account_funded_once_with_positions_and_pending_orders(tmp_path):
         assert signal(worker, "waiting")["planned"] == units(1)
     finally:
         worker.db.close()
+
+
+def test_principal_adjusts_only_cash_and_survives_restart_with_existing_workers(ledger):
+    observe(ledger, [event("hold"), event("loss", token="2"), event("wait", token="3")])
+    for token in ("1", "2"):
+        ledger.book(token, book(), ZERO_FEE)
+    ledger.settle("2", 0, (START + 3) * 1000)
+    before = ledger.snapshot(ledger.path, START + 3)
+    assert before["account"]["realized"] < 0 and before["account"]["reserved"] > 0
+    settings = CopyLedger(ledger.path)
+    with closing(settings.db):
+        for new, version in [(1500, 0), (500, 1)]:
+            receipt = settings.set_principal(units(new), version, START + 4)
+            assert settings.set_principal(units(new), version, START + 5) == receipt
+            assert receipt["paper_revision"] == version + 1
+            with closing(CopyLedger(ledger.path, init=True).db):
+                after = ledger.snapshot(ledger.path, START + 5)
+            assert ledger.limits["initial"] == after["rules"]["initial"] == units(new)
+            assert after["account"]["cash"] - before["account"]["cash"] == (new - 1000) * SCALE
+            assert after["account"]["equity"] - before["account"]["equity"] == (new - 1000) * SCALE
+            for key in ("realized", "basis", "reserved"):
+                assert after["account"][key] == before["account"][key]
+            for key in ("holdings", "fills", "history", "recent", "counts", "paper_enabled", "paper_enabled_at"):
+                assert after[key] == before[key]
+        with pytest.raises(ValueError, match="已经更新"):
+            settings.set_principal(units(2000), 0, START + 6)
+        with pytest.raises(ValueError, match="模拟现金不足"):
+            settings.set_principal(1, 2, START + 6)
+        with pytest.raises(ValueError, match="待买金额"):
+            settings.set_principal(units(5), 2, START + 6)
+        assert settings.snapshot(ledger.path, START + 5) == after
+    # 另一条启动在调资之前的采集连接也立即按新比例分配。
+    observe(ledger, [event("new", token="4", cash=1000, at=7)], 7)
+    assert signal(ledger, "new")["planned"] == units(5)
+    assert ledger.db.execute("SELECT count(*) FROM paper_principal_changes").fetchone()[0] == 2
+
+
+def test_concurrent_principal_edits_credit_once(ledger):
+    def edit(amount):
+        writer = CopyLedger(ledger.path)
+        with closing(writer.db):
+            try:
+                return writer.set_principal(units(amount), 0, START + 1)["principal"]
+            except ValueError:
+                return None
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        responses = list(pool.map(edit, [1250, 1500, 1250]))
+    accepted = {p for p in responses if p is not None}
+    assert len(accepted) == 1
+    final = ledger.snapshot(ledger.path, START + 2)
+    assert final["rules"]["initial"] == final["account"]["cash"] == accepted.pop()
+    assert final["account"]["realized"] == 0 and final["paper_revision"] == 1
+    assert ledger.db.execute("SELECT count(*) FROM paper_principal_changes").fetchone()[0] == 1
 
 
 def test_late_or_unpriced_events_do_not_execute(ledger):

@@ -166,9 +166,6 @@ class CopyAccounts:
             orders.update(ids)
         return round(total, 6), orders
 
-    def peer_cash_used(self, wallet):
-        return sum(m.worker.ledger.capital_in_use() for m in self.all() if m.wallet != wallet)
-
     def peer_pending(self, wallet):
         return any(m.worker.ledger.has_pending_order() for m in self.all() if m.wallet != wallet)
 
@@ -197,7 +194,7 @@ class CopyAccounts:
         execution["block_reason"] = self.runner._access_block(require_wallet=True, require_btc_feed=False)
         leader = read_leader("/api/status", wallet=selected.wallet)
         view = snapshot(self.runner, leader, time.time(), execution=execution, source_wallet=selected.wallet,
-                        source_name=selected.name, peer_cash_used=self.peer_cash_used(selected.wallet))
+                        source_name=selected.name)
         history.sort(key=lambda r: (r["at"], r["id"], r["leader"]), reverse=True)
         return {**view, "mode": "LIVE_COPY", "leader": selected.wallet, "leader_name": selected.name,
                 "accounts": accounts, "all_positions": positions, "all_history": history[:50],

@@ -10,6 +10,7 @@ import pytest
 from polybot2other import copy_market, tail_market
 from polybot2other.copy_ledger import CopyLedger
 from polybot2other.copy_paper import PaperAccounts, StatusHandler
+from polybot2other.copy_market import SCALE, WALLET
 
 
 BASE = "/api/manual-sell/"
@@ -69,6 +70,29 @@ def api(tmp_path, monkeypatch):
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_principal_settings_are_scoped_and_never_toggle_paper_or_live(api):
+    request, public, _ = api
+    headers = {**HEADERS, "X-Paper-Action": "follow-account"}
+    peer = "0x" + "42" * 20
+    assert request("POST", "/api/accounts", {"leader": peer, "name": "Other"}, headers)[0] == 200
+    change = {"leader": peer, "principal": 250_125_001, "revision": 0}
+    path = "/api/settings"
+    for invalid in (True, -1, 0, 0.5, "1", 1 << 53):
+        assert request("POST", path, {**change, "principal": invalid}, headers)[0] == 400
+    for invalid in ({"principal": SCALE, "revision": 0}, {**change, "enabled": True}, {**change, "revision": True}):
+        assert request("POST", path, invalid, headers)[0] == 400
+    assert request("POST", path, change, HEADERS)[0] == 403
+    result = request("POST", path, change, headers)
+    assert result[0] == 200 and result[1]["leader"] == peer and result[1]["paper_revision"] == 1
+    assert request("POST", path, change, headers) == result
+    assert request("POST", path, {**change, "principal": SCALE}, headers)[0] == 409
+    other = request("GET", "/api/status?leader=" + peer)[1]
+    primary = request("GET", "/api/status?leader=" + WALLET)[1]
+    assert not other["paper_enabled"] and other["account"]["cash"] == other["rules"]["initial"] == change["principal"]
+    assert primary["paper_enabled"] and primary["rules"]["initial"] == 1000*SCALE and primary["paper_revision"] == 0
+    assert not public["calls"]
 
 
 def test_manual_sell_paper_http_preview_confirmation_and_retry(api):

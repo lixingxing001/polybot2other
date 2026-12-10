@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .copy_ledger import FOLLOW_SECS, CopyLedger
 from .copy_market import STRATEGY, WALLET, CopyFeed, address, now_ms
+from .copy_paper_settings import PaperSettingsChange
 
 FEED_ERRORS = (
     OSError,
@@ -355,9 +356,7 @@ class StatusHandler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"mode": "PAPER_ONLY", "leader": wallet})
             _, path = self.server.accounts.member(wallet)
             if self.path == "/api/settings":
-                if (set(body) - {"leader"} != {"enabled", "revision"} or type(body["enabled"]) is not bool or
-                        type(body["revision"]) is not int or body["revision"] < 0):
-                    raise ValueError
+                settings = PaperSettingsChange.parse(body)
             else:
                 if set(body) - {"leader"} != {field} or not isinstance(body[field], str):
                     raise ValueError
@@ -374,7 +373,10 @@ class StatusHandler(BaseHTTPRequestHandler):
             if self.path == "/api/settings":
                 ledger = CopyLedger(path)
                 with closing(ledger.db):
-                    result = ledger.set_enabled(body["enabled"], body["revision"], time.time())
+                    if settings.principal is not None:
+                        result = ledger.set_principal(settings.principal, settings.revision, time.time())
+                    else:
+                        result = ledger.set_enabled(settings.enabled, settings.revision, time.time())
             else:
                 result = manual_sell(path, value, confirm=confirm)
         except ValueError as exc:

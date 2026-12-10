@@ -1,6 +1,6 @@
 """Tsamam wallet view and local source-feed reader."""
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from http.client import HTTPConnection, HTTPException
 import json
 import time
@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 import httpx
 
 from .copy_ledger import FOLLOW_SECS, PORTFOLIO_TTL, proportional_buy
-from .copy_live_ledger import LIVE_CAPITAL_CEILING, live_capital_limits
+from .copy_live_ledger import live_buy_capacity, live_capital_limits
 from .copy_market import SCALE, STRATEGY, WALLET
 from .tail_market import parse_book
 
@@ -87,34 +87,61 @@ def mark_positions(exchange, positions):
                          floating_pnl=p["qty"] * bid // SCALE - p["basis"])
 
 
-def snapshot(runner, leader, now, *, execution=None, source_wallet=WALLET, source_name="Tsamam", peer_cash_used=0):
-    result = {"mode": "LIVE_PREVIEW", "orders_enabled": False, "wallet_ready": False, "capital_ceiling": LIVE_CAPITAL_CEILING,
-              "as_of": now, "latest_buy": None, "reason": ""}
-    # Read the same wallet and outstanding reservations used by the live coordinator.
+def live_units(value):
+    try:
+        amount = Decimal(str(value)) * SCALE
+    except InvalidOperation as exc:
+        raise ValueError("金额精度无效") from exc
+    if not amount.is_finite() or amount < 0 or amount != amount.to_integral_value():
+        raise ValueError("金额精度无效")
+    return int(amount)
+
+
+def wallet_budget(runner, now):
+    """试算和真实下单都读取同一钱包现金、挂单及本地预留快照。"""
+    result = {"wallet_ready": False, "reason": ""}
     with runner._lock:
         wallet = dict(runner.wallet)
         orders_at = runner.open_orders_at
-        geo = dict(runner.geo)
         if (not wallet.get("ready") or wallet.get("stale")
                 or not 0 <= now - wallet.get("checked_at", 0) <= 25):
             result["reason"] = "等待交易所确认真实钱包余额"
             return result
-        cash = int(Decimal(str(wallet["balance"])) * SCALE)
+        try:
+            cash = live_units(wallet.get("balance"))
+        except ValueError:
+            result["reason"] = "等待核实真实钱包现金金额"
+            return result
         result.update(wallet_ready=True, address=wallet.get("address_masked"), cash=cash,
                       checked_at=wallet["checked_at"], currency=wallet.get("currency"))
         if not 0 <= now - orders_at <= 25:
             result["reason"] = "等待核实钱包挂单占用"
             return result
-    free = int(Decimal(str(runner.available_cash())) * SCALE)
+    try:
+        free = min(cash, live_units(runner.available_cash()))
+    except ValueError:
+        result["reason"] = "等待核实钱包可用现金"
+        return result
     with runner._lock:
-        if runner.wallet.get("checked_at") != wallet["checked_at"] or runner.open_orders_at != orders_at:
+        if runner.wallet != wallet or runner.open_orders_at != orders_at:
             result["reason"] = "钱包余额或挂单刚刚更新，正在重新试算"
             return result
-    limits = live_capital_limits(cash + peer_cash_used, (execution or {}).get("realized_pnl", 0))
+    limits = live_capital_limits(cash)
+    result.update(limits=limits, budget_basis=limits["budget_basis"], wallet_free=free, reserved=cash-free)
+    return result
+
+
+def snapshot(runner, leader, now, *, execution=None, source_wallet=WALLET, source_name="Tsamam"):
+    result = {"mode": "LIVE_PREVIEW", "orders_enabled": False, "as_of": now, "latest_buy": None,
+              **wallet_budget(runner, now)}
+    if result["reason"]:
+        return result
+    limits = result["limits"]
     exposure = (execution or {}).get("exposure") or {}
-    capacity = max(0, min(limits["deploy"]-exposure.get("open_cost",0)-exposure.get("open_buy_reserved",0),
-                          free - limits["reserve"]))
-    result.update(limits=limits, budget_basis=limits["budget_basis"], reserved=max(0, cash-free), available=capacity,
+    capacity = live_buy_capacity(limits, result["wallet_free"], exposure)
+    with runner._lock:
+        geo = dict(runner.geo)
+    result.update(available=capacity,
                   geo_blocked=geo.get("blocked") if geo.get("ready") and
                   0 <= now-geo.get("checked_at", 0) <= 300 else None)
     source = (leader or {}).get("source") or {}

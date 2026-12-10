@@ -46,25 +46,34 @@ def test_copy_preview_scales_real_cash_and_never_orders():
     runner, leader, now = inputs()
     data = copy_live.snapshot(runner, leader, now)
     assert data["orders_enabled"] is False and data["mode"] == "LIVE_PREVIEW"
-    assert data["capital_ceiling"] == data["budget_basis"] == 100*SCALE
-    assert data["available"] == 80*SCALE and data["latest_buy"]["target"] == 250_000
+    assert "capital_ceiling" not in data and data["budget_basis"] == 500*SCALE
+    assert data["available"] == 400*SCALE and data["latest_buy"]["target"] == 1_250_000
     leader["recent"][0]["notional"] *= 1000
-    assert copy_live.snapshot(runner, leader, now)["latest_buy"]["target"] == 10*SCALE
-    runner.available_cash = lambda: 20.25
+    assert copy_live.snapshot(runner, leader, now)["latest_buy"]["target"] == 50*SCALE
+    runner.available_cash = lambda: 100.25
     assert copy_live.snapshot(runner, leader, now)["latest_buy"]["target"] == 250_000
+    runner.available_cash = lambda: 20.25
+    assert copy_live.snapshot(runner, leader, now)["available"] == 0
     runner.wallet["balance"] = .749725
     runner.available_cash = lambda: .749725
     assert copy_live.snapshot(runner, leader, now)["available"] == 599780
 
 
-def test_realized_loss_reduces_sizing_base_and_open_positions_use_remaining_caps():
+def test_verified_wallet_cash_is_the_base_and_own_exposure_limits_new_buys():
     runner, leader, now = inputs()
     leader["recent"][0].update(cond="condition", grp="event", notional=100_000*SCALE)
-    execution = {"realized_pnl": -20*SCALE, "exposure": {"open_cost": 7*SCALE, "open_buy_reserved": 0,
-                 "markets": {"condition": 7*SCALE}, "groups": {"event": 7*SCALE}}}
+    runner.wallet["balance"] = 200.869354
+    runner.available_cash = lambda: 200.869354
+    execution = {"realized_pnl": -20*SCALE, "exposure": {"open_cost": 2_503_020, "open_buy_reserved": 0,
+                 "markets": {"condition": 2_503_020}, "groups": {"event": 2_503_020}}}
     data = copy_live.snapshot(runner, leader, now, execution=execution)
-    assert data["budget_basis"] == 80*SCALE and data["limits"]["reserve"] == 16*SCALE
-    assert data["available"] == 57*SCALE and data["latest_buy"]["target"] == SCALE
+    assert data["budget_basis"] == data["cash"] == 200_869_354 and data["limits"]["reserve"] == 40_173_870
+    assert data["available"] == 158_192_464 and data["latest_buy"]["target"] == 17_583_915
+    execution["exposure"].update(open_buy_reserved=10*SCALE, waiting_buy_reserved=2*SCALE)
+    runner.available_cash = lambda: 190.869354
+    assert copy_live.snapshot(runner, leader, now, execution=execution)["available"] == 146_192_464
+    runner.available_cash = lambda: 50  # 钱包内其他策略或外部挂买会先占现金。
+    assert copy_live.snapshot(runner, leader, now, execution=execution)["available"] == 7_826_130
 
 
 @pytest.mark.parametrize("missing", ["wallet", "orders", "leader", "wrong_address", "zero", "paper_only"])
@@ -84,3 +93,11 @@ def test_copy_preview_has_no_paper_fallback(missing):
         runner.wallet["ready"] = False
     data = copy_live.snapshot(runner, leader, now)
     assert data["latest_buy"] is None and data["reason"] and "per_hundred" not in data
+
+
+@pytest.mark.parametrize("invalid", [None, -1, ".1234567", "NaN", "unavailable"])
+def test_invalid_wallet_cash_never_creates_a_budget(invalid):
+    runner, leader, now = inputs()
+    runner.wallet["balance"] = invalid
+    data = copy_live.snapshot(runner, leader, now)
+    assert data["reason"] and "available" not in data and "limits" not in data

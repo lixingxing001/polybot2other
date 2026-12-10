@@ -119,16 +119,16 @@ test("an uncertain enable only rereads status and never resubmits automatically"
   assert.equal(ui.writes().length, 1);
 });
 
-test("activation and wallet card explain the real-wallet cap, limits and first-buy minimum", async () => {
+test("activation and wallet card explain actual wallet sizing, exposure and first-buy minimum", async () => {
   const ui = setup();
   ui.reads()[0].resolve(reply({...state(false), cash: 749725, budget_basis: 749725,
-    capital_ceiling: 100_000_000, limits: {deploy: 599780}, leader_equity: 39_000_000_000,
+    limits: {deploy: 599780}, leader_equity: 39_000_000_000,
     latest_buy: {leader_notional: 93_386_160, target: 1416}}));
   await turn();
   const plan = ui.nodes.get("copy-live-plan").textContent;
   ui.answer(false); await ui.click();
   for (const text of [plan, ui.confirms[0]]) {
-    assert.match(text, /本金上限 \$100，本账户累计净亏损会调低上限/);
+    assert.match(text, /跟单本金随真实钱包现金更新/);
     assert.match(text, /每个账户独立计算.*共用钱包可用余额/);
     assert.match(text, /预留 20%，单一市场最多 10%，相关方向合计最多 25%/);
     assert.match(text, /首次实盘买入.*剩余额度内.*最小可成交单/);
@@ -142,12 +142,12 @@ test("activation and wallet card explain the real-wallet cap, limits and first-b
   assert.equal(ui.writes().length, 0);
 });
 
-test("a response without budget fields still shows the strategy cap and labels the $100 example", async () => {
+test("a response without budget fields never fabricates a cap and labels the source's $100 example", async () => {
   const ui = setup();
   ui.reads()[0].resolve(reply({...state(false), limits: {deploy: 599780}, leader_equity: 39_000_000_000,
     per_hundred: 1516}));
   await turn();
-  assert.match(ui.nodes.get("copy-live-plan").textContent, /本金上限 \$100/);
+  assert.doesNotMatch(ui.nodes.get("copy-live-plan").textContent, /本金上限|\$100/);
   assert.match(ui.nodes.get("copy-live-example").textContent, /买入 \$100 时，按当前比例试算 \$0\.001516/);
 });
 
@@ -292,6 +292,38 @@ const paperQuote = () => ({...quote(), mode:"PAPER_ONLY", quote_id:"paper-quote"
   title:paperPosition.title, outcome:paperPosition.outcome});
 const paperButton = ui => walk(ui.nodes.get("copy-holdings")).find(el => el.tag === "button");
 const textOf = el => walk(el).map(n => n.textContent).join(" ");
+
+test("paper principal preserves edits across polls and saves once to the selected paper account", async () => {
+  const ui = setup(), peer = {leader:"0x"+"23".repeat(20), leader_name:"Test", enabled:false};
+  const data = paperState([], {paper_revision:3, paper_enabled:true, rules:{initial:1_000_000_000}, accounts:[peer]});
+  ui.paperReads()[0].resolve(reply(data)); await turn();
+  const input = ui.nodes.get("copy-principal-input"), save = ui.nodes.get("copy-principal-save");
+  const submit = () => ui.nodes.get("copy-principal-form").handlers.submit({preventDefault(){}});
+  assert.equal(input.value, "1000");
+  assert.equal(save.disabled, true);
+  input.value = "1500.000001"; input.handlers.input();
+  ui.cycle(2500); ui.paperReads().at(-1).resolve(reply(data)); await turn();
+  assert.equal(input.value, "1500.000001");
+  const picker = ui.nodes.get("copy-account-select");
+  picker.value = peer.leader; picker.handlers.change();
+  assert.equal(input.disabled, true);
+  const scopedRead = () => ui.requests.filter(r => r.url.endsWith("copy?leader="+peer.leader)).at(-1);
+  scopedRead().resolve(reply({...data, wallet:peer.leader, paper_revision:0, rules:{initial:250_000_000}})); await turn();
+  assert.equal(input.value, "250");
+  input.value = "0.0000001"; input.handlers.input(); await submit();
+  assert.equal(ui.writes().length, 0);
+  input.value = "400.000001"; input.handlers.input();
+  const saving = submit(); await submit();
+  const post = ui.writes()[0];
+  assert.equal(post.url, "/api/tsamam-copy/paper/settings");
+  assert.equal(post.options.headers["X-Live-Control"], undefined);
+  assert.deepEqual(JSON.parse(post.options.body), {leader:peer.leader, principal:400_000_001, revision:0});
+  post.resolve(reply({mode:"PAPER_ONLY", leader:peer.leader, principal:400_000_001, paper_revision:1})); await saving;
+  scopedRead().resolve(reply({...data, wallet:peer.leader, paper_revision:1, rules:{initial:400_000_001}})); await turn();
+  assert.equal(input.value, "400.000001");
+  assert.equal(save.disabled, true);
+  assert.equal(ui.writes().length, 1);
+});
 
 async function startPaperQuote(ui) {
   ui.paperReads()[0].resolve(reply(paperState())); await turn();
