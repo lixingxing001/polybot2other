@@ -52,6 +52,7 @@ from .execution import (
 from .evidence import MarketEvidenceScout
 from .shared_market_inputs import MarketInputs
 from .experiments import (
+    CROSSING_PAPER_ID,
     FORECAST_PAPER_NAMES,
     ANTI_BOT_GUARD_MODE_NONE,
     MARKET_DATA_MODE_BASE,
@@ -7008,6 +7009,10 @@ class StrategyExperimentRunner:
                 store = OptimizedTradeStore(variant_settings.db_path, variant_settings.initial_balance)
                 variant_settings = replace(variant_settings, initial_balance=store.account()["initial_balance"])
                 bot = PlusMainBot(variant_settings, store)
+            elif variant.variant_id == CROSSING_PAPER_ID:
+                from .crossing_paper_bot import CrossingPaperBot, CrossingTradeStore
+                store = CrossingTradeStore(variant_settings.db_path, variant_settings.initial_balance)
+                bot = CrossingPaperBot(variant_settings, store)
             elif variant.variant_id in FORECAST_PAPER_NAMES:
                 from .optimized_main import ForecastPaperBot, OptimizedTradeStore
                 store = OptimizedTradeStore(variant_settings.db_path, variant_settings.initial_balance)
@@ -7056,10 +7061,12 @@ class StrategyExperimentRunner:
             if variant.strategy_family in {STRATEGY_FAMILY_PAIR, STRATEGY_FAMILY_LLM_SUPER_AGENT}
             else settings.max_open_trades
         )
-        if variant.variant_id in FORECAST_PAPER_NAMES:
+        if variant.variant_id in FORECAST_PAPER_NAMES or variant.variant_id == CROSSING_PAPER_ID:
+            # 候选共用行情，资金与滚动24小时已实现净亏损额度取各自独立配置。
+            max_daily_loss = 8.0 if variant.variant_id == CROSSING_PAPER_ID else 15.0
             return replace(
                 settings, db_path=db_path, initial_balance=100.0, stake_dollars=5.0,
-                max_open_trades=1, max_daily_loss=15.0, paper_entry_order_type=variant.order_type,
+                max_open_trades=1, max_daily_loss=max_daily_loss, paper_entry_order_type=variant.order_type,
                 strategy_experiments_enabled=False, strategy_experiments_variants="",
                 live_trading_runtime_enabled=False, managed_live_enabled=False,
                 market_scout_enabled=False, llm_super_agent_enabled=False,

@@ -222,7 +222,8 @@ class LiveSignals:
             features = {"round_id": market.round_id, "decision_at": time.time()}
         self.plus_journal.record({**features, "stage": state, "state": state, "reason": reason}, force=force)
 
-    def evaluate(self, strategy_id, config, market, reference, quotes, now, info, *, market_input=None):
+    def evaluate(self, strategy_id, config, market, reference, quotes, now, info, *, market_input=None,
+                 forecast_references=None):
         # A blocked call must never inherit the preceding strategy/round's features.
         self.last_features={}
         self.last_strategy_id = strategy_id
@@ -323,7 +324,8 @@ class LiveSignals:
                 detail=self.adaptive_model_error or "模型文件不可用"
                 return blocked(f"主账户自适应成长版：自适应模型未就绪（{detail}）")
             adjust_prediction = self.adaptive_model.adjust_prediction if adaptive else None
-            context=SimpleNamespace(settings=replace(settings,paper_taker_fee_rate=0),references=self.feed.references,
+            context=SimpleNamespace(settings=replace(settings,paper_taker_fee_rate=0),
+                                    references=self.feed.references if forecast_references is None else forecast_references,
                                     paper_trading_paused=False,
                                     store=self.views.get(strategy_id, self.views["MAIN_OPTIMIZED"]),
                                     strategy_label=("主账户自适应成长版" if adaptive else "主账户优化版"),

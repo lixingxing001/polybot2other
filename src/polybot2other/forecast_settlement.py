@@ -6,6 +6,9 @@ import time
 
 
 class ForecastSettlements:
+    # 由策略实现指定固定表，独立 SQLite 账本内持久记录已观察、尚待官方裁决的市场。
+    observation_table = "forecast_checkpoints"
+
     def __init__(self, store, shared_round=None):
         self.store = store
         self.shared_round = shared_round
@@ -34,10 +37,10 @@ class ForecastSettlements:
     def _poll(self, now, get_resolution):
         try:
             with self.store._lock:
-                due = self.store.conn.execute("""SELECT r.round_id, COALESCE(a.attempts, 0)
+                due = self.store.conn.execute(f"""SELECT r.round_id, COALESCE(a.attempts, 0)
                     FROM market_rounds r LEFT JOIN forecast_resolution_retries a USING(round_id)
                     WHERE r.outcome IS NULL AND r.ends_at<=? AND COALESCE(a.next_at,0)<=?
-                    AND (EXISTS (SELECT 1 FROM forecast_checkpoints c WHERE c.round_id=r.round_id)
+                    AND (EXISTS (SELECT 1 FROM {self.observation_table} c WHERE c.round_id=r.round_id)
                       OR EXISTS (SELECT 1 FROM trades t WHERE t.round_id=r.round_id))
                     ORDER BY r.ends_at LIMIT 8""", (now, now)).fetchall()
             requested = False

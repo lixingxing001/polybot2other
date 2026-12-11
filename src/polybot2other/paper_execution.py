@@ -17,7 +17,8 @@ import time
 
 from .managed_live_client import fee_amount, maximum_fee_ratio
 from .managed_live_book import market_book_key
-from .experiments import FORECAST_LIMIT_060_PAPER_ID, FORECAST_LIMIT_CONTROL_PAPER_ID, FORECAST_PAPER_NAMES
+from .experiments import (CROSSING_PAPER_ID, CROSSING_PAPER_NAME, FORECAST_LIMIT_060_PAPER_ID,
+                          FORECAST_LIMIT_CONTROL_PAPER_ID, FORECAST_PAPER_NAMES)
 from .models import MarketRound, Signal
 from .shared_market_inputs import quote_error
 
@@ -28,7 +29,7 @@ NAMES = {"MAIN": "主账户", "MAIN_TP_SL": "主账户止盈止损",
          "MAIN_OPTIMIZED": "主账户（优化版）", "MAIN_ADAPTIVE": "主账户自适应成长版",
          "MAIN_OPTIMIZED_FAST": "主账户（优化极速赚钱版）",
          "MAIN_OPTIMIZED_PLUS": "主账户（优化进阶版）",
-         "VALUE_CONFIRM_V1": "价值确认 V1", **FORECAST_PAPER_NAMES}
+         "VALUE_CONFIRM_V1": "价值确认 V1", CROSSING_PAPER_ID: CROSSING_PAPER_NAME, **FORECAST_PAPER_NAMES}
 
 
 @dataclass(frozen=True)
@@ -209,9 +210,12 @@ class PaperExecution:
             execution_mode="paper",
         )
 
+    def _evaluate(self, rule, frame, info):
+        return self.signals.evaluate(self.strategy_id, rule, frame.market, frame.reference,
+            frame.quotes, frame.observed_at, info, market_input=frame)
+
     def _entry_recheck(self, rule, fresh, info):
-        signal, limit = self.signals.evaluate(self.strategy_id, rule, fresh.market, fresh.reference,
-            fresh.quotes, fresh.observed_at, info, market_input=fresh)
+        signal, limit = self._evaluate(rule, fresh, info)
         return signal, limit, self.signals.settings.min_time_left_seconds
 
     def _create_schema(self):
@@ -363,8 +367,7 @@ class PaperExecution:
                     self.event("DATA_WAIT", "市场已切换，重新读取本期参数")
                     return frame
                 self.manage_exits()
-                signal, ceiling = self.signals.evaluate(self.strategy_id, rule, frame.market, frame.reference,
-                    frame.quotes, frame.observed_at, info, market_input=frame)
+                signal, ceiling = self._evaluate(rule, frame, info)
                 self._record_signal(signal)
                 if signal.side not in ("Up", "Down"):
                     if not self.pending(): self.event("SIGNAL_WAIT", signal.reason)
@@ -425,7 +428,7 @@ class PaperExecution:
             raise ValueError("提交前复查已不满足原策略入场条件")
         block = self._entry_block(market, signal.side, rule)
         if block: raise ValueError(block)
-        if self.strategy_id in FORECAST_PAPER_NAMES or self.strategy_id in {"MAIN_ADAPTIVE", "MAIN_OPTIMIZED_FAST", "MAIN_OPTIMIZED_PLUS"}:
+        if self.strategy_id in FORECAST_PAPER_NAMES or self.strategy_id in {"MAIN_ADAPTIVE", "MAIN_OPTIMIZED_FAST", "MAIN_OPTIMIZED_PLUS", CROSSING_PAPER_ID}:
             # Bind the exact final score and raw provenance, not the earlier candidate.
             signal = again
             self._record_signal(signal)
@@ -449,9 +452,15 @@ class PaperExecution:
         if self.strategy_id == "MAIN_OPTIMIZED_PLUS" and action == "BUY":
             payload["plus_decision"] = self.signals.plus_snapshot(
                 market=market, limit=terms["limit"], info=terms["info"])
+        if self.strategy_id == CROSSING_PAPER_ID and action == "BUY":
+            payload["crossing_decision"] = self.checked_crossing_decision(market, signal)
         with self.store._lock, self.store.conn:
             if now >= market.ends_at: raise ValueError("市场已结束，取消本次提交")
             if self.pending(): raise ValueError("已有模拟订单等待确认")
+            if self.strategy_id == CROSSING_PAPER_ID and action == "BUY":
+                # 在同一预留事务中复核，防止并行信号越过单仓或滚动亏损额度。
+                block = self._entry_block(market, signal.side, self.config_reader()["strategies"][self.strategy_id])
+                if block: raise ValueError(block)
             if (self.strategy_id in FORECAST_PAPER_NAMES and action == "BUY"
                     and self.store.conn.execute("SELECT 1 FROM trades WHERE round_id=? LIMIT 1", (market.round_id,)).fetchone()):
                 raise ValueError("本局已经买过一次，等待下一局")
@@ -739,8 +748,9 @@ class PaperExecutionService:
         for key, bot in bots.items():
             if key not in NAMES: continue
             def config_reader(strategy_id=key, strategy_bot=bot):
-                # The forecast experiment has no managed-live strategy or editable live rule.
-                config = {"revision": 1, "strategies": {}} if strategy_id in FORECAST_PAPER_NAMES else manager.store.config()
+                # 这些独立候选使用自己的模拟风险参数。
+                paper_only = strategy_id in FORECAST_PAPER_NAMES or strategy_id == CROSSING_PAPER_ID
+                config = {"revision": 1, "strategies": {}} if paper_only else manager.store.config()
                 if strategy_id in config.get("strategies", {}):
                     return config
                 # Keep isolated Paper settings available even when a strategy
@@ -757,13 +767,21 @@ class PaperExecutionService:
                 }
                 return {**config, "strategies": strategies}
             engine_type = PaperExecution
+            if key == CROSSING_PAPER_ID:
+                from .crossing_policy import CrossingPaperExecution
+                engine_type = CrossingPaperExecution
             if key in FORECAST_PAPER_NAMES:
                 from .forecast_execution import ForecastPaperExecution
                 engine_type = ForecastPaperExecution
             exchange = manager.exchange
             info_reader = exchange.market_info
             market_book_reader = None
-            if key in {"MAIN", "MAIN_OPTIMIZED", "MAIN_OPTIMIZED_FAST"} and hasattr(exchange, "paper_rest_book"):
+            if key == CROSSING_PAPER_ID and not all(callable(getattr(exchange, name, None))
+                    for name in ("paper_market_info", "paper_rest_book")):
+                # 缺少公开读取接口时留待行情恢复，不能回退到会加载钱包的接口。
+                bot.paper_execution = None
+                continue
+            if key in {"MAIN", "MAIN_OPTIMIZED", "MAIN_OPTIMIZED_FAST", CROSSING_PAPER_ID} and hasattr(exchange, "paper_rest_book"):
                 info_reader = exchange.paper_market_info
                 market_book_reader = exchange.paper_rest_book
             engine = engine_type(bot, key, owner.settings, frame_reader=manager.market_input_snapshot,

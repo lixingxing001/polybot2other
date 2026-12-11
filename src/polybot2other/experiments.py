@@ -39,6 +39,8 @@ PRICE_SOURCE_MODE_CHAINLINK_ONLY = "CHAINLINK_ONLY"
 PRICE_SOURCE_MODE_FALLBACK_ONLY = "FALLBACK_ONLY"
 ANTI_BOT_GUARD_MODE_NONE = "NONE"
 ANTI_BOT_GUARD_MODE_ENABLED = "ANTI_BOT_GUARD"
+CROSSING_PAPER_ID = "MAIN_OPTIMIZED_CROSSING"
+CROSSING_PAPER_NAME = "主账户（优化版）· 方向筛选候选"
 FORECAST_PAPER_ID = "FORECAST_PAPER"
 FORECAST_PAPER_NAME = "本局方向预测"
 FORECAST_EARLY_PAPER_ID = "FORECAST_EARLY_PAPER"
@@ -71,6 +73,8 @@ class StrategyVariant:
 
     @property
     def combo(self) -> str:
+        if self.variant_id == CROSSING_PAPER_ID:
+            return CROSSING_PAPER_NAME
         if self.variant_id in FORECAST_PAPER_NAMES:
             return FORECAST_PAPER_NAMES[self.variant_id]
         if self.variant_id == "MAIN_TP_SL":
@@ -157,6 +161,11 @@ STRATEGY_VARIANTS: tuple[StrategyVariant, ...] = (
 DEPRECATED_STRATEGY_VARIANT_IDS = frozenset({"MAIN_TP_SL", "VALUE_CONFIRM_V1"})
 
 # Enabled explicitly by the Paper deployment. A blank selector preserves existing accounts.
+CROSSING_PAPER_VARIANT = StrategyVariant(
+    CROSSING_PAPER_ID, STRATEGY_FAMILY_SINGLE, ORDER_TYPE_FAK,
+    "已实现", "待前向验证", "仅模拟 · 近30秒现价变化与买入方向一致，60秒均价仍在开盘线另一侧",
+    signal_filter_mode=CROSSING_PAPER_ID,
+)
 FORECAST_PAPER_VARIANT = StrategyVariant(
     FORECAST_PAPER_ID, STRATEGY_FAMILY_SINGLE, ORDER_TYPE_FAK,
     "已实现", "待前向验证", "仅 Paper · 按本局方向和成交成本买入，持续判断持有或提前卖出",
@@ -199,7 +208,7 @@ def selected_strategy_variants(raw_variant_ids: str | None) -> tuple[StrategyVar
     if not wanted:
         return tuple()
     available = (*STRATEGY_VARIANTS, FORECAST_PAPER_VARIANT, FORECAST_EARLY_PAPER_VARIANT,
-                 FORECAST_LIMIT_060_PAPER_VARIANT, FORECAST_LIMIT_CONTROL_PAPER_VARIANT)
+                 FORECAST_LIMIT_060_PAPER_VARIANT, FORECAST_LIMIT_CONTROL_PAPER_VARIANT, CROSSING_PAPER_VARIANT)
     by_id = {variant.variant_id: variant for variant in available}
     unknown = sorted(wanted.difference(by_id))
     if unknown:

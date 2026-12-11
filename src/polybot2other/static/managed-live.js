@@ -26,8 +26,9 @@
   };
   const key=()=>accountScope==="main"?"MAIN":parseAccountScope(accountScope).variantId||"MAIN";
   const firstStrongSelected=()=>key()===FIRST_STRONG_ID;
+  const crossingSelected=()=>key()==="MAIN_OPTIMIZED_CROSSING";
   const separatePaperWallet=id=>id===EXIT_SETTLE_ID||id===FIRST_STRONG_ID;
-  const paperOnly=data=>isForecastPaperStrategy(key())||(firstStrongSelected()&&!state(data).settings?.strategies?.[FIRST_STRONG_ID]);
+  const paperOnly=data=>crossingSelected()||isForecastPaperStrategy(key())||(firstStrongSelected()&&!state(data).settings?.strategies?.[FIRST_STRONG_ID]);
   const active=data=>!paperOnly(data)&&(dataView==="live"||(dataView==="auto"&&state(data).enabled===true&&state(data).settings?.strategies?.[key()]?.enabled===true));
   const variant=data=>(state(data).variants||[]).find(r=>r.variant_id===key())||null;
   const walletCurve=data=>{
@@ -216,7 +217,7 @@
   function render(data){
     latest=data;const root=state(data),panel=el("managed-wallet-panel");if(!panel)return;panel.hidden=!root.available;
     el("managed-view-control").hidden=!root.available||paperOnly(data);
-    el("managed-data-view").value=firstStrongSelected()&&paperOnly(data)?"paper":dataView;
+    el("managed-data-view").value=crossingSelected()||(firstStrongSelected()&&paperOnly(data))?"paper":dataView;
     const live=active(data),w=root.wallet||{};
     if(previousMode!==live){
       if(typeof metricAnimations!=="undefined"){metricAnimations.forEach(x=>{if(x.frame)cancelAnimationFrame(x.frame);});metricAnimations.clear();document.querySelectorAll("[data-metric-ready]").forEach(n=>{delete n.dataset.metricReady;delete n.dataset.metricValue;});}
@@ -237,7 +238,7 @@
     const chartTitle=el("equity-chart-title");
     if(firstStrong||settlement)chartTitle.textContent=live?"本策略实盘 · 累计已结算盈亏":"Paper · 已结算净值";
     else chartTitle.textContent=live?"真实钱包总资产曲线 · 近7天":"资金曲线";
-    el("market-panel-title").textContent=live?"实时市场 · 实盘行情":(settlement||firstStrong||isForecastPaperStrategy(key()))?`实时市场 · ${accountScopeMeta(data).label}`:"实时市场 · 原主账户";
+    el("market-panel-title").textContent=live?"实时市场 · 实盘行情":(settlement||firstStrong||crossingSelected()||isForecastPaperStrategy(key()))?`实时市场 · ${accountScopeMeta(data).label}`:"实时市场 · 原主账户";
     const curve=live?selectedCurve(data):[],range=el("managed-chart-range");range.hidden=!live&&!settlement&&!firstStrong;
     if(live&&!settlement&&!firstStrong){const format=t=>new Date(t*1000).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});
       range.textContent=curve.length?`实际记录：${format(curve[0].created_at)} — ${format(curve[curve.length-1].created_at)}${root.wallet_curve_meta?.first_recorded_at>Date.now()/1000-7*86400?" · 实盘记录尚不足7天":""}`:"近7天暂无真实钱包资产记录";}
