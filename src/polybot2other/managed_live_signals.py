@@ -33,7 +33,7 @@ SETTLEMENT_POLICY = next(policy for policy in POLICIES if policy.key == "exit_se
 
 class LiveMarketFeed(OptimizedMainBot):
     """Use the verified reference/book readers without placing any Paper orders."""
-    def __init__(self, settings, path, book_reader=None, *, market_book_reader=None):
+    def __init__(self, settings, path, book_reader=None, *, market_book_reader=None, market_books_reader=None):
         settings = replace(settings, db_path=Path(path)/"market.sqlite3", strategy_experiments_enabled=False,
                            live_trading_runtime_enabled=False, managed_live_enabled=False,
                            market_scout_enabled=False, llm_super_agent_enabled=False)
@@ -44,7 +44,7 @@ class LiveMarketFeed(OptimizedMainBot):
         self.polymarket._get_json=self._market_json
         self.reference_feed.socket_factory=BufferedWebSocket.connect
         self.books=ReliableLiveBooks(self._current_book_market,self._publish_book_quotes,self._book_quotes,book_reader,
-                                     market_book_reader=market_book_reader)
+                                     market_book_reader=market_book_reader,market_books_reader=market_books_reader)
         self.research_observer=None
 
     def _current_book_market(self):

@@ -7,6 +7,11 @@ import time
 from .buffered_ws import BufferedWebSocket
 from .clob_ws import CLOB_MARKET_WS_URL
 
+# 共享盘口需在模拟委托约一秒的传输期内收到新快照。两侧合并读取，每秒最多发起 2.5 次批量查询。
+BATCH_REFRESH_MS = 400
+# 仅当两侧仍有新鲜快照时，给持续积压的推送连接短暂降载。
+BACKLOG_RETRY_SECONDS = 30
+
 
 def market_book_key(market):
     """当市场细节被官方更正时，旧期或旧方向的盘口都不能继续使用。"""
@@ -91,14 +96,20 @@ class LiveDepthBook:
 
 
 class ReliableLiveBooks:
-    def __init__(self,current,publish,quotes,rest_reader,connector=BufferedWebSocket.connect,*,strict_received_time=False,market_book_reader=None):
+    def __init__(self,current,publish,quotes,rest_reader,connector=BufferedWebSocket.connect,*,strict_received_time=False,
+                 market_book_reader=None,market_books_reader=None):
         self.current=current;self.publish=publish;self.quotes=quotes;self.rest_reader=rest_reader;self.connector=connector
         self.market_book_reader=market_book_reader
+        self.market_books_reader=market_books_reader
+        self._next_batch=0.
+        self._batch_failures=0
+        self._single_fallback=False
         self.strict_received_time=strict_received_time
         self.lock=threading.Lock();self.ws=None;self.resync=threading.Event();self.retry={};self.failures={}
         self.observer=None
         self._listeners={};self._listener_lock=threading.Lock()
         self.stats={"ws_state":"waiting","reconnections":0,"late_messages":0,"rest_requests":0,"rest_successes":0,
+                    "batch_requests":0,"batch_successes":0,
                     "last_ws_lag_ms":None,"last_reason":None,"last_rest_error":None,"last_rest_error_detail":None}
 
     def update(self,**values):
@@ -129,9 +140,65 @@ class ReliableLiveBooks:
             try:self.ws.close()
             except Exception:pass
 
+    def _repair_pair(self, market, stop):
+        """返回 False 时沿用限频的单侧补读；429 退避期间两种查询都暂停。"""
+        now = time.time()
+        sides = (("Up", market.up_token), ("Down", market.down_token))
+        observed = self.quotes()
+        if all(fresh_book(observed.get(side, {}), token, now, BATCH_REFRESH_MS, BATCH_REFRESH_MS)
+               for side, token in sides):
+            return True
+        started = time.monotonic()
+        if started < self._next_batch:
+            return not self._single_fallback
+        self._next_batch = started + BATCH_REFRESH_MS / 1000
+        self.increment("rest_requests")
+        self.increment("batch_requests")
+        try:
+            books = self.market_books_reader(market)
+            finished = time.time()
+            if stop.is_set() or finished >= market.ends_at:
+                return True
+            ready = {}
+            for side, token in sides:
+                book = books.get(side, {})
+                if fresh_book(book, token, finished):
+                    self._observe("REST_BOOK", book, book["received_ms"])
+                    ready[side] = {**book, "source": "clob-rest-recovery", "outcome": side,
+                                   "updated_at_ms": book["source_ms"], "bid_size": book["bids"][0]["size"],
+                                   "ask_size": book["asks"][0]["size"]}
+            if not ready:
+                raise ValueError("批量盘口无可用深度")
+            self._batch_failures = 0
+            self._single_fallback = False
+            # publish 在同一把锁下复核期次、方向及旧快照覆盖，换局中的响应不得写入新局。
+            if self.publish(market, ready):
+                self.increment("rest_successes")
+                self.increment("batch_successes")
+                self.update(last_rest_error=None, last_rest_error_detail=None)
+            return True
+        except Exception as exc:
+            self._batch_failures = min(self._batch_failures + 1, 4)
+            delay = 2 ** self._batch_failures
+            response = getattr(exc, "response", None)
+            limited = getattr(response, "status_code", None) == 429
+            if limited:
+                retry_after = response.headers.get("Retry-After", "")
+                if retry_after.isdecimal():
+                    delay = max(delay, int(retry_after))
+            self._next_batch = time.monotonic() + delay
+            self._single_fallback = not limited
+            detail = "官方盘口查询限流，等待重试" if limited else "批量盘口未通过核验，使用单侧补读"
+            self.update(last_rest_error=type(exc).__name__, last_rest_error_detail=detail)
+            return limited
+
     def repair_once(self,stop):
         market=self.current();now=time.time()
-        if not market or market.ends_at<=now or not (self.market_book_reader or self.rest_reader):return
+        if stop.is_set() or not market or market.ends_at<=now:return
+        if self.market_books_reader is not None:
+            if self._repair_pair(market, stop):return
+            now=time.time()
+        if not (self.market_book_reader or self.rest_reader):return
         observed=self.quotes()
         for side,token in (("Up",market.up_token),("Down",market.down_token)):
             if stop.is_set():return
@@ -174,7 +241,20 @@ class ReliableLiveBooks:
         while not parent_stop.is_set() and not local_stop.is_set():
             try:self.repair_once(local_stop)
             except Exception as exc:self.update(last_rest_error=type(exc).__name__,last_rest_error_detail="盘口补齐暂时失败，正在自动重试")
-            local_stop.wait(.25)
+            local_stop.wait(.1 if self.market_books_reader is not None else .25)
+
+    def _backlog_cooldown(self, market, stop):
+        deadline = time.monotonic() + BACKLOG_RETRY_SECONDS
+        while not stop.is_set() and not self.resync.is_set() and time.monotonic() < deadline:
+            current = self.current()
+            if not current or market_book_key(current) != market_book_key(market) or current.ends_at <= time.time():
+                return
+            quotes = self.quotes()
+            if not all(quotes.get(side, {}).get("source") == "clob-rest-recovery"
+                       and fresh_book(quotes[side], token, time.time(), 1500, 1500)
+                       for side, token in (("Up", market.up_token), ("Down", market.down_token))):
+                return
+            stop.wait(.5)
 
     def run(self,stop):
         local_stop=threading.Event();repair=threading.Thread(target=self._repair_loop,args=(stop,local_stop),name="live-book-repair",daemon=True)
@@ -183,6 +263,7 @@ class ReliableLiveBooks:
             while not stop.is_set():
                 market=self.current()
                 if market is None or market.ends_at<=time.time():stop.wait(.25);continue
+                backlog=False
                 try:
                     self.resync.clear();self.update(ws_state="connecting")
                     self._observe('BOOK_HEALTH',{'state':'connecting'},time.time()*1000)
@@ -244,6 +325,7 @@ class ReliableLiveBooks:
                             pending=deferred;last_publish=time.monotonic()
                 except Exception as exc:
                     reason=str(exc) if isinstance(exc,ValueError) and str(exc).startswith(("BOOK_","INITIAL_BOOK_")) else type(exc).__name__
+                    backlog=reason=="BOOK_STREAM_BACKLOG"
                     self.update(ws_state="reconnecting",last_reason=reason);self.increment("reconnections")
                     self._observe('BOOK_HEALTH',{'state':'reconnecting','reason':reason},time.time()*1000)
                 finally:
@@ -251,7 +333,11 @@ class ReliableLiveBooks:
                         try:self.ws.close()
                         except Exception:pass
                     self.ws=None
-                if not stop.is_set():stop.wait(backoff);backoff=min(8,backoff*2)
+                if not stop.is_set():
+                    stop.wait(backoff)
+                    if backlog and self.market_books_reader is not None:
+                        self._backlog_cooldown(market, stop)
+                    backoff=min(8,backoff*2)
         finally:
             local_stop.set();repair.join(timeout=6);self.update(ws_state="stopped")
 

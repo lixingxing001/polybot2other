@@ -260,15 +260,19 @@ class ManagedExchange:
             raise ValueError("缺少模拟盘所需的官方吃单规则")
         return info
 
-    def paper_market_book(self, token_id, market, *, allow_empty_sides=False, strict_received_time=True):
-        """按期缓存公开规则，每次重新读取订单簿；空侧只供显式请求的观察流程。"""
-        if token_id not in (market.up_token, market.down_token):
-            raise ValueError("官方模拟盘口与市场不匹配")
+    def _cached_book_rules(self, market):
         key = market_book_key(market)
         cached = self._paper_book_rules
         if cached is None or cached[0] != key:
             cached = (key, self.paper_market_info(market))
             self._paper_book_rules = cached
+        return cached
+
+    def paper_market_book(self, token_id, market, *, allow_empty_sides=False, strict_received_time=True):
+        """按期缓存公开规则，每次重新读取订单簿；空侧只供显式请求的观察流程。"""
+        if token_id not in (market.up_token, market.down_token):
+            raise ValueError("官方模拟盘口与市场不匹配")
+        cached = self._cached_book_rules(market)
         try:
             return self.paper_rest_book(token_id, market, cached[1], allow_empty_sides=allow_empty_sides,
                                         strict_received_time=strict_received_time)
@@ -276,6 +280,35 @@ class ManagedExchange:
             if self._paper_book_rules is cached:
                 self._paper_book_rules = None
             raise
+
+    def paper_market_books(self, market):
+        """一次读取两侧公开深度。按资产标识配对，两侧保留各自来源时间和本次 HTTP 收齐时间。"""
+        cached = self._cached_book_rules(market)
+        sides = {market.up_token: "Up", market.down_token: "Down"}
+        response = self.http.post(self.settings.clob_url.rstrip("/") + "/books",
+                                  json=[{"token_id": token} for token in sides])
+        received_at = time.time()
+        response.raise_for_status()
+        rows = response.json()
+        if (not isinstance(rows, list) or len(rows) != 2 or not all(isinstance(r, dict) for r in rows)
+                or {str(r.get("asset_id")) for r in rows} != sides.keys()):
+            raise ValueError("官方批量盘口方向不完整或标识不匹配")
+        books = {}
+        for row in rows:
+            token = str(row["asset_id"])
+            try:
+                books[sides[token]] = self._parse_book(row, token, display_only=False, received_at=received_at,
+                                                      allow_empty_sides=True, paper_rules=cached[1])
+            except PaperBookRulesChanged:
+                if self._paper_book_rules is cached:
+                    self._paper_book_rules = None
+                raise
+            except ValueError:
+                # 单侧报价过期或档位无效时，另一侧仍可独立校验和更新。
+                continue
+        if not books:
+            raise ValueError("官方批量盘口两侧均无有效报价")
+        return books
 
     def paper_rest_book(self, token_id, market, info, *, allow_empty_sides=False, strict_received_time=True):
         if ((info.get("condition_id"), info.get("up_token"), info.get("down_token"))
@@ -304,7 +337,11 @@ class ManagedExchange:
         # existing timestamp policy.
         received_at = time.time() if strict_received_time else None
         response.raise_for_status()
-        raw = response.json()
+        return self._parse_book(response.json(), token_id, display_only=display_only, received_at=received_at,
+                                allow_empty_sides=allow_empty_sides, paper_rules=paper_rules)
+
+    @staticmethod
+    def _parse_book(raw, token_id, *, display_only, received_at, allow_empty_sides, paper_rules):
         if paper_rules is not None:
             book_version = raw.get("version")
             if book_version in (None, "", "v1", "ctf"):
@@ -336,7 +373,7 @@ class ManagedExchange:
             raise ValueError("官方盘口缺失或交叉")
         return {"token_id":str(token_id),"bids":bids,"asks":asks,"best_bid":bids[0]["price"] if bids else None,
                 "best_ask":asks[0]["price"] if asks else None,"source_ms":stamp,
-                "received_ms":(received_at if strict_received_time else now)*1000,
+                "received_ms":(received_at if received_at is not None else now)*1000,
                 "updated_at_ms":stamp,"min_order_size":number(raw.get("min_order_size",0)),
                 "tick_size":str(raw.get("tick_size","0.01")),"neg_risk":bool(raw.get("neg_risk",False))}
 

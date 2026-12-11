@@ -46,7 +46,8 @@ class ManagedLiveAccounts:
         self.exchange=exchange or ManagedExchange(settings)
         # 共享行情只读。实盘开仓和平仓仍各自使用 rest_book 重新校验可签单协议。
         self.feed=feed or LiveMarketFeed(settings,self.path,book_reader=self.exchange.rest_book,
-                                         market_book_reader=getattr(self.exchange,"paper_market_book",None))
+                                         market_book_reader=getattr(self.exchange,"paper_market_book",None),
+                                         market_books_reader=getattr(self.exchange,"paper_market_books",None))
         self._lock=threading.RLock();self._order_lock=threading.RLock();self._stop=threading.Event()
         self._reconcile_lock=threading.Lock();self._inflight_submissions=set()
         self._threads=[];self._market_paused=False
