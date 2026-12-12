@@ -13,7 +13,8 @@ from .live import LiveProcessLock
 from . import first_strong_rules as first_strong
 from .models import MarketRound
 from .managed_live_store import (ManagedLiveStore, STRATEGIES, STRATEGY_LABELS, ACTIVE_ORDER_STATES,
-                                 BUDGET_ERROR, EXIT_SETTLE_LIVE, TAIL_LIVE, IncompleteFillReceipt)
+                                 BUDGET_ERROR, EXIT_SETTLE_LIVE, TAIL_LIVE, IncompleteFillReceipt,
+                                 OPTIMIZED_LIVE, OPTIMIZED_MAX_ORDER)
 from .tail_live import TailLive
 from .managed_live_client import ManagedExchange, OrderConfirmationPending, OrderSubmissionUncertain, fee_amount, maximum_fee_ratio
 from .managed_live_signals import LiveMarketFeed, LiveSignals
@@ -59,6 +60,8 @@ class ManagedLiveAccounts:
         self.last_error=None;self._retry_after={};self._exit_retry_after={};self._fault=None
         self._last_tick_at=0.;self._tick_wait="等待实盘策略首次检查";self._execution_statuses={}
         self._reconcile_retry_after={}
+        self._capital_check_at = 0.
+        self._capital_check_cursor = 0
         self.tail = TailLive(self)
         self.copy_live = None
         self._wallet_wake=threading.Event();self._refresh_after=0.
@@ -79,6 +82,7 @@ class ManagedLiveAccounts:
         self.signals=LiveSignals(settings,self.store,self.feed,self.available_cash,self._external_prices,
                                  adaptive_model=self.adaptive_model,
                                  adaptive_model_error=self.adaptive_model_error)
+        self.signals.views[OPTIMIZED_LIVE].cash = lambda: min(self.available_cash(), self.store.optimized_capital()["available"])
         try:
             self.store.bind_wallet(self.exchange.identity)
         except Exception:
@@ -243,7 +247,25 @@ class ManagedLiveAccounts:
             try:self.refresh_valuations()
             except Exception:
                 pass  # Keep the dated last observation; display reads never affect trading.
+            if time.monotonic() >= self._capital_check_at:
+                self._capital_check_at = time.monotonic() + 30
+                try:self._check_optimized_redemption()
+                except Exception as exc:
+                    self._capital_read_error = type(exc).__name__
             self._stop.wait(2)
+
+    def _check_optimized_redemption(self):
+        claims = self.store.optimized_pending_redemptions()
+        self._capital_read_error = None
+        if not claims:return
+        from .optimized_live_redemptions import confirmed_redemption
+        position = claims[self._capital_check_cursor % len(claims)]
+        self._capital_check_cursor += 1
+        market = MarketRound(**self.store.market(position["round_id"]))
+        entry = self.store.order(position["entry_order"])
+        context = json.loads(entry.get("execution_context_json") or "{}")
+        payout = confirmed_redemption(position, market, context.get("protocol", "v1"))
+        if payout:self.store.credit_optimized_redemption(position,*payout)
 
     def refresh_valuations(self):
         """Refresh display estimates independently of execution and new-entry switches."""
@@ -342,6 +364,8 @@ class ManagedLiveAccounts:
             if block:
                 self._record_signal(key,{"side":"NO_TRADE","reason":block,"block_scope":"access"},"blocked");continue
             if time.time()<self._retry_after.get((key,market.round_id),0):continue
+            if key == OPTIMIZED_LIVE:
+                rule = {**rule, "stake_dollars": min(OPTIMIZED_MAX_ORDER, rule["stake_dollars"])}
             signal,limit=self.signals.evaluate(key,rule,market,reference,quotes,now,info,market_input=frame)
             if signal.side in ("Up","Down"):
                 try:
@@ -385,9 +409,11 @@ class ManagedLiveAccounts:
         if risk["slots"]>=rule["max_open_trades"]:return "持仓与待确认订单已达到本策略持仓数量上限"
         daily=self.store.daily_pnl(key)
         if rule["max_daily_loss"] and daily<=-rule["max_daily_loss"]:return "达到本策略每日亏损限额"
-        amount=rule["stake_dollars"]
+        amount=min(OPTIMIZED_MAX_ORDER, rule["stake_dollars"]) if key == OPTIMIZED_LIVE else rule["stake_dollars"]
         if rule["max_daily_loss"] and amount>rule["max_daily_loss"]+min(0,daily)-risk["loss_exposure"]+.000001:
             return "本策略剩余风控额度不足以覆盖本笔预算（含待确认风险）"
+        if key == OPTIMIZED_LIVE and amount > self.store.optimized_capital()["available"]:
+            return "主账户优化版独立实盘可用资金不足本笔含费预算"
         if amount>self.available_cash()+.000001:return "真实可用余额不足本笔含费预算"
         if self.wallet.get("allowance",0)<amount:return "真实资金授权额度不足"
         return None
@@ -420,9 +446,14 @@ class ManagedLiveAccounts:
             return "本局方向评分未达到首个强信号门槛"
         reason=self._entry_restriction(key,rule,market,signal.side)
         if reason:return reason
-        amount=rule["stake_dollars"]
+        amount=min(OPTIMIZED_MAX_ORDER, rule["stake_dollars"]) if key == OPTIMIZED_LIVE else rule["stake_dollars"]
         token=market.up_token if signal.side=="Up" else market.down_token
-        book=self.exchange.rest_book(token)
+        v2 = key == OPTIMIZED_LIVE and info.get("market_protocol") == "v2"
+        if v2:
+            from . import optimized_live
+            info, book = optimized_live.execution_book(self.exchange, market, token, info)
+        else:
+            book=self.exchange.rest_book(token)
         if key == first_strong.KEY and not self._fresh_quote(book, token, time.time()):
             return "本方向真实盘口过期或不匹配"
         if book.get("tick_size",info["tick_size"])!=info["tick_size"]:
@@ -434,14 +465,15 @@ class ManagedLiveAccounts:
             book_rules = {signal.side:book, other:self.exchange.rest_book(other_token)}
         tick=float(info["tick_size"])
         limit=math.floor(min(limit,1-tick)/tick+1e-9)*tick
-        if key in (EXIT_SETTLE_LIVE, first_strong.KEY):
+        if v2 or key in (EXIT_SETTLE_LIVE, first_strong.KEY):
             limit = round(limit,6)
         if limit<book["best_ask"]:raise ValueError("真实盘口已超过策略限价")
         ratio=maximum_fee_ratio(info["fee_rate"],info["fee_exponent"],tick,limit)
         budget=amount/(1+ratio)
         depth=sum(x["size"]*x["price"] for x in book["asks"] if x["price"]<=limit)
         if depth<budget or budget/limit<book["min_order_size"]:raise ValueError("真实盘口深度或最小成交份额不满足预算")
-        prepared=self.exchange.prepare(market,token,"BUY",amount,limit,info)
+        prepared=(optimized_live.prepare(self.exchange,market,token,"BUY",amount,limit,info,book) if v2
+                  else self.exchange.prepare(market,token,"BUY",amount,limit,info))
         with self._order_lock:
             current=self.store.config()
             if not current["enabled"] or not current["strategies"][key]["enabled"] or current["revision"]!=revision:
@@ -454,7 +486,7 @@ class ManagedLiveAccounts:
             current_input=self.market_input_snapshot(advance_basis=True)
             current_market,ref,current_quotes,stamp=current_input.market,current_input.reference,current_input.quotes,current_input.observed_at
             if current_market is None or current_market.round_id!=market.round_id:return "市场已切换，等待新一期信号"
-            if key in (EXIT_SETTLE_LIVE, first_strong.KEY):
+            if v2 or key in (EXIT_SETTLE_LIVE, first_strong.KEY):
                 if (market.condition_id, market.up_token, market.down_token) != (
                         current_market.condition_id, current_market.up_token, current_market.down_token):
                     return "本局市场或代币已变动，等待重新核对"
@@ -472,6 +504,10 @@ class ManagedLiveAccounts:
                 signal = replace(fresh, reason=f"首个强信号：初评 {signal.confidence:.6f}，"
                     f"提交前方向评分 {fresh.confidence:.6f}，{fresh.reason}")
             adaptive_args = {}
+            if v2:
+                if time.time() >= prepared.valid_until:
+                    return "签名对应的 BTC 盘口已过期，等待下一次检查"
+                adaptive_args["execution_context"] = info
             if key == "MAIN_ADAPTIVE":
                 signal = fresh
                 adaptive_args["adaptive_decision"] = self.signals.adaptive_snapshot(market=market, limit=limit, info=info)
@@ -491,6 +527,9 @@ class ManagedLiveAccounts:
         # while the POST is still in flight can precede the order's existence.
         with self._lock:self._inflight_submissions.add(order["id"])
         try:
+            if getattr(prepared, "valid_until", None) and time.time() >= prepared.valid_until:
+                self.store.set_order_state(order["id"], "CANCELED", "提交前 BTC 盘口已过期")
+                return
             self.store.set_order_state(order["id"],"SUBMITTING")
             try:
                 response=self.exchange.submit(prepared)
@@ -558,15 +597,27 @@ class ManagedLiveAccounts:
         if time.time()>=market.ends_at:raise ValueError("市场已到期，等待官方结算")
         if self.store.active_orders(strategy_id,market.round_id):return {"pending":True}
         info=self.exchange.market_info(market)
-        book=self.exchange.rest_book(position["token_id"])
+        v2 = strategy_id == OPTIMIZED_LIVE and info.get("market_protocol") == "v2"
+        if strategy_id == OPTIMIZED_LIVE:
+            entry = self.store.order(position["entry_order"])
+            original = json.loads(entry["execution_context_json"]) if entry and entry.get("execution_context_json") else None
+            if bool(original) != v2:
+                raise ValueError("现行市场协议与买入委托不一致，等待核对")
+        if v2:
+            from . import optimized_live
+            optimized_live.checked_context(original, market, position["token_id"], position["outcome"])
+            info, book = optimized_live.execution_book(self.exchange, market, position["token_id"], info)
+        else:
+            book=self.exchange.rest_book(position["token_id"])
         if position["remaining_shares"]+0.000001<book.get("min_order_size",0):
             raise ValueError("剩余份额低于本市场最小卖单要求，保留至官方结算")
         if book.get("tick_size",info["tick_size"])!=info["tick_size"]:
             info=self.exchange.market_info(market,force=True)
             if book["tick_size"]!=info["tick_size"]:raise ValueError("市场价格精度正在更新，等待同步")
-        token=self.exchange.token_balance(position["token_id"])
-        if min(token["balance"],token["allowance"])+.000001<position["remaining_shares"]:
-            raise ValueError("真实代币余额或授权不足，未卖出其他策略的份额")
+        if not v2:
+            token=self.exchange.token_balance(position["token_id"])
+            if min(token["balance"],token["allowance"])+.000001<position["remaining_shares"]:
+                raise ValueError("真实代币余额或授权不足，未卖出其他策略的份额")
         tick=float(info["tick_size"])
         floor=max(tick,math.floor((book["best_bid"]-.02)/tick+1e-9)*tick)
         estimate=sell_estimate(book,position["remaining_shares"],info,floor)
@@ -591,7 +642,13 @@ class ManagedLiveAccounts:
                 if floor>book["best_bid"]+.000001:raise ValueError("止盈限价暂无可成交买盘")
             elif roi>-rule["stop_loss_pct"]:
                 raise ValueError("最新真实盘口已恢复，未触发止损")
-        prepared=self.exchange.prepare(market,position["token_id"],"SELL",position["remaining_shares"],floor,info)
+        if v2:
+            floor = round(floor,6)
+            peer_shares = self._other_owned_shares(position)
+            prepared = optimized_live.prepare(self.exchange, market, position["token_id"], "SELL",
+                position["remaining_shares"], floor, info, book, peer_shares=peer_shares)
+        else:
+            prepared=self.exchange.prepare(market,position["token_id"],"SELL",position["remaining_shares"],floor,info)
         with self._order_lock:
             if self._stop.is_set() or (self._market_paused and reason!="手动卖出"):
                 raise ValueError("自动交易已暂停，卖出尚未提交")
@@ -599,11 +656,27 @@ class ManagedLiveAccounts:
             if block:raise ValueError(block)
             current=self.store.position(position["id"])
             if current["remaining_shares"]!=position["remaining_shares"]:raise ValueError("持仓刚刚变化，请刷新后重试")
+            if v2 and self._other_owned_shares(position) != peer_shares:
+                raise ValueError("钱包内其他账户的份额已变化，请重新报价")
             if time.time()>=market.ends_at:raise ValueError("市场已到期")
+            if v2 and time.time() >= prepared.valid_until:raise ValueError("提交前 BTC 卖盘已过期")
             order=self.store.prepare_order(prepared.external_id,strategy_id,market,position["token_id"],position["outcome"],
-                                           "SELL",floor,shares=position["remaining_shares"],position_id=position["id"],reason=reason)
+                                           "SELL",floor,shares=position["remaining_shares"],position_id=position["id"],reason=reason,
+                                           execution_context=info if v2 else None)
             self._submit(order,prepared)
             return self.store.order(order["id"])
+
+    def _other_owned_shares(self, position):
+        """签名前和提交前，都给同钱包内其它策略及跟单账户保留其账本上的份额。"""
+        from .tail_market import units
+        token = position["token_id"]
+        held = sum(units(p["remaining_shares"]) for p in self.store.positions(open_only=True)
+                   if p["token_id"] == token and p["id"] != position["id"])
+        if self.copy_live is not None:
+            for member in self.copy_live.all():
+                inventory = member.worker.ledger.wallet_inventory(self.exchange.identity)
+                held += sum(p["qty"] for p in inventory if p["token"] == token)
+        return held
 
     def _reconcile_loop(self):
         while not self._stop.is_set():
@@ -635,7 +708,11 @@ class ManagedLiveAccounts:
                 self._reconcile_retry_after[order["id"]]=time.time()+QUARANTINE_CHECK_SECONDS
             market=MarketRound(**self.store.market(order["round_id"]))
             try:
-                info=self.exchange.market_info(market)
+                if order.get("execution_context_json"):
+                    from .optimized_live import checked_context
+                    info = checked_context(json.loads(order["execution_context_json"]), market, order["token_id"], order["outcome"])
+                else:
+                    info=self.exchange.market_info(market)
                 query_order={**order,"state":"EXPIRED_UNFILLED"} if reviewing_activity_fault else order
                 state=self.exchange.reconcile(query_order,market,info)
                 checked=dict(state.get("evidence",{"order":"checked"}))
@@ -811,6 +888,10 @@ class ManagedLiveAccounts:
         for row in data["variants"]:
             row["last_signal"]=self.last_signal[row["variant_id"]]
             row["execution"]=self._execution_status(row,data["settings"],market,block,time.time())
+            if row["variant_id"] == OPTIMIZED_LIVE:
+                row["capital"]["wallet_available"] = wallet["available"]
+                row["capital"]["spendable"] = min(row["capital"]["available"], wallet["available"]) if wallet["available"] is not None else None
+                row["capital"]["redemption_check_error"] = getattr(self,"_capital_read_error",None)
         market_data={"market":asdict(market) if market else None,"observed_at":observed_at,"input_source":"managed-live-verified",
                      "snapshot_id":frame.snapshot_id,
                      "reference_ready":reference.get("ready",False),"reference_verified":reference.get("protocol_verified",False),

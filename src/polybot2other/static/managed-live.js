@@ -181,7 +181,9 @@
     const wallet=state(data).wallet||{};
     const cashDetail=s.reason==="真实可用余额不足本笔含费预算"&&wallet.available!=null
       ?`：可用 ${amount(wallet.available)}（余额 ${amount(wallet.balance)} − 预留 ${amount(wallet.reserved)}），本笔预算 ${amount(r?.settings?.stake_dollars)}`:"";
-    put("[data-execution-reason]",(s.reason||"等待服务更新")+cashDetail);
+    const capital=r?.capital;
+    const budget=capital?` · 独立本金 ${amount(capital.principal)}，可用于开仓 ${amount(capital.spendable)}，每笔含费最多 ${amount(capital.max_order)}${capital.pending_redemption>0?`，待兑付到账 ${amount(capital.pending_redemption)}`:""}`:"";
+    put("[data-execution-reason]",(s.reason||"等待服务更新")+cashDetail+budget);
     put("[data-execution-time]",`最近检查 ${s.checked_at?at(s.checked_at):"等待首次检查"}`);
     put("[data-execution-duration]",s.state==="blocked"?`已持续 ${duration}`:"");
     put("[data-execution-retry]",s.retry_at>Date.now()/1000?`约 ${Math.ceil(s.retry_at-Date.now()/1000)} 秒后重试`:"");

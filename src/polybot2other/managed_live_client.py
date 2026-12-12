@@ -216,6 +216,9 @@ class ManagedExchange:
             )
         raw = client.get_clob_market_info(market.condition_id)
         info = self._market_rules(market, raw)
+        # 这里只记录公开市场版本。实际签名域由已获授权的策略再次核对并随委托固化。
+        if raw.get("v") not in (None, "", "ctf", "v1"):
+            info["market_protocol"] = raw["v"]
         self._market_info[key] = info
         return info
 
@@ -378,6 +381,8 @@ class ManagedExchange:
                 "tick_size":str(raw.get("tick_size","0.01")),"neg_risk":bool(raw.get("neg_risk",False))}
 
     def prepare(self, market, token_id, action, amount, limit, info):
+        if info.get("market_protocol") or info.get("protocol") == "v2":
+            raise ValueError("该市场使用新的交易协议，当前策略签名路径不支持")
         if not self.settings.live_trading_runtime_enabled:
             raise ValueError("进程级实盘功能未启用")
         if self.legacy.readiness_errors():
@@ -400,6 +405,8 @@ class ManagedExchange:
 
     def prepare_passive_buy(self, market, shares, limit, expires, cash, info):
         from py_clob_client_v2.clob_types import OrderArgsV2
+        if info.get("market_protocol") or info.get("protocol") == "v2":
+            raise ValueError("该市场使用新的交易协议，当前挂单路径不支持")
         if not self.settings.live_trading_runtime_enabled or self.legacy.readiness_errors():
             raise ValueError("实盘签名未就绪")
         if not time.time() + 60 < expires <= market.ends_at:

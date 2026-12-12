@@ -27,6 +27,10 @@ STRATEGY_LABELS = {**STRATEGIES, **RETIRED_STRATEGIES, TAIL_LIVE: "TAIL-R1 日�
 ACTIVE_ORDER_STATES = ("PREPARED", "SUBMITTING", "PENDING", "UNKNOWN", "QUARANTINED")
 BUDGET_ERROR = "官方成交费用超出预算，需核对"
 BUDGET_TOLERANCE_MICROS = 10
+OPTIMIZED_LIVE = "MAIN_OPTIMIZED"
+# 从本次实盘预算生效时起独立核算。单位为美元，单笔包含吃单费。
+OPTIMIZED_PRINCIPAL = 100.0
+OPTIMIZED_MAX_ORDER = 5.0
 
 
 class IncompleteFillReceipt(RuntimeError):
@@ -91,6 +95,11 @@ class ManagedLiveStore:
             last_detail TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS loss_limit_resets(
             strategy_id TEXT PRIMARY KEY,reset_at REAL NOT NULL,position_pnl_json TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS optimized_capital(
+            id INTEGER PRIMARY KEY CHECK(id=1),started_at REAL NOT NULL,starting_pnl REAL NOT NULL);
+          CREATE TABLE IF NOT EXISTS optimized_redemptions(
+            position_id INTEGER PRIMARY KEY REFERENCES positions(id),tx TEXT NOT NULL,token_id TEXT NOT NULL,
+            cash_micros INTEGER NOT NULL CHECK(cash_micros>0),UNIQUE(tx,token_id));
           CREATE TABLE IF NOT EXISTS wallet_identity(id INTEGER PRIMARY KEY CHECK(id=1),identity TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS rounds(round_id TEXT PRIMARY KEY,json TEXT NOT NULL,ends_at REAL NOT NULL);
           CREATE TABLE IF NOT EXISTS positions(
@@ -133,10 +142,14 @@ class ManagedLiveStore:
                           "verification_json":"TEXT","submission_json":"TEXT","trade_observations_json":"TEXT",
                           "closure_checks":"INTEGER NOT NULL DEFAULT 0",
                           "closure_since":"REAL","closure_checked_at":"REAL","finalized_at":"REAL","finalization_json":"TEXT",
-                          "audit_recovery_json":"TEXT","adaptive_decision_json":"TEXT","fast_decision_json":"TEXT","plus_decision_json":"TEXT"}.items():
+                          "audit_recovery_json":"TEXT","adaptive_decision_json":"TEXT","fast_decision_json":"TEXT","plus_decision_json":"TEXT",
+                          "execution_context_json":"TEXT"}.items():
             if name not in columns:self.conn.execute(f"ALTER TABLE orders ADD COLUMN {name} {kind}")
         with self.conn:
             self.conn.execute("INSERT OR IGNORE INTO live_config VALUES(1,?)", (json.dumps(defaults()),))
+            self.conn.execute("""INSERT OR IGNORE INTO optimized_capital
+                SELECT 1,?,round(coalesce(sum(realized_pnl),0),6) FROM positions WHERE strategy_id=?""",
+                (time.time(),OPTIMIZED_LIVE))
         self._migrate_config()
 
     def _migrate_config(self):
@@ -255,9 +268,21 @@ class ManagedLiveStore:
 
     def prepare_order(self, external_id, strategy_id, market, token_id, outcome, action,
                       limit_price, cash=0, shares=0, position_id=None, reason="", now=None, adaptive_decision=None,
-                      fast_decision=None, plus_decision=None):
+                      fast_decision=None, plus_decision=None, execution_context=None):
         now = time.time() if now is None else now
         with self.lock, self.conn:
+            if strategy_id == OPTIMIZED_LIVE and action == "BUY":
+                # 先取得数据库写锁再查额度。部分成交、重试和第二个连接都只能使用剩余额度。
+                if not self.conn.in_transaction:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                if not 0 < finite(cash) <= OPTIMIZED_MAX_ORDER or cash > self.optimized_capital()["available"]:
+                    raise ValueError("主账户优化版独立实盘资金或单笔含费额度不足")
+            context_json = None
+            if execution_context is not None:
+                if strategy_id != OPTIMIZED_LIVE:
+                    raise ValueError("该策略未授权 BTC V2 实盘")
+                from .optimized_live import checked_context
+                context_json = json.dumps(checked_context(execution_context, market, token_id, outcome), allow_nan=False)
             if strategy_id not in STRATEGY_LABELS or action not in ("BUY", "SELL"):
                 raise ValueError("未知策略或订单方向")
             if action == "BUY" and strategy_id not in STRATEGIES:
@@ -319,10 +344,10 @@ class ManagedLiveStore:
                 plus_json = json.dumps(evidence, ensure_ascii=False, allow_nan=False)
             ident = uuid.uuid4().hex
             self.conn.execute("""INSERT INTO orders(id,external_id,strategy_id,round_id,token_id,outcome,action,
-                position_id,requested_cash,requested_shares,limit_price,state,created_at,updated_at,reason,adaptive_decision_json,fast_decision_json,plus_decision_json)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,'PREPARED',?,?,?,?,?,?)""",
+                position_id,requested_cash,requested_shares,limit_price,state,created_at,updated_at,reason,adaptive_decision_json,fast_decision_json,plus_decision_json,execution_context_json)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,'PREPARED',?,?,?,?,?,?,?)""",
                 (ident, external_id, strategy_id, market.round_id, token_id, outcome, action,
-                 position_id, cash, shares, limit_price, now, now, reason, adaptive_json,fast_json,plus_json))
+                 position_id, cash, shares, limit_price, now, now, reason, adaptive_json,fast_json,plus_json,context_json))
             return self.order(ident)
 
     def order(self, ident):
@@ -454,6 +479,40 @@ class ManagedLiveStore:
                     "loss_exposure":round(sum(p["remaining_cost"] for p in positions)+unconfirmed,6),
                     "quarantined_count":len(isolated),
                     "quarantined_cash":round(sum(o["requested_cash"] for o in isolated if o["action"]=="BUY"),6)}
+
+    def optimized_capital(self):
+        """独立可用额扣除持仓成本、未确认买单和待领取兑付。历史累计盈亏另行展示。"""
+        with self.lock:
+            baseline = self.conn.execute("SELECT started_at,starting_pnl FROM optimized_capital WHERE id=1").fetchone()
+            pnl, due = self.conn.execute("""SELECT round(coalesce(sum(p.realized_pnl),0),6),
+                round(coalesce(sum(CASE WHEN p.closed_at>=? AND r.position_id IS NULL THEN p.claim_due ELSE 0 END),0),6)
+                FROM positions p LEFT JOIN optimized_redemptions r ON r.position_id=p.id WHERE p.strategy_id=?""",
+                (baseline["started_at"], OPTIMIZED_LIVE)).fetchone()
+            exposure = self.risk_usage(OPTIMIZED_LIVE)["loss_exposure"]
+            settled = round(pnl - baseline["starting_pnl"], 6)
+            cash = min(OPTIMIZED_PRINCIPAL, OPTIMIZED_PRINCIPAL + settled - due) - exposure
+            return {"principal": OPTIMIZED_PRINCIPAL, "max_order": OPTIMIZED_MAX_ORDER,
+                    "started_at": baseline["started_at"], "realized_since_start": settled,
+                    "pending_redemption": due, "committed": exposure, "available": max(0., round(cash,6))}
+
+    def optimized_pending_redemptions(self):
+        with self.lock:
+            return [dict(r) for r in self.conn.execute("""SELECT p.* FROM positions p
+                JOIN optimized_capital b ON p.closed_at>=b.started_at
+                LEFT JOIN optimized_redemptions r ON r.position_id=p.id
+                WHERE p.strategy_id=? AND p.claim_due>0 AND r.position_id IS NULL ORDER BY p.closed_at,p.id""",
+                (OPTIMIZED_LIVE,))]
+
+    def credit_optimized_redemption(self, position, tx, micros):
+        # 唯一约束使同一笔到账在重启、重复回执时仍只计一次。累计持仓历史不变。
+        with self.lock, self.conn:
+            row = self.conn.execute("""SELECT p.token_id,p.claim_due FROM positions p JOIN optimized_capital b
+                ON p.closed_at>=b.started_at WHERE p.id=? AND p.strategy_id=?""",
+                (position["id"], OPTIMIZED_LIVE)).fetchone()
+            if not row or row["token_id"] != position["token_id"] or micros != round(row["claim_due"]*1_000_000):
+                raise ValueError("BTC 兑付与该策略应收金额不一致")
+            self.conn.execute("INSERT OR IGNORE INTO optimized_redemptions VALUES(?,?,?,?)",
+                              (position["id"],tx,row["token_id"],micros))
 
     def reconciliation_faults(self):
         with self.lock:
@@ -825,6 +884,8 @@ class ManagedLiveStore:
                     "open_trades":open_rows,"recent_trades":list(reversed(positions[-50:])),"orders":orders})
                 if key in (EXIT_SETTLE_LIVE, first_strong.KEY):
                     variants[-1]["settled_pnl_curve"] = _settlement_curve_points(settled_pnl_curve)
+                if key == OPTIMIZED_LIVE:
+                    variants[-1]["capital"] = self.optimized_capital()
             return {"enabled":config["enabled"],"settings":{k:v for k,v in config.items() if k!="retired_strategies"},"variants":variants,"wallet_curve":history['rows'],
                     "wallet_curve_meta":history['meta'],
                     "quarantined_orders":[o for o in self.active_orders() if o["state"]=="QUARANTINED"],
