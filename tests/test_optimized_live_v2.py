@@ -19,8 +19,8 @@ import test_managed_live as fixtures
 from polybot2other.copy_live_protocol import EXCHANGE_V3
 from polybot2other.managed_live_client import ManagedClobClient, ManagedExchange
 from polybot2other.managed_live_store import ManagedLiveStore, OPTIMIZED_LIVE
-from polybot2other.optimized_live_redemptions import verified_payout
-from polybot2other.copy_wallet_chain import CONTRACTS, PUSD, SINGLE, TRANSFER
+from polybot2other.optimized_live_redemptions import verified_payout, V2_ROUTES
+from polybot2other.copy_wallet_chain import CONTRACTS, PUSD, BATCH, SINGLE, TRANSFER
 
 
 class OptimizedLiveTests(TestCase):
@@ -173,6 +173,15 @@ class OptimizedLiveTests(TestCase):
         def verify(logs):
             return verified_payout(dict(base,status="0x1",logs=logs),owner,"123","v2",8_000_000,tx,block)
         self.assertTrue(verify([burn,cash]))
+        from eth_abi import encode
+        router, module = sorted(V2_ROUTES)[:2]
+        pull = dict(burn,topics=[SINGLE,router,wallet_topic,router])
+        routed = dict(burn,topics=[BATCH,router,router,module],logIndex="0x3",
+                      data="0x"+encode(["uint256[]","uint256[]"],[[123],[8_000_000]]).hex())
+        destroyed = dict(burn,topics=[SINGLE,module,module,"0x"+word(0)],logIndex="0x4")
+        self.assertTrue(verify([pull,routed,destroyed,cash]))
+        self.assertFalse(verify([pull,routed,cash]))
+        self.assertFalse(verify([pull,dict(routed,topics=[BATCH,router,router,wallet_topic]),destroyed,cash]))
         for logs in ([burn],[cash],[burn,cash,cash],[dict(burn,removed=True),cash],
                      [burn,dict(cash,data="0x"+word(7_999_999))]):
             self.assertFalse(verify(logs))

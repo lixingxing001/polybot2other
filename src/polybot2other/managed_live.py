@@ -45,7 +45,7 @@ class ManagedLiveAccounts:
         self.path=Path(settings.managed_live_dir)
         self.store=store or ManagedLiveStore(self.path/"accounts.sqlite3")
         self.exchange=exchange or ManagedExchange(settings)
-        # 共享行情只读。实盘开仓和平仓仍各自使用 rest_book 重新校验可签单协议。
+        # 共享行情只读。实盘签名前按对应策略的市场协议重新核验盘口。
         self.feed=feed or LiveMarketFeed(settings,self.path,book_reader=self.exchange.rest_book,
                                          market_book_reader=getattr(self.exchange,"paper_market_book",None),
                                          market_books_reader=getattr(self.exchange,"paper_market_books",None))

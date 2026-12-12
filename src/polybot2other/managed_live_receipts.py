@@ -153,7 +153,7 @@ def order_receipt_amounts(receipt, *, tx_hash, order_hash, owner, exchange, side
 def confirmed_receipt_fills(http, order, info, trades, *, chain_id, funder):
     if chain_id != POLYGON_CHAIN_ID:
         raise ValueError("当前仅支持 Polygon 主网成交对账")
-    # 旧订单及 BTC 策略未保存 protocol，签名域都属于 CTF。V2 无论是否负风险只认 ExchangeV3。
+    # 未保存协议的历史委托沿用 CTF。新 V2 委托按签名前固化的协议只认 ExchangeV3。
     protocol = info.get("protocol", "v1")
     _, exchange = exchange_domain(protocol, info["neg_risk"])
     groups = {}
