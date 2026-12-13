@@ -4863,46 +4863,34 @@ class TradeStore:
         max_points = max(2, min(5000, int(max_points)))
         end_at = time.time() if now is None else float(now)
         start_at = end_at - days * 24 * 60 * 60
-        count_row = self.conn.execute(
-            "SELECT COUNT(*) AS count FROM equity_curve WHERE created_at >= ? AND created_at <= ?",
-            (start_at, end_at),
-        ).fetchone()
-        count = int(count_row["count"] or 0)
-        if count <= max_points:
-            rows = self.conn.execute(
-                """
-                SELECT cash_balance, open_risk, realized_pnl, total_equity, created_at
-                FROM equity_curve
-                WHERE created_at >= ? AND created_at <= ?
-                ORDER BY created_at ASC
-                """,
-                (start_at, end_at),
-            ).fetchall()
-            return self._equity_rows([dict(row) for row in rows])
-
-        stride = max(1, -(-count // max(1, max_points - 1)))
+        # 在同一个读快照内统计条数、按时间索引筛选 ID，最后只读取入选点的金额。
+        # 全窗口 COUNT(*) OVER () 会暂存整段曲线，百万行账户会耗尽容器临时空间。
+        # 超限时步长为 ceil(总数 / (上限 - 1))，从首点开始等距抽样并始终保留末点。
         rows = self.conn.execute(
             """
-            SELECT cash_balance, open_risk, realized_pnl, total_equity, created_at
-            FROM (
-                SELECT
-                    cash_balance,
-                    open_risk,
-                    realized_pnl,
-                    total_equity,
-                    created_at,
-                    ROW_NUMBER() OVER (ORDER BY created_at ASC, id ASC) AS row_num,
-                    COUNT(*) OVER () AS total_count
-                FROM equity_curve
-                WHERE created_at >= ? AND created_at <= ?
+            WITH window_size AS (
+                SELECT COUNT(*) AS n FROM equity_curve
+                WHERE created_at BETWEEN :start_at AND :end_at
             )
-            WHERE row_num = 1
-               OR row_num = total_count
-               OR ((row_num - 1) % ?) = 0
-            ORDER BY created_at ASC
-            LIMIT ?
+            SELECT cash_balance, open_risk, realized_pnl, total_equity, created_at
+            FROM equity_curve
+            WHERE id IN (
+                SELECT id FROM (
+                    SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS row_num
+                    FROM equity_curve
+                    WHERE created_at BETWEEN :start_at AND :end_at
+                )
+                WHERE row_num = (SELECT n FROM window_size)
+                   OR (row_num - 1) % (
+                       SELECT CASE WHEN n <= :points THEN 1
+                                   ELSE (n + :points - 2) / (:points - 1) END
+                       FROM window_size
+                   ) = 0
+            )
+            ORDER BY created_at, id
+            LIMIT :points
             """,
-            (start_at, end_at, stride, max_points),
+            {"start_at": start_at, "end_at": end_at, "points": max_points},
         ).fetchall()
         return self._equity_rows([dict(row) for row in rows])
 
