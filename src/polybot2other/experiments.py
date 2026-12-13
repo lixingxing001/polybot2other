@@ -41,6 +41,13 @@ ANTI_BOT_GUARD_MODE_NONE = "NONE"
 ANTI_BOT_GUARD_MODE_ENABLED = "ANTI_BOT_GUARD"
 CROSSING_PAPER_ID = "MAIN_OPTIMIZED_CROSSING"
 CROSSING_PAPER_NAME = "主账户（优化版）· 方向筛选候选"
+CROSSING_CONTROL_ID = "MAIN_OPTIMIZED_CROSSING_20"
+CROSSING_PAPER_NAMES = {
+    CROSSING_PAPER_ID: CROSSING_PAPER_NAME,
+    CROSSING_CONTROL_ID: "主账户（优化版）· 方向筛选 $20 对照",
+}
+# 单位为美元。两组只改变滚动 24 小时可承受的净亏损，单次买入均含费最多 5 美元。
+CROSSING_LOSS_LIMITS = {CROSSING_PAPER_ID: 8.0, CROSSING_CONTROL_ID: 20.0}
 FORECAST_PAPER_ID = "FORECAST_PAPER"
 FORECAST_PAPER_NAME = "本局方向预测"
 FORECAST_EARLY_PAPER_ID = "FORECAST_EARLY_PAPER"
@@ -73,8 +80,8 @@ class StrategyVariant:
 
     @property
     def combo(self) -> str:
-        if self.variant_id == CROSSING_PAPER_ID:
-            return CROSSING_PAPER_NAME
+        if self.variant_id in CROSSING_PAPER_NAMES:
+            return CROSSING_PAPER_NAMES[self.variant_id]
         if self.variant_id in FORECAST_PAPER_NAMES:
             return FORECAST_PAPER_NAMES[self.variant_id]
         if self.variant_id == "MAIN_TP_SL":
@@ -166,6 +173,10 @@ CROSSING_PAPER_VARIANT = StrategyVariant(
     "已实现", "待前向验证", "仅模拟 · 近30秒现价变化与买入方向一致，60秒均价仍在开盘线另一侧",
     signal_filter_mode=CROSSING_PAPER_ID,
 )
+CROSSING_CONTROL_VARIANT = replace(
+    CROSSING_PAPER_VARIANT, variant_id=CROSSING_CONTROL_ID,
+    role="仅模拟 · 方向条件与原候选相同，每笔最多 $5，滚动 24 小时亏损额度 $20",
+)
 FORECAST_PAPER_VARIANT = StrategyVariant(
     FORECAST_PAPER_ID, STRATEGY_FAMILY_SINGLE, ORDER_TYPE_FAK,
     "已实现", "待前向验证", "仅 Paper · 按本局方向和成交成本买入，持续判断持有或提前卖出",
@@ -208,7 +219,8 @@ def selected_strategy_variants(raw_variant_ids: str | None) -> tuple[StrategyVar
     if not wanted:
         return tuple()
     available = (*STRATEGY_VARIANTS, FORECAST_PAPER_VARIANT, FORECAST_EARLY_PAPER_VARIANT,
-                 FORECAST_LIMIT_060_PAPER_VARIANT, FORECAST_LIMIT_CONTROL_PAPER_VARIANT, CROSSING_PAPER_VARIANT)
+                 FORECAST_LIMIT_060_PAPER_VARIANT, FORECAST_LIMIT_CONTROL_PAPER_VARIANT,
+                 CROSSING_PAPER_VARIANT, CROSSING_CONTROL_VARIANT)
     by_id = {variant.variant_id: variant for variant in available}
     unknown = sorted(wanted.difference(by_id))
     if unknown:

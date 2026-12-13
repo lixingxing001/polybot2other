@@ -20,11 +20,11 @@ function appFunctions(env, names) {
 function cardFixture() {
   const env = vm.createContext({money:new Intl.NumberFormat("en-US", {style:"currency", currency:"USD"}),
     cls:value=>value < 0 ? "negative" : ""});
-  appFunctions(env, ["crossingPaperCard", "toNumber", "fmtPctCell", "fmtMoneyCell", "fmtSignedMoneyCell", "fmtNumberCell", "safe"]);
+  appFunctions(env, ["crossingPaperCard", "crossingBudgetReason", "paperStrategyReason", "toNumber", "fmtPctCell", "fmtMoneyCell", "fmtSignedMoneyCell", "fmtNumberCell", "safe"]);
   const account = {strategy_id:id, name:"主账户（优化版）· 现价先行", rules:{stake_dollars:5,max_open_trades:1,max_daily_loss:8},
     counts:{}, last_event:{message:"等待 <官方结算>"}};
   const variant = {variant_id:id, metrics:{initial_balance:100,cash_balance:100,realized_pnl:0,open_trades:0,open_risk:0}};
-  return {account,variant,render:()=>env.crossingPaperCard(account,variant)};
+  return {account,variant,render:()=>env.crossingPaperCard(account,variant),reason:()=>env.paperStrategyReason(variant,account)};
 }
 
 test("新模拟账户如实展示零成交和等待结算，缺失字段不补零", () => {
@@ -65,7 +65,28 @@ test("成交与过滤方向分别按市场计算，待结算不进命中分母",
   assert.match(html,/剔除最佳盈利日后的净盈亏 <span class="negative">-\$3\.50<\/span> · 共 2 个结算日/);
 });
 
-test("从实盘视图选择现价先行同步三张表，仅展示其模拟账户", () => {
+test("预算拦截与瞬时弱信号区分显示，时间固定为北京时间，保留执行错误", () => {
+  const {account,variant,render,reason} = cardFixture();
+  variant.last_signal = {reason:"弱信号"};
+  account.crossing = {passed:{markets:36}, budget_blocked:true,loss_remaining:3.14,
+    rolling_pnl:-4.86,budget_ready_at:Date.UTC(2026,11,13,16,22,1)/1000};
+  assert.match(reason(),/剩 \$3\.14，不足每笔 \$5\.00.*00:22:01（北京）/);
+  assert.match(render(),/通过方向筛选 36 场/);
+  variant.last_error="读取异常";
+  assert.match(reason(),/读取异常/);
+  delete variant.last_error;
+  account.crossing.budget_blocked=false;
+  assert.equal(reason(),"弱信号");
+  account.strategy_id=id+"_20";
+  account.rules.max_daily_loss=20;
+  assert.match(render(),/data-crossing-account="MAIN_OPTIMIZED_CROSSING_20"/);
+  assert.match(render(),/亏损额度 \$20\.00/);
+  assert.doesNotMatch(render(),/额度恢复/);
+});
+
+for (const selection of [id, id+"_20"]) {
+test(`从实盘视图选择 ${selection} 同步三张表，仅展示其模拟账户`, () => {
+  const scope = "experiment:" + selection;
   const events = {}, tables = [];
   const status = {metrics:{cash_balance:999},runtime:{last_signal:{side:"Down"},managed_live:{enabled:true,settings:{strategies:{MAIN:{enabled:true}}}}}};
   const env = vm.createContext({accountScope:"main", latestStatus:status, window:{}, setInterval(){},
@@ -73,7 +94,7 @@ test("从实盘视图选择现价先行同步三张表，仅展示其模拟账�
     openDataScope:"main",orderDataScope:"main",recentDataScope:"main",handleDataScopeChange:(kind,value)=>tables.push([kind,value]),
     renderAll(){},loadEquityCurve:async()=>{},showError:assert.fail,requestAnimationFrame:fn=>fn(),fetch:assert.fail,
     hasSeparatePaperLedger:()=>false, isForecastPaperStrategy:()=>false, selectedAccountVariant:()=>null});
-  appFunctions(env, ["handleAccountScopeChange","parseAccountScope","selectedAccountMetrics","selectedAccountSignal"]);
+  appFunctions(env, ["isCrossingPaperStrategy","handleAccountScopeChange","parseAccountScope","selectedAccountMetrics","selectedAccountSignal"]);
   vm.runInContext(source("managed-live.js"), env);
   const ui = env.window.ManagedLiveUI;
   events.change({target:{id:"managed-data-view",value:"live"}});
@@ -87,3 +108,4 @@ test("从实盘视图选择现价先行同步三张表，仅展示其模拟账�
   assert.equal(env.selectedAccountMetrics(status).cash_balance,97);
   assert.equal(env.selectedAccountSignal(status).side,"Up");
 });
+}

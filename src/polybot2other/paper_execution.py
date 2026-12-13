@@ -17,7 +17,7 @@ import time
 
 from .managed_live_client import fee_amount, maximum_fee_ratio
 from .managed_live_book import market_book_key
-from .experiments import (CROSSING_PAPER_ID, CROSSING_PAPER_NAME, FORECAST_LIMIT_060_PAPER_ID,
+from .experiments import (CROSSING_PAPER_NAMES, FORECAST_LIMIT_060_PAPER_ID,
                           FORECAST_LIMIT_CONTROL_PAPER_ID, FORECAST_PAPER_NAMES)
 from .models import MarketRound, Signal
 from .shared_market_inputs import quote_error
@@ -29,7 +29,7 @@ NAMES = {"MAIN": "主账户", "MAIN_TP_SL": "主账户止盈止损",
          "MAIN_OPTIMIZED": "主账户（优化版）", "MAIN_ADAPTIVE": "主账户自适应成长版",
          "MAIN_OPTIMIZED_FAST": "主账户（优化极速赚钱版）",
          "MAIN_OPTIMIZED_PLUS": "主账户（优化进阶版）",
-         "VALUE_CONFIRM_V1": "价值确认 V1", CROSSING_PAPER_ID: CROSSING_PAPER_NAME, **FORECAST_PAPER_NAMES}
+         "VALUE_CONFIRM_V1": "价值确认 V1", **CROSSING_PAPER_NAMES, **FORECAST_PAPER_NAMES}
 
 
 @dataclass(frozen=True)
@@ -319,6 +319,15 @@ class PaperExecution:
             if isinstance(features, dict):
                 self.bot.last_decision = dict(features)
 
+    @staticmethod
+    def _loss_budget(rule, daily, exposure):
+        # 展示和提交共用同一口径。滚动盈利不放大额度，已占用风险按最大损失扣减。
+        loss = rule["max_daily_loss"]
+        if not loss:
+            return None, False
+        remaining = loss + min(0, daily) - exposure
+        return max(0., remaining), daily <= -loss or rule["stake_dollars"] > remaining + .000001
+
     def _entry_block(self, market, side, rule):
         if self.pending():
             return "已有模拟订单传输或等待确认，预算保持占用"
@@ -336,8 +345,8 @@ class PaperExecution:
         daily = self.store.daily_realized_pnl()
         if risk["slots"] >= rule["max_open_trades"]:
             return f"持仓和待确认订单达到 {rule['max_open_trades']} 笔上限"
-        loss = rule["max_daily_loss"]
-        if loss and (daily <= -loss or rule["stake_dollars"] > loss+min(0, daily)-risk["loss_exposure"]+.000001):
+        _, blocked = self._loss_budget(rule, daily, risk["loss_exposure"])
+        if blocked:
             return "本策略剩余亏损额度不足以覆盖本笔预算和已有持仓风险"
         if self.store.account()["cash_balance"]+.000001 < rule["stake_dollars"]:
             return "模拟可用资金不足整笔预算（待确认和待领取资金不可复用）"
@@ -428,7 +437,8 @@ class PaperExecution:
             raise ValueError("提交前复查已不满足原策略入场条件")
         block = self._entry_block(market, signal.side, rule)
         if block: raise ValueError(block)
-        if self.strategy_id in FORECAST_PAPER_NAMES or self.strategy_id in {"MAIN_ADAPTIVE", "MAIN_OPTIMIZED_FAST", "MAIN_OPTIMIZED_PLUS", CROSSING_PAPER_ID}:
+        if (self.strategy_id in FORECAST_PAPER_NAMES or self.strategy_id in CROSSING_PAPER_NAMES
+                or self.strategy_id in {"MAIN_ADAPTIVE", "MAIN_OPTIMIZED_FAST", "MAIN_OPTIMIZED_PLUS"}):
             # Bind the exact final score and raw provenance, not the earlier candidate.
             signal = again
             self._record_signal(signal)
@@ -452,12 +462,12 @@ class PaperExecution:
         if self.strategy_id == "MAIN_OPTIMIZED_PLUS" and action == "BUY":
             payload["plus_decision"] = self.signals.plus_snapshot(
                 market=market, limit=terms["limit"], info=terms["info"])
-        if self.strategy_id == CROSSING_PAPER_ID and action == "BUY":
+        if self.strategy_id in CROSSING_PAPER_NAMES and action == "BUY":
             payload["crossing_decision"] = self.checked_crossing_decision(market, signal)
         with self.store._lock, self.store.conn:
             if now >= market.ends_at: raise ValueError("市场已结束，取消本次提交")
             if self.pending(): raise ValueError("已有模拟订单等待确认")
-            if self.strategy_id == CROSSING_PAPER_ID and action == "BUY":
+            if self.strategy_id in CROSSING_PAPER_NAMES and action == "BUY":
                 # 在同一预留事务中复核，防止并行信号越过单仓或滚动亏损额度。
                 block = self._entry_block(market, signal.side, self.config_reader()["strategies"][self.strategy_id])
                 if block: raise ValueError(block)
@@ -749,7 +759,7 @@ class PaperExecutionService:
             if key not in NAMES: continue
             def config_reader(strategy_id=key, strategy_bot=bot):
                 # 这些独立候选使用自己的模拟风险参数。
-                paper_only = strategy_id in FORECAST_PAPER_NAMES or strategy_id == CROSSING_PAPER_ID
+                paper_only = strategy_id in FORECAST_PAPER_NAMES or strategy_id in CROSSING_PAPER_NAMES
                 config = {"revision": 1, "strategies": {}} if paper_only else manager.store.config()
                 if strategy_id in config.get("strategies", {}):
                     return config
@@ -767,7 +777,7 @@ class PaperExecutionService:
                 }
                 return {**config, "strategies": strategies}
             engine_type = PaperExecution
-            if key == CROSSING_PAPER_ID:
+            if key in CROSSING_PAPER_NAMES:
                 from .crossing_policy import CrossingPaperExecution
                 engine_type = CrossingPaperExecution
             if key in FORECAST_PAPER_NAMES:
@@ -776,12 +786,12 @@ class PaperExecutionService:
             exchange = manager.exchange
             info_reader = exchange.market_info
             market_book_reader = None
-            if key == CROSSING_PAPER_ID and not all(callable(getattr(exchange, name, None))
+            if key in CROSSING_PAPER_NAMES and not all(callable(getattr(exchange, name, None))
                     for name in ("paper_market_info", "paper_rest_book")):
                 # 缺少公开读取接口时留待行情恢复，不能回退到会加载钱包的接口。
                 bot.paper_execution = None
                 continue
-            if key in {"MAIN", "MAIN_OPTIMIZED", "MAIN_OPTIMIZED_FAST", CROSSING_PAPER_ID} and hasattr(exchange, "paper_rest_book"):
+            if (key in {"MAIN", "MAIN_OPTIMIZED", "MAIN_OPTIMIZED_FAST"} or key in CROSSING_PAPER_NAMES) and hasattr(exchange, "paper_rest_book"):
                 info_reader = exchange.paper_market_info
                 market_book_reader = exchange.paper_rest_book
             engine = engine_type(bot, key, owner.settings, frame_reader=manager.market_input_snapshot,

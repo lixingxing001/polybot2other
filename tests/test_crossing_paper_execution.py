@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from polybot2other.config import Settings
 from polybot2other.crossing_policy import CrossingPaperExecution
-from polybot2other.experiments import CROSSING_PAPER_ID
+from polybot2other.experiments import CROSSING_CONTROL_ID, CROSSING_PAPER_ID
 from polybot2other.managed_live_client import ManagedExchange
 from polybot2other.models import MarketRound
 from polybot2other.optimized_reference import ReferenceCache, SPOT, TWAP
@@ -44,10 +44,10 @@ class CrossingPaperExecutionTests(unittest.TestCase):
         self.spot, self.twap = 100.16, 99.99
         self.history()
 
-    def make_engine(self):
-        return CrossingPaperExecution(self.bot, CROSSING_PAPER_ID, self.bot.settings, frame_reader=self.frame,
+    def make_engine(self, strategy_id=CROSSING_PAPER_ID):
+        return CrossingPaperExecution(self.bot, strategy_id, self.bot.settings, frame_reader=self.frame,
             info_reader=lambda *a, **kw: self.info, book_reader=self.book,
-            config_reader=lambda: {"revision": 1, "strategies": {CROSSING_PAPER_ID: self.rule}},
+            config_reader=lambda: {"revision": 1, "strategies": {strategy_id: self.rule}},
             feed=SimpleNamespace(references=self.refs), policy=ExecutionPolicy(confirmation_seconds=10),
             clock=lambda: self.now)
 
@@ -106,8 +106,51 @@ class CrossingPaperExecutionTests(unittest.TestCase):
         self.assertEqual(result["coverage"], 1)
         self.assertAlmostEqual(result["net_without_best_day"], -trade["stake"], places=6)
         self.assertIn("亏损额度", self.engine._entry_block(second, "Down", self.rule))
+        self.assertTrue(result["budget_blocked"])
+        self.assertAlmostEqual(result["loss_remaining"], 8-trade["stake"], places=6)
+        self.assertEqual(result["budget_ready_at"], self.now+86401)
         self.now += 86401
         self.assertIsNone(self.engine._entry_block(second, "Down", self.rule))
+        self.assertFalse(self.stages()["budget_blocked"])
+        self.assertIsNone(self.stages()["budget_ready_at"])
+
+    def test_isolated_control_reserves_once_per_market_and_caps_loss_after_four_fills(self):
+        self.rule["max_daily_loss"] = 20
+        self.engine = self.make_engine(CROSSING_CONTROL_ID)
+        losses = []
+        for n in range(4):
+            start = 1800000000 + 300*n
+            self.now = start+100.
+            self.market = replace(self.market, round_id=f"btc-updown-5m-{start}", started_at=start, ends_at=start+300)
+            self.history()
+            self.engine.decide()
+            self.engine.decide()
+            order, = self.engine.pending()
+            self.assertEqual(order["amount"], 5)
+            self.assertEqual(order["crossing_decision"]["side"], "Up")
+            self.assertAlmostEqual(self.stages()["loss_remaining"], 15-sum(losses), places=6)
+            self.assertFalse(self.stages()["budget_blocked"])
+            self.now += 1.1
+            self.engine.poll()
+            self.now += 10
+            self.engine.poll()
+            trade, = self.store.open_trades()
+            self.assertTrue(4.5 < trade["stake"] <= 5)
+            losses.append(trade["stake"])
+            self.now = self.market.ends_at+2
+            self.store.settle_round_outcome(self.market.round_id, "Down", now=self.now)
+        self.engine = self.make_engine(CROSSING_CONTROL_ID)
+        result = self.stages()
+        self.assertTrue(result["budget_blocked"])
+        self.assertEqual(result["budget_ready_at"], 1800000302+86401)
+        self.assertEqual(result["filled"]["wrong"], 4)
+        self.assertAlmostEqual(result["loss_remaining"], 20-sum(losses), places=6)
+        self.assertAlmostEqual(self.store.account()["cash_balance"], 100-sum(losses), places=6)
+        other = replace(self.market, round_id="btc-updown-5m-1800001200")
+        self.assertIn("亏损额度", self.engine._entry_block(other, "Up", self.rule))
+        self.now = result["budget_ready_at"]
+        self.assertIsNone(self.engine._entry_block(other, "Up", self.rule))
+        self.assertFalse(self.stages()["budget_blocked"])
 
     def test_recheck_equality_filters_and_keeps_first_observations_on_restart(self):
         self.engine.frame_reader = lambda: self.frame(twap=self.market.target_price)

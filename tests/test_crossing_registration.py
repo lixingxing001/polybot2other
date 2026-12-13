@@ -9,7 +9,8 @@ from unittest.mock import Mock, patch
 from polybot2other.bot import PaperTradingBot
 from polybot2other.config import Settings
 from polybot2other.crossing_paper_bot import CrossingPaperBot
-from polybot2other.experiments import CROSSING_PAPER_ID, CROSSING_PAPER_NAME, selected_strategy_variants
+from polybot2other.experiments import (CROSSING_CONTROL_ID, CROSSING_PAPER_ID, CROSSING_PAPER_NAME,
+                                      selected_strategy_variants)
 from polybot2other.managed_live_store import ManagedLiveStore
 from polybot2other.models import MarketRound
 from polybot2other.optimized_main import StrictTwapMarketClient
@@ -24,7 +25,8 @@ class CrossingRegistrationTests(unittest.TestCase):
         self.settings = Settings(
             db_path=root / "main.sqlite3", strategy_experiments_db_dir=root / "strategies",
             managed_live_dir=root / "live", btc_runtime_settings_path=root / "btc.json",
-            strategy_experiments_enabled=True, strategy_experiments_variants="MAIN_OPTIMIZED," + CROSSING_PAPER_ID,
+            strategy_experiments_enabled=True,
+            strategy_experiments_variants=f"MAIN_OPTIMIZED,{CROSSING_PAPER_ID},{CROSSING_CONTROL_ID}",
             managed_live_enabled=True, paper_realistic_execution=True, live_trading_runtime_enabled=False,
             market_scout_enabled=False, llm_super_agent_enabled=False, initial_balance=230, stake_dollars=21,
             max_daily_loss=41, max_open_trades=3,
@@ -76,6 +78,29 @@ class CrossingRegistrationTests(unittest.TestCase):
         self.assertEqual(summary["paper_execution"]["crossing"], account["crossing"])
         self.assertEqual(detail["paper_execution"]["crossing"], account["crossing"])
         self.assertEqual(light["crossing"], account["crossing"])
+        self.manager.exchange.submit.assert_not_called()
+
+    def test_control_has_own_paper_ledger_and_never_inherits_live_limits(self):
+        self.assertNotIn(CROSSING_CONTROL_ID, [v.variant_id for v in selected_strategy_variants("")])
+        control = self.parent.strategy_experiments._bots[CROSSING_CONTROL_ID]
+        self.assertTrue(control._ready())
+        self.assertIs(control.references, self.bot.references)
+        self.assertNotEqual(control.store.db_path, self.bot.store.db_path)
+        self.assertIsNone(control.managed_live)
+        self.assertIsNone(control.live_trading)
+        self.assertNotIn(CROSSING_CONTROL_ID, self.live.config()["strategies"])
+        self.assertEqual(self.live.config(), self.before)
+        detail = self.parent.strategy_experiment_detail(CROSSING_CONTROL_ID)["variant"]
+        self.assertIn("$20", detail["combo"])
+        self.assertEqual(detail["metrics"]["cash_balance"], 100)
+        snapshot = detail["paper_execution"]
+        self.assertEqual(snapshot["strategy_id"], CROSSING_CONTROL_ID)
+        self.assertEqual(snapshot["crossing"]["loss_remaining"], 20)
+        original = self.bot.paper_execution.snapshot()
+        self.assertEqual(original["crossing"]["loss_remaining"], 8)
+        self.assertEqual(snapshot["rules"], {**original["rules"], "max_daily_loss": 20})
+        with patch.object(control, "paper_execution", self.bot.paper_execution):
+            self.assertFalse(control._ready())
         self.manager.exchange.submit.assert_not_called()
 
     def test_missing_or_wrong_engine_and_missing_market_inputs_disable_legacy_worker(self):

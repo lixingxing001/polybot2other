@@ -60,6 +60,8 @@ def direction_evidence(references, frame, side):
 
 
 class CrossingPaperExecution(PaperExecution):
+    ROLLING_SECONDS = 24 * 60 * 60
+
     def _create_schema(self):
         super()._create_schema()
         with self.store._lock, self.store.conn:
@@ -137,6 +139,28 @@ class CrossingPaperExecution(PaperExecution):
                 return "已有一笔未结模拟持仓"
         return super()._entry_block(market, side, rule)
 
+    def _budget_snapshot(self, rule):
+        """持有账本锁读取。仅空仓且没有挂单时，按结算时间预估下次可容纳整笔预算的时间。"""
+        risk = self.risk.risk_usage(self.strategy_id)
+        daily = self.store.daily_realized_pnl()
+        exposure = risk["loss_exposure"]
+        remaining, blocked = self._loss_budget(rule, daily, exposure)
+        blocked = blocked and not risk["slots"]
+        ready_at = None
+        if blocked:
+            # 同时结算的盈亏一起移出窗口，盈利先过期时，剩余额度还可能进一步减少。
+            projected = daily
+            for settled_at, net in self.store.conn.execute("""SELECT settled_at,sum(pnl) FROM trades
+                    WHERE status='SETTLED' AND settled_at>=? GROUP BY settled_at ORDER BY settled_at""",
+                    (self.clock() - self.ROLLING_SECONDS,)):
+                projected -= net
+                if not self._loss_budget(rule, projected, exposure)[1]:
+                    # 窗口含左端点，展示第一个完整可用秒。
+                    ready_at = math.floor(settled_at + self.ROLLING_SECONDS) + 1
+                    break
+        return dict(rolling_pnl=round(daily, 6), loss_remaining=round(remaining, 6) if remaining is not None else None,
+                    budget_blocked=blocked, budget_ready_at=ready_at)
+
     def snapshot(self):
         data = super().snapshot()
         with self.store._lock:
@@ -157,6 +181,7 @@ class CrossingPaperExecution(PaperExecution):
                 SELECT sum(pnl) AS net FROM trades WHERE status='SETTLED'
                 AND settlement_source='polymarket_official' AND settled_at IS NOT NULL
                 GROUP BY date(settled_at,'unixepoch','+8 hours'))""").fetchone()
+            results.update(self._budget_snapshot(data["rules"]))
         base = results["base"]["markets"]
         results.update(coverage=results["filled"]["markets"]/base if base else None, settlement_days=days,
                        net_without_best_day=round(total-max(0,best),6) if days else None)

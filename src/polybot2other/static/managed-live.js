@@ -26,7 +26,7 @@
   };
   const key=()=>accountScope==="main"?"MAIN":parseAccountScope(accountScope).variantId||"MAIN";
   const firstStrongSelected=()=>key()===FIRST_STRONG_ID;
-  const crossingSelected=()=>key()==="MAIN_OPTIMIZED_CROSSING";
+  const crossingSelected=()=>/^MAIN_OPTIMIZED_CROSSING(?:_20)?$/.test(key());
   const separatePaperWallet=id=>id===EXIT_SETTLE_ID||id===FIRST_STRONG_ID;
   const paperOnly=data=>crossingSelected()||isForecastPaperStrategy(key())||(firstStrongSelected()&&!state(data).settings?.strategies?.[FIRST_STRONG_ID]);
   const active=data=>!paperOnly(data)&&(dataView==="live"||(dataView==="auto"&&state(data).enabled===true&&state(data).settings?.strategies?.[key()]?.enabled===true));

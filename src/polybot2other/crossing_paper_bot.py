@@ -1,6 +1,6 @@
 """BTC 主账户方向筛选候选的独立模拟运行器。"""
 from .crossing_policy import CrossingPaperExecution
-from .experiments import CROSSING_PAPER_ID, CROSSING_PAPER_NAME
+from .experiments import CROSSING_PAPER_ID, CROSSING_PAPER_NAMES
 from .forecast_settlement import ForecastSettlements
 from .optimized_main import OptimizedMainBot, OptimizedTradeStore
 
@@ -23,10 +23,11 @@ class CrossingSettlements(ForecastSettlements):
 
 
 class CrossingPaperBot(OptimizedMainBot):
-    strategy_label = CROSSING_PAPER_NAME
     policy_version = "btc-optimized-crossing-paper-v1"
 
-    def __init__(self, settings, store):
+    def __init__(self, settings, store, *, strategy_id=CROSSING_PAPER_ID):
+        self.crossing_id = strategy_id
+        self.strategy_label = CROSSING_PAPER_NAMES[strategy_id]
         super().__init__(settings, store)
         self.last_signal = {"side": "NO_TRADE", "reason": "等待候选方向信号和模拟盘口"}
         self.settlements = CrossingSettlements(store)
@@ -34,7 +35,8 @@ class CrossingPaperBot(OptimizedMainBot):
     def _ready(self):
         # 禁止以普通优化版撮合器代替专属候选；共享盘口缺失时也不能退回旧决策路径。
         return (isinstance(self.paper_execution, CrossingPaperExecution)
-                and self.paper_execution.strategy_id == CROSSING_PAPER_ID
+                and self.paper_execution.strategy_id == self.crossing_id
+                and self.paper_execution.store is self.store
                 and self._shared_market_provider is not None and self._shared_inputs_required)
 
     def start(self):

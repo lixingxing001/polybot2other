@@ -2043,7 +2043,7 @@ function sideClass(side) {
 }
 
 function setMetric(el, value, formatter = money, classResolver = cls) {
-  if ((hasSeparatePaperLedger(accountScope) || accountScope === "experiment:MAIN_OPTIMIZED_CROSSING") && toNumber(value) == null) {
+  if ((hasSeparatePaperLedger(accountScope) || isCrossingPaperStrategy(accountScope)) && toNumber(value) == null) {
     const frame = metricAnimations.get(el)?.frame;
     if (frame) cancelAnimationFrame(frame);
     metricAnimations.delete(el);
@@ -2632,7 +2632,7 @@ function renderMetrics(metrics = {}) {
   setMetric(ids.cashBalance, metrics.cash_balance, money, null);
   setMetric(ids.reservedCash, metrics.reserved_cash, money, null);
   setMetric(ids.openRisk, metrics.open_risk, money, null);
-  const waitingForSettlement = accountScope === "experiment:MAIN_OPTIMIZED_CROSSING" && !metrics.settled_trades;
+  const waitingForSettlement = isCrossingPaperStrategy(accountScope) && !metrics.settled_trades;
   setMetric(ids.winRate, waitingForSettlement ? null : metrics.win_rate, percentText, null);
   setMetric(ids.maxDrawdown, metrics.max_drawdown, money, null);
 }
@@ -2816,8 +2816,12 @@ function selectedAccountMetrics(data = latestStatus) {
   if (window.ManagedLiveUI?.active(data)) return window.ManagedLiveUI.metrics(data);
   const variant = selectedAccountVariant(data);
   if (variant) return variant.metrics || {};
-  if (accountScope === "experiment:MAIN_OPTIMIZED_CROSSING") return {};
+  if (isCrossingPaperStrategy(accountScope)) return {};
   return data?.metrics || {};
+}
+
+function isCrossingPaperStrategy(id) {
+  return /^(?:experiment:)?MAIN_OPTIMIZED_CROSSING(?:_20)?$/.test(id);
 }
 
 function isForecastPaperStrategy(id) {
@@ -2829,7 +2833,7 @@ function selectedAccountSignal(data = latestStatus) {
   const variant = selectedAccountVariant(data);
   if (variant?.last_signal && typeof variant.last_signal === "object") return variant.last_signal;
   if (isForecastPaperStrategy(parseAccountScope(accountScope).variantId) || hasSeparatePaperLedger(accountScope)
-      || accountScope === "experiment:MAIN_OPTIMIZED_CROSSING") return {};
+      || isCrossingPaperStrategy(accountScope)) return {};
   return data?.runtime?.last_signal || {};
 }
 
@@ -3455,6 +3459,17 @@ function renderStrategyExperiments(runtime = {}) {
   ids.strategyExperiments.innerHTML = rows.map(row => renderExperimentRow(row, accounts.get(row.variant_id))).join("");
 }
 
+function crossingBudgetReason(stats, rules) {
+  if (!stats?.budget_blocked) return "";
+  const at = toNumber(stats.budget_ready_at);
+  const time = at == null ? "" : new Date(at * 1000).toLocaleString("zh-CN", {
+    timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit",
+    minute: "2-digit", second: "2-digit", hour12: false,
+  });
+  const resume = time ? `，预计 ${time}（北京）额度恢复` : "";
+  return `24 小时亏损额度剩 ${fmtMoneyCell(stats.loss_remaining)}，不足每笔 ${fmtMoneyCell(rules.stake_dollars)}${resume}`;
+}
+
 function crossingPaperCard(account, variant) {
   const metrics = variant?.metrics || {}, rules = account.rules || {};
   const stats = account.crossing || variant?.paper_execution?.crossing || {};
@@ -3470,14 +3485,16 @@ function crossingPaperCard(account, variant) {
     <div class="managed-strategy-title"><strong>${safe(variant?.combo || account.name)}</strong><span>独立模拟</span></div>
     <p>初始本金 ${fmtMoneyCell(metrics.initial_balance)} · 每笔最多 ${fmtMoneyCell(rules.stake_dollars)}（含费）</p>
     <p>最多同时持仓 ${count(rules.max_open_trades)} 笔 · 滚动 24 小时亏损额度 ${fmtMoneyCell(rules.max_daily_loss)}</p>
+    <small>近 24 小时已实现净盈亏 ${fmtSignedMoneyCell(stats.rolling_pnl)} · 剩余亏损额度 ${fmtMoneyCell(stats.loss_remaining)}</small>
+    ${stats.budget_blocked ? `<p class="paper-execution-reason">${safe(crossingBudgetReason(stats, rules))}</p>` : ""}
     <small>现金余额 ${fmtMoneyCell(metrics.cash_balance)} · 当前持仓 ${count(metrics.open_trades)} 笔 · 持仓成本 ${fmtMoneyCell(metrics.open_risk)}</small>
     <small>成交 ${count(confirmed)} 笔 · 扣费已实现净盈亏 ${fmtSignedMoneyCell(metrics.realized_pnl)}</small>
     <small>成交方向命中率 ${hitRate} · 正确 ${count(filled.correct)} · 错误 ${count(filled.wrong)} · 待结算 ${count(filled.pending)} 场</small>
     <small>过滤信号的原方向 · 正确 ${count(filtered.correct)} · 错误 ${count(filtered.wrong)} · 待结算 ${count(filtered.pending)} 场</small>
-    <small>成交覆盖率 ${fmtPctCell(coverage == null ? null : coverage * 100)}（成交 ${count(filled.markets)} / 原信号 ${count(stats.base?.markets)} 场）</small>
+    <small>成交覆盖率 ${fmtPctCell(coverage == null ? null : coverage * 100)}（成交 ${count(filled.markets)} / 原信号 ${count(stats.base?.markets)} 场）· 通过方向筛选 ${count(stats.passed?.markets)} 场</small>
     <small>剔除最佳盈利日后的净盈亏 ${fmtSignedMoneyCell(stats.net_without_best_day)} · 共 ${count(stats.settlement_days)} 个结算日（北京）</small>
     <p class="paper-execution-reason">${safe(account.last_event?.message || "等待首次执行检查")}</p>
-    <button class="table-action" type="button" data-crossing-account>查看模拟账户</button></div>`;
+    <button class="table-action" type="button" data-crossing-account="${safe(account.strategy_id)}">查看模拟账户</button></div>`;
 }
 
 function renderPaperExecution(runtime = {}) {
@@ -3500,7 +3517,7 @@ function renderPaperExecution(runtime = {}) {
     <small>持仓成本 ${fmtMoneyCell(original.metrics?.open_risk)} · 累计手续费 ${fmtMoneyCell(original.metrics?.fees)}</small>
     <small>开始于 ${fmtDateTimeCell(original.start_at)}</small></div>` : "";
   document.getElementById("paper-execution-accounts").innerHTML = accounts.map(a => {
-    if (a.strategy_id === "MAIN_OPTIMIZED_CROSSING") {
+    if (isCrossingPaperStrategy(a.strategy_id)) {
       const variant = runtime.strategy_experiments?.variants?.find(row => row.variant_id === a.strategy_id);
       return crossingPaperCard(a, variant);
     }
@@ -4051,6 +4068,10 @@ function paperStrategyReason(row, account) {
   const reason = row.last_error || (blocking && event.message) || row.last_signal?.reason || event?.message || "等待新行情";
   const cash = row.metrics?.cash_balance;
   const stake = account?.rules?.stake_dollars;
+  if (account?.crossing?.budget_blocked) {
+    const budget = crossingBudgetReason(account.crossing, account.rules);
+    return row.last_error || (blocking && event.code !== "ENTRY_LIMIT") ? `${budget} · ${reason}` : budget;
+  }
   // 资金检查发生在有信号之后。页面也显示持续存在的预算缺口，便于区分资金和行情。
   if (cash != null && stake != null && Number.isFinite(Number(cash)) && Number(stake) > 0 &&
       Number(cash) + 0.000001 < Number(stake)) {
@@ -4064,7 +4085,7 @@ function renderExperimentRow(row, account) {
   const metrics = row.metrics || {};
   const summary = row.recent_trades_summary || {};
   const isMain = row.variant_id === "MAIN";
-  const crossing = row.variant_id === "MAIN_OPTIMIZED_CROSSING";
+  const crossing = isCrossingPaperStrategy(row.variant_id);
   const detailOpen = expandedExperimentId === row.variant_id;
   return `<tr data-strategy-id="${safe(row.variant_id)}">
     <td><strong>${safe(row.combo)}</strong></td>
@@ -4075,7 +4096,7 @@ function renderExperimentRow(row, account) {
     <td>${fmtPctCell(crossing && !summary.settled_count ? null : summary.win_rate)}</td>
     <td>${fmtNumberCell(metrics.open_trades, 0)}</td>
     <td class="reason-cell">${safe(paperStrategyReason(row, account))}</td>
-    <td>${crossing ? '<button class="table-action" type="button" data-crossing-account>查看模拟账户</button>' :
+    <td>${crossing ? `<button class="table-action" type="button" data-crossing-account="${safe(row.variant_id)}">查看模拟账户</button>` :
       row.variant_id === window.FirstStrongPaper?.id ? '<button class="table-action" type="button" data-first-strong-account>查看账户</button>' :
       isMain ? '<button class="table-action" type="button" data-main-strategy>查看主账户</button>' :
       `<button class="table-action" type="button" data-experiment-id="${safe(row.variant_id)}">${detailOpen ? "收起" : "详情"}</button>`}</td>
@@ -6819,7 +6840,7 @@ function renderAllNow(data = latestStatus, options = {}) {
   window.ForecastObservationsUI?.sync(forecastId, selectedAccountVariant(data)?.combo);
   window.PaperGrowthUI?.sync({
     paper: !window.ManagedLiveUI?.active(data) && growthScope.scope !== "live" && !isFirstStrongScope(accountScope)
-      && growthScope.variantId !== "MAIN_OPTIMIZED_CROSSING",
+      && !isCrossingPaperStrategy(growthScope.variantId),
     strategyId: growthScope.variantId || "MAIN",
   });
   for (const [menu, scope] of [[ids.openFieldOptions, openDataScope], [ids.orderFieldOptions, orderDataScope], [ids.recentFieldOptions, recentDataScope]]) {
@@ -7371,7 +7392,7 @@ function handleChartLeave() {
 function handleAccountScopeChange() {
   const previousAccount = accountScope;
   accountScope = ids.accountScopeSelect?.value || "main";
-  const followsAccount = scope => hasSeparatePaperLedger(scope) || scope === "experiment:MAIN_OPTIMIZED_CROSSING";
+  const followsAccount = scope => hasSeparatePaperLedger(scope) || isCrossingPaperStrategy(scope);
   const syncScope = (kind, select, current) => {
     if ((followsAccount(accountScope) || (followsAccount(previousAccount) && current === previousAccount))
         && current !== accountScope) {
@@ -7466,7 +7487,7 @@ ids.accountScopeSelect.addEventListener("change", handleAccountScopeChange);
 document.addEventListener("click", event => {
   const button = event.target.closest("[data-exit-settle-account], [data-first-strong-account], [data-crossing-account]");
   if (!button) return;
-  const scope = button.hasAttribute("data-crossing-account") ? "experiment:MAIN_OPTIMIZED_CROSSING"
+  const scope = button.hasAttribute("data-crossing-account") ? "experiment:" + button.dataset.crossingAccount
     : button.hasAttribute("data-first-strong-account") ? "experiment:MAIN_FIRST_STRONG" : "experiment:" + EXIT_SETTLE_ID;
   if (!accountScopeOptions().some(option => option.value === scope)) return;
   ids.accountScopeSelect.value = scope;
