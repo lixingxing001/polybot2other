@@ -18,6 +18,7 @@ body[data-page="copy"] .top-actions { display: none; }
 #copy-status::before { content: ""; display: inline-block; height: 8px; width: 8px; margin-right: 9px; border-radius: 50%; background: var(--amber); }
 #copy-status[data-ok="true"]::before { background: var(--green); }
 .copy-metrics { display: grid; grid-template-columns: repeat(7,minmax(0,1fr)); gap: 12px; padding: 16px 20px; }
+#copy-live-pnl { grid-template-columns: repeat(auto-fit,minmax(min(100%, 160px),1fr)); padding-bottom: 4px; }
 .copy-metrics > div { border-left: 2px solid var(--line); padding-left: 12px; min-width: 0; }
 .copy-metrics strong, .copy-metrics small { display: block; }
 .copy-metrics strong { font-size: clamp(17px, 2.1vw, 29px); line-height: 1.45; font-variant-numeric: tabular-nums; }

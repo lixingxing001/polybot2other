@@ -74,12 +74,16 @@ class OptimizedLiveTests(TestCase):
 
     def test_coordinator_v2_buy_sell_original_hash_receipt_and_single_booking(self):
         exchange, client, _ = self.offline_market()
-        self.store.update_config({"strategies":{OPTIMIZED_LIVE:{"stake_dollars":8.}}})
+        self.store.update_config({"strategies":{OPTIMIZED_LIVE:{"stake_dollars":10.}}})
         self.manager.tick()
         self.assertEqual(len(self.posts),1,self.manager.last_signal[OPTIMIZED_LIVE])
         order = self.store.active_orders(OPTIMIZED_LIVE)[0]
-        self.assertEqual((order["action"],order["requested_cash"],order["state"]),("BUY",5.,"PENDING"))
-        self.assertEqual(self.store.optimized_capital()["available"],95.)
+        self.assertEqual((order["action"],order["requested_cash"],order["state"]),("BUY",10.,"PENDING"))
+        self.assertEqual(self.store.optimized_capital()["available"],90.)
+        # 实际签名金额应突破原来的固定限制，同时给成交费用留出空间。
+        signed_cash = int(self.posts[0]["order"]["makerAmount"])
+        self.assertGreater(signed_cash, 5_000_000)
+        self.assertLess(signed_cash, 10_000_000)
         info = json.loads(order["execution_context_json"])
         self.assertEqual((info["protocol"],info["domain_version"],info["exchange"]),("v2","3",EXCHANGE_V3))
         confirmed = {"fills":[{"trade_id":"actual-buy","shares":10,"price":.40,"notional":4.,

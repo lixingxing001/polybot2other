@@ -17,7 +17,8 @@ import time
 import httpx
 
 from . import main_r1_paper as r1
-from .kelly_observer_quotes import ObserverQuotes
+from .kelly_observer_quotes import ObserverQuotes, quote_issue
+from .kelly_paper import KellyPublicExchange
 from .kelly_price_control import PriceControl
 from .main_r1_execution import _fee_safe_ceiling
 from .managed_live_book import fresh_book
@@ -34,8 +35,8 @@ MICRO = 1_000_000
 POLICY = ExecutionPolicy()
 MAX_SIGNAL_AGE = 3.0
 RECHECK_INTERVAL = .20
-EXECUTION_VERSION = "bounded-recheck-v2"
-EXPECTED_ERRORS = (ValueError, TypeError, KeyError, OSError, httpx.HTTPError)
+EXECUTION_VERSION = "bounded-recheck-public-book-v3"
+EXPECTED_ERRORS = (ValueError, TypeError, KeyError, ArithmeticError, OSError, httpx.HTTPError)
 
 
 def encode(value):
@@ -187,7 +188,7 @@ class Observer:
 
     @staticmethod
     def book_evidence(book):
-        return {**{k: book[k] for k in ("token_id", "source_ms", "received_ms", "tick_size",
+        return {**{k: book[k] for k in ("token_id", "condition_id", "source_ms", "received_ms", "tick_size",
                                         "best_bid", "best_ask", "asks")},
                 "source": book.get("source", "clob-rest")}
 
@@ -246,6 +247,8 @@ class Observer:
                 return self.end_watch(row, "原信号与市场或实验不匹配", "NO_EVIDENCE")
             token = market.up_token if row["side"] == "Up" else market.down_token
             info, book = self.exchange.entry(market, row["side"], token)
+            if not market.condition_id or book.get("condition_id") != market.condition_id:
+                return self.wait_for_quote(row, "提交盘口与信号市场不匹配")
             info = checked_info(info)
             if any(float(info[k]) != float(raw[k]) for k in ("fee_rate", "fee_exponent")):
                 return self.end_watch(row, "信号与官方费率不一致", "NO_EVIDENCE")
@@ -281,8 +284,8 @@ class Observer:
             if issue:
                 return self.finish(row, row["state"], f"{issue} · 限价 {cents(limit)}，卖一 {cents(book['best_ask'])}，等待复查")
             evidence = encode(self.book_evidence(book))
-        except EXPECTED_ERRORS:
-            return self.wait_for_quote(row, "提交时未取得可验证的市场或盘口数据")
+        except EXPECTED_ERRORS as exc:
+            return self.wait_for_quote(row, quote_issue(exc))
         submitted = self.clock()
         due = submitted + POLICY.arrival_floor_seconds
         if submitted - decision > MAX_SIGNAL_AGE or due >= market.ends_at:
@@ -306,15 +309,24 @@ class Observer:
         if now < row["due"]:
             return
         if now > row["deadline"] or now >= row["ends_at"]:
-            return self.finish(row, "NO_EVIDENCE", "到达窗口内没有取得可验证的官方盘口")
+            reason = "到达窗口内没有取得可验证的官方盘口"
+            if row["reason"].startswith("到达盘口 · "):
+                reason += " · " + row["reason"].removeprefix("到达盘口 · ")
+            return self.finish(row, "NO_EVIDENCE", reason)
         try:
             book = self.exchange.rest_book(row["token"])
             received = book["received_ms"] / 1000
             terms = json.loads(row["terms"])
+            # The original source market also identifies pending orders from before the reader upgrade.
+            condition = json.loads(row["raw"])["market"]["condition_id"]
+            if not condition or book.get("condition_id") != condition:
+                raise ValueError("模拟盘口与信号市场不匹配")
+            if (str(book["tick_size"]) != str(terms["info"]["tick_size"])
+                    or book["min_order_size"] != terms["minimum_shares"]):
+                raise ValueError("模拟盘口的交易规则已变化")
             if (not fresh_book(book, row["token"], self.clock())
                     or not row["due"] <= received <= row["deadline"] or received >= row["ends_at"]
-                    or book["source_ms"] < json.loads(row["submission_book"])["source_ms"]
-                    or str(book["tick_size"]) != str(terms["info"]["tick_size"])):
+                    or book["source_ms"] < json.loads(row["submission_book"])["source_ms"]):
                 return  # Retry only inside the original arrival window.
             fill = sweep_book(book, "BUY", terms["limit"], terms["info"],
                               notional_budget=terms["notional_budget"], fraction=POLICY.depth_fraction)
@@ -322,7 +334,10 @@ class Observer:
             if not (0 <= fees <= cost <= round(terms["amount"] * MICRO)) or (qty > 0 and cost <= 0):
                 return self.finish(row, "NO_EVIDENCE", "成交费用与预算无法核对")
             evidence = encode(self.book_evidence(book))
-        except EXPECTED_ERRORS:
+        except EXPECTED_ERRORS as exc:
+            reason = "到达盘口 · " + quote_issue(exc)
+            if reason != row["reason"]:
+                self.finish(row, "PENDING", reason)
             return
         order = self.db.execute("SELECT max(number) FROM observer_orders WHERE round_id=?",
                                 (row["round_id"],)).fetchone()[0]
@@ -433,7 +448,7 @@ def main():
         source = stack.enter_context(closing(source_connection(args.source / "probabilities.sqlite3")))
         db = stack.enter_context(closing(sqlite3.connect(args.data / "observer.sqlite3")))
         settings = r1.build_settings({**campaign["config"], "strategy_id": r1.KEY}, args.data)
-        exchange = r1.PublicExchange(settings)
+        exchange = KellyPublicExchange(settings)
         stack.callback(exchange.close)
         feed = r1.r1_trial_feed(args.market, exchange)
         stack.callback(feed.close)

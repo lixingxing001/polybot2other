@@ -47,9 +47,38 @@ SPOT_RELEASE = {
     "kelly_web.py": "81aea8d1193d88a5ef17c0ff63fcc9390a34a0e3fae62bd76d95cb566bc35746",
 }
 
+SPOT_VERIFIER = "4229d3bd52d1fe23828e1632cd9b81306c8857b7e6760b86f4cc0224a7a6c560"
+SHADOW_RELEASE = {
+    "kelly_paper.py": "af46d48f629c9ff6e58e6c1f8fa6515ba600dbcd02b28aa986f7d26fa61b83a0",
+    "kelly_web.py": "3eb58c044ffcf05057433fd4d96b0febe53678df3364f24af8ab138a2f77eb70",
+    "kelly_pullback_shadow.py": "1d3d70a10562b9901a9d1bc9a5f0cf2cd23eb4c410a8bf53467d01b3ee09c77a",
+}
 
 def verify_upgrade(root, saved, current):
     verifier = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    if current.get("shadow_policy") == "paired-pullback-repricing-v1":
+        before = deepcopy(current)
+        del before["shadow_policy"]
+        hashes = before["runtime"]["source_sha256"]
+        if hashes.get(PREFIX+"paper_kelly_budget_policy.py") != verifier:
+            raise ValueError("Frozen Kelly comparison verifier differs")
+        for name, reviewed in SHADOW_RELEASE.items():
+            if hashes.get(PREFIX+name) != reviewed:
+                raise ValueError("Frozen Kelly comparison differs: "+name)
+            if name in SPOT_RELEASE:
+                hashes[PREFIX+name] = SPOT_RELEASE[name]
+            else:
+                del hashes[PREFIX+name]
+        hashes[PREFIX+"paper_kelly_budget_policy.py"] = SPOT_VERIFIER
+        if saved.get("config_id") != _digest(before) or any(saved.get(k) != v for k, v in before.items()):
+            _verify_spot(root, saved, before, SPOT_VERIFIER)
+        _seal(root/"paper-pullback-shadow-policy.json", {"policy": current["shadow_policy"],
+              "campaign_id": saved["config_id"], "runtime": current["runtime"]})
+        return
+    _verify_spot(root, saved, current, verifier)
+
+
+def _verify_spot(root, saved, current, verifier):
     if current.get("opportunity_policy") == "first-main-signal-with-spot-confirmed-pullback-v3":
         before = deepcopy(current)
         hashes = before["runtime"]["source_sha256"]

@@ -84,7 +84,7 @@ test("预算拦截与瞬时弱信号区分显示，时间固定为北京时间�
   assert.doesNotMatch(render(),/额度恢复/);
 });
 
-for (const selection of [id, id+"_20"]) {
+for (const selection of [id, id+"_20", "MAIN_OPTIMIZED_CALIBRATED"]) {
 test(`从实盘视图选择 ${selection} 同步三张表，仅展示其模拟账户`, () => {
   const scope = "experiment:" + selection;
   const events = {}, tables = [];

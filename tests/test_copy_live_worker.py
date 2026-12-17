@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from polybot2other.copy_ledger import FOLLOW_SECS
+from polybot2other.copy_ledger import FOLLOW_SECS, MICRO_TTL
 from polybot2other.copy_live_broker import CopyWait
 from polybot2other.copy_live_worker import CopyLiveWorker
 from polybot2other.copy_market import SCALE, STRATEGY, WALLET
@@ -215,6 +215,77 @@ def test_dust_waits_for_timely_new_signal_and_explicit_rearming(tmp_path):
     r.signal("also_small")
     r.worker.step()
     assert r.broker.prepared[-1][1] == 8 * SCALE and r.broker.submits == ["hash2"]
+
+
+def restart_worker(rig, monkeypatch):
+    rig.worker = rig.make_worker()
+    # Exercise the real start path and its first tick with a deterministic broker.
+    monkeypatch.setattr(rig.worker, "_loop", rig.worker.step)
+    rig.worker.start()
+    rig.worker._thread.join(timeout=2)
+    assert not rig.worker._thread.is_alive()
+
+
+@pytest.mark.parametrize("side,combined", [("BUY", 8_000_000), ("SELL", 6_400_000)])
+def test_restart_keeps_allocations_until_a_new_matching_fill(tmp_path, monkeypatch, side, combined):
+    r = Rig(tmp_path)
+    r.enable()
+    r.advance()
+    if side == "SELL":
+        r.signal("opening")
+        r.worker.step()
+        r.fill(shares=10)
+        r.advance()
+    r.broker.minimum = 5 * SCALE
+    r.signal("small", side=side, size=40, before=100)
+    r.worker.step()
+    previous_submits = list(r.broker.submits)
+    previous_status = r.worker.status()
+    r.broker.minimum = 0  # Even a tradable quote cannot wake a pre-restart fill.
+    r.advance()
+    restart_worker(r, monkeypatch)
+    with r.worker.ledger.connection() as db:
+        row = db.execute("SELECT state, allocation, dust FROM signals WHERE key='small'").fetchone()
+        assert tuple(row) == ("WAIT", 4 * SCALE, 1)
+    assert r.worker.status()["positions"] == previous_status["positions"]
+    assert r.worker.status()["revision"] == previous_status["revision"]
+    r.advance()
+    r.signal("unrelated", token="other", side="SELL", size=10, before=10)
+    r.worker.step()
+    assert r.broker.submits == previous_submits
+    r.broker.minimum = 5 * SCALE
+    r.advance()
+    r.signal("next", side=side, size=40, before=100)
+    r.worker.step()
+    assert r.broker.prepared[-1][1] == combined
+    assert len(r.broker.submits) == len(previous_submits) + 1
+    r.worker.step()
+    assert len(r.broker.submits) == len(previous_submits) + 1
+    with r.worker.ledger.connection() as db:
+        rows = db.execute("SELECT state,order_hash FROM signals WHERE key IN ('small','next')").fetchall()
+        assert [tuple(row) for row in rows] == [("SUBMITTED", r.broker.submits[-1])] * 2
+
+
+@pytest.mark.parametrize("disable,expected", [(True, "STOPPED"), (False, "EXPIRED")])
+def test_restart_respects_switch_and_original_accumulation_expiry(tmp_path, monkeypatch, disable, expected):
+    r = Rig(tmp_path)
+    r.enable()
+    r.advance()
+    r.broker.minimum = 5 * SCALE
+    r.signal("old")
+    r.worker.step()
+    if disable:
+        r.worker.set_enabled(False, expected_revision=1)
+        r.enable()
+    r.advance(1 if disable else MICRO_TTL + 1)
+    restart_worker(r, monkeypatch)
+    r.advance()
+    r.signal("fresh")
+    r.worker.step()
+    assert not r.broker.submits
+    with r.worker.ledger.connection() as db:
+        row = db.execute("SELECT state,allocation FROM signals WHERE key='old'").fetchone()
+        assert tuple(row) == (expected, 0)
 
 
 def test_concurrent_off_while_preparing_prevents_post(tmp_path):

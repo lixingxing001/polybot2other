@@ -151,6 +151,53 @@ test("a response without budget fields never fabricates a cap and labels the sou
   assert.match(ui.nodes.get("copy-live-example").textContent, /买入 \$100 时，按当前比例试算 \$0\.001516/);
 });
 
+const livePnl = ui => ui.nodes.get("copy-live-pnl").children.map(box => {
+  const [label, amount, note] = box.children;
+  return {label:label.textContent, value:amount.textContent, color:amount.className, note:note.textContent};
+});
+
+test("live PnL uses only the selected account's realized and marked open positions", async () => {
+  const ui = setup();
+  const other = {leader:"0x" + "42".repeat(20), leader_name:"Other", enabled:false};
+  const own = [{...position, floating_pnl:2_497_510}, {...position, token:"456", floating_pnl:-695_000}];
+  ui.reads()[0].resolve(reply({...held(own, {realized_pnl:-3_000_000}), accounts:[other],
+    wallet_ready:false, all_positions:[...own, {...position, leader:other.leader, floating_pnl:80_000_000}]}));
+  ui.paperReads()[0].resolve(reply(paperState([], {account:{realized:216_580_000, equity:1_224_700_000},
+    rules:{initial:1_000_000_000}})));
+  await turn();
+  assert.deepEqual(livePnl(ui).map(p => [p.label,p.value,p.color]), [
+    ["总盈亏","−$1.20","negative"],["持仓浮动盈亏","+$1.80","positive"],["已实现盈亏","−$3.00","negative"]
+  ]);
+  const picker = ui.nodes.get("copy-account-select");
+  picker.value = other.leader;
+  picker.handlers.change();
+  assert.deepEqual(livePnl(ui).map(p => p.value), ["—","—","—"]);
+  const get = ui.requests.find(r => r.url === liveUrl+"?leader="+other.leader);
+  get.resolve(reply({...held([], {realized_pnl:4_250_000}), ...other, all_positions:own}));
+  await turn();
+  assert.deepEqual(livePnl(ui).map(p => p.value), ["+$4.25","$0.00","+$4.25"]);
+  assert.equal(ui.writes().length,0);
+});
+
+test("an unpriced holding keeps live floating and total unknown while realized stays visible", async () => {
+  const ui = setup();
+  ui.reads()[0].resolve(reply({...held([position, {...position,token:"456",floating_pnl:null}], {realized_pnl:0}),
+    as_of:Date.UTC(2026,11,5,12,0)/1000}));
+  await turn();
+  let pnl = livePnl(ui);
+  assert.deepEqual(pnl.map(p => p.value), ["—","—","$0.00"]);
+  assert.match(pnl[1].note,/缺少有效买价/);
+  ui.cycle();
+  ui.reads().at(-1).reject(Error("offline"));
+  await turn();
+  assert.match(livePnl(ui)[2].note,/上次读取.*20:00:00/);
+  ui.cycle();
+  ui.reads().at(-1).resolve(reply(held([], {realized_pnl:0})));
+  await turn();
+  pnl = livePnl(ui);
+  assert.deepEqual(pnl.map(p => p.value), ["$0.00","$0.00","$0.00"]);
+});
+
 const position = {token:"123", title:"比赛胜负", outcome:"Yes", qty:10_000_000, basis:4_000_000,
   floating_pnl:1_200_000, mark_at:1_799_993_600};
 const held = (positions = [position], extra = {}) => ({...state(false), execution:{positions, pending_count:0, ...extra}});
@@ -160,6 +207,51 @@ const quote = () => ({quote_id:"q1", token:"123", title:position.title, outcome:
 function walk(el) { return [el, ...el.children.flatMap(walk)]; }
 function positionButton(ui) { return walk(ui.nodes.get("copy-live-holdings")).find(el => el.tag === "button"); }
 const saleButton = (ui, name) => ui.nodes.get("copy-sell-" + name);
+test("live PnL keeps verified exposure separate from unresolved external sales and other leaders", async () => {
+  const ui = setup();
+  const own = {...position, basis:2_150_426, qty:51_951_220, floating_pnl:2_109_574};
+  const other = {leader:"0x" + "42".repeat(20), leader_name:"Other", enabled:false};
+  const account = held([own], {realized_pnl:2_497_420, positions_pending:true});
+  const view = {...account, accounts:[other], as_of:Date.UTC(2026,11,15,3,43,53)/1000,
+    all_positions:[own, {...position, leader:other.leader, floating_pnl:80_000_000}]};
+  ui.reads()[0].resolve(reply(view)); await turn();
+  const primary = ui.nodes.get("copy-account-select").value;
+  const review = {title:"历史持仓", outcome:"Yes", leaders:[primary,other.leader], leader_names:["Tsamam","Other"],
+    wallet_qty:8843, ledger_qty:34648843, reason:"外部卖出的账户归属待核对"};
+  ui.cycle();
+  ui.reads().at(-1).resolve(reply({...view, position_reviews:[review,
+    {...review, title:"其他市场", leaders:[other.leader], leader_names:["Other"]}]}));
+  await turn();
+  assert.deepEqual(livePnl(ui).map(p => [p.label,p.value]), [
+    ["已核实盈亏小计","+$4.61"],["持仓浮动盈亏","+$2.11"],["已实现盈亏","+$2.50"]
+  ]);
+  assert.match(livePnl(ui)[0].note,/本账户有 1 个市场待核对，未计入/);
+  assert.match(livePnl(ui)[1].note,/仅计已核实持仓/);
+  assert.match(ui.nodes.get("copy-live-review-summary").textContent,/2 个市场/);
+  ui.cycle(); ui.reads().at(-1).reject(Error("offline")); await turn();
+  assert.match(livePnl(ui)[0].note,/上次读取.*11:43:53.*未计入/);
+  assert.match(livePnl(ui)[1].note,/上次读取.*仅计已核实持仓/);
+  ui.cycle();
+  ui.reads().at(-1).resolve(reply(held([{...own, floating_pnl:-3_000_000}], {realized_pnl:2_497_420})));
+  await turn();
+  assert.equal(livePnl(ui)[0].label,"总盈亏");
+  assert.deepEqual(livePnl(ui).map(p => p.value),["−$0.50","−$3.00","+$2.50"]);
+  assert.equal(ui.writes().length,0);
+});
+
+test("pending external sales never turn missing prices or missing ledger values into zero", async () => {
+  const ui = setup();
+  ui.reads()[0].resolve(reply(held([{...position,floating_pnl:null}],{positions_pending:true,realized_pnl:0})));
+  await turn();
+  assert.deepEqual(livePnl(ui).map(p => p.value),["—","—","$0.00"]);
+  assert.match(livePnl(ui)[1].note,/缺少有效买价/);
+  ui.cycle();
+  ui.reads().at(-1).resolve(reply(held([{...position,floating_pnl:-500_000}],{positions_pending:true})));
+  await turn();
+  assert.deepEqual(livePnl(ui).map(p => p.value),["—","−$0.50","—"]);
+  assert.equal(ui.writes().length,0);
+});
+
 test("shared external sales show wallet shares once, unknown reads stay unknown, and review has no sell action", async () => {
   const ui = setup();
   const row = {title:"BTC 目标", outcome:"Yes", leader_names:["Tsamam","Berkaja"],
@@ -169,6 +261,8 @@ test("shared external sales show wallet shares once, unknown reads stay unknown,
       cash:8227710,qty:52160000,leader_name:"归属待核对"}]};
   ui.reads()[0].resolve(reply(view)); await turn();
   const cells = () => walk(ui.nodes.get("copy-live-review-rows"));
+  assert.deepEqual(livePnl(ui).map(p => p.value), ["—","—","+$0.0001"]);
+  assert.match(livePnl(ui)[1].note,/暂无已核实持仓/);
   assert.equal(positionButton(ui), undefined);
   assert.equal(cells().filter(el => el.textContent === "0.004408 份").length, 1);
   assert.ok(cells().some(el => el.textContent === "Tsamam、Berkaja"));
@@ -202,6 +296,58 @@ test("only an actual live position has an exit action, missing floating PnL rema
   const cells=walk(ui.nodes.get("copy-live-holdings"));
   assert.equal(cells.find(n=>n.tag==="strong").textContent,"—");
   assert.ok(cells.some(n=>n.textContent==="暂无最新买价"));
+});
+
+test("sub-lot live positions keep their source and PnL, while exactly one lot stays in the main table", async () => {
+  const ui = setup();
+  const dust = {...position, qty:9_999, basis:5_000, floating_pnl:-250, mark_price:475_000};
+  const other = {...position, leader:"0x" + "42".repeat(20), leader_name:"Berkaja", qty:10_000};
+  ui.reads()[0].resolve(reply({...held([dust], {realized_pnl:0}), all_positions:[dust, other]}));
+  ui.paperReads()[0].resolve(reply(paperState([{...paperPosition, shares:9_999}])));
+  await turn();
+
+  const main = ui.nodes.get("copy-live-holdings");
+  const details = ui.nodes.get("copy-live-dust");
+  const dustTable = ui.nodes.get("copy-live-dust-holdings");
+  assert.equal(details.hidden, false);
+  assert.ok(!details.open);
+  assert.match(ui.nodes.get("copy-live-dust-summary").textContent, /不可卖零头.*1 笔/);
+  assert.match(textOf(main), /Berkaja/);
+  assert.match(textOf(main), /0\.01 份/);
+  assert.doesNotMatch(textOf(main), /Tsamam/);
+  assert.equal(positionButton(ui).disabled, false);
+  assert.match(textOf(dustTable), /Tsamam/);
+  assert.doesNotMatch(textOf(dustTable), /Berkaja/);
+  for (const value of [dust.title, "Yes", "0.009999 份", "$0.00475", "$0.005", "47.5¢"]) {
+    assert.ok(textOf(dustTable).includes(value), value);
+  }
+  assert.ok(!walk(dustTable).some(el => el.tag === "button"));
+  assert.deepEqual(livePnl(ui).map(p => p.value), ["−$0.00025", "−$0.00025", "$0.00"]);
+  assert.match(textOf(ui.nodes.get("copy-holdings")), /模拟测试.*模拟卖出/);
+  assert.equal(ui.writes().length, 0);
+});
+
+test("dust-only positions remain inspectable across polling and the group disappears after settlement", async () => {
+  const ui = setup();
+  const dust = {...position, qty:1, basis:1, floating_pnl:0};
+  ui.reads()[0].resolve(reply(held([dust]))); await turn();
+  const main = ui.nodes.get("copy-live-holdings");
+  const details = ui.nodes.get("copy-live-dust");
+  assert.equal(main.hidden, true);
+  assert.equal(details.hidden, false);
+  details.open = true;
+
+  ui.cycle();
+  ui.reads().at(-1).resolve(reply(held([dust, {...dust, token:"456", qty:2}]))); await turn();
+  assert.equal(details.open, true);
+  assert.match(ui.nodes.get("copy-live-dust-summary").textContent, /2 笔/);
+  assert.match(textOf(ui.nodes.get("copy-live-dust-holdings")), /0\.000002 份/);
+
+  ui.cycle(); ui.reads().at(-1).resolve(reply(held([]))); await turn();
+  assert.equal(details.hidden, true);
+  assert.equal(main.hidden, false);
+  assert.match(textOf(main), /暂无实盘跟单持仓/);
+  assert.equal(ui.writes().length, 0);
 });
 
 test("live and paper holdings share columns and use their own quote units and exposure", async () => {

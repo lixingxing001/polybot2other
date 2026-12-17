@@ -2821,7 +2821,8 @@ function selectedAccountMetrics(data = latestStatus) {
 }
 
 function isCrossingPaperStrategy(id) {
-  return /^(?:experiment:)?MAIN_OPTIMIZED_CROSSING(?:_20)?$/.test(id);
+  // 两类独立候选共用模拟账户切换和缺失数据保护，禁止回退到主账户。
+  return /^(?:experiment:)?MAIN_OPTIMIZED_(?:CROSSING(?:_20)?|CALIBRATED)$/.test(id);
 }
 
 function isForecastPaperStrategy(id) {
@@ -3470,6 +3471,36 @@ function crossingBudgetReason(stats, rules) {
   return `24 小时亏损额度剩 ${fmtMoneyCell(stats.loss_remaining)}，不足每笔 ${fmtMoneyCell(rules.stake_dollars)}${resume}`;
 }
 
+function calibratedPaperCard(account, variant) {
+  const s = account.calibration || {}, latest = s.latest, rules = account.rules || {};
+  const metrics = variant?.metrics || {}, pending = (account.pending || []).length;
+  const count = value => fmtNumberCell(value, 0);
+  const pct = value => toNumber(value) == null ? "待校准" : fmtPctCell(value * 100);
+  const points = value => toNumber(value) == null ? "待采样" : (value > 0 ? "+" : "") + fmtNumberCell(value * 100, 2) + "¢";
+  const complete = [s.brier, s.base_brier, s.market_brier].every(value => toNumber(value) != null);
+  const comparison = s.validation < s.min_validation || !complete
+    ? "验证样本积累中"
+    : s.brier < Math.min(s.base_brier, s.market_brier) ? "校准误差低于两项基准" : "尚未同时优于两项基准";
+  const marks = (s.marks || []).map(m =>
+    `${count(m.seconds)} 秒 ${points(m.clv)}（${count(m.samples)} 笔）`).join(" · ");
+  const reason = variant?.last_error || variant?.independent_runtime?.settlement_error ||
+    (pending ? "模拟订单传输或确认中" : account.last_event?.message || "等待新行情");
+  return `<div class="managed-strategy-card paper-execution-account" data-state="${pending ? "confirming" : "ready"}">
+    <div class="managed-strategy-title"><strong>${safe(variant?.combo || account.name)}</strong><span>仅模拟</span></div>
+    <p>本金 ${fmtMoneyCell(metrics.initial_balance)} · 每笔含费最多 ${fmtMoneyCell(rules.stake_dollars)} · 最多 ${count(rules.max_open_trades)} 仓</p>
+    <small>24 小时亏损额度 ${fmtMoneyCell(rules.max_daily_loss)} · 现金 ${fmtMoneyCell(metrics.cash_balance)} · 已实现 ${fmtSignedMoneyCell(metrics.realized_pnl)}</small>
+    <p class="paper-execution-reason">${safe(reason)}</p>
+    <small>首个信号 ${count(s.observed)} 场 · 训练组已结 ${count(s.training)} 场（至少 ${count(s.min_training)}）</small>
+    ${latest ? `<small>最近首报 ${latest.side === "Up" ? "看涨" : "看跌"} · 原分数 ${pct(latest.score)} · 校准 ${pct(latest.probability)} · 盘口 ${pct(latest.midpoint)}</small>` : ""}
+    <p>独立验证 ${count(s.validation)} 场 · ${comparison}</p>
+    ${complete ? `<small>Brier 越低越好 · 校准 ${fmtNumberCell(s.brier)} · 原始 ${fmtNumberCell(s.base_brier)} · 盘口 ${fmtNumberCell(s.market_brier)}</small>
+    <small>平均校准概率 ${pct(s.mean_probability)} · 实际命中 ${pct(s.hit_rate)} · 验证组成交已结 ${count(s.validation_fills)} 笔 ${s.validation_fills ? fmtSignedMoneyCell(s.validation_net) : ""}</small>`
+    : `<small>校准后按官方结果评分，满 ${count(s.min_validation)} 场再比较。验证组不参与训练。</small>`}
+    <small>成交后 CLV · 每份中间价相对成交均价的变化</small>
+    <small>${marks || "等待首次模拟成交"}</small>
+    <button class="table-action" type="button" data-crossing-account="${safe(account.strategy_id)}">查看模拟账户</button></div>`;
+}
+
 function crossingPaperCard(account, variant) {
   const metrics = variant?.metrics || {}, rules = account.rules || {};
   const stats = account.crossing || variant?.paper_execution?.crossing || {};
@@ -3519,7 +3550,7 @@ function renderPaperExecution(runtime = {}) {
   document.getElementById("paper-execution-accounts").innerHTML = accounts.map(a => {
     if (isCrossingPaperStrategy(a.strategy_id)) {
       const variant = runtime.strategy_experiments?.variants?.find(row => row.variant_id === a.strategy_id);
-      return crossingPaperCard(a, variant);
+      return a.strategy_id === "MAIN_OPTIMIZED_CALIBRATED" ? calibratedPaperCard(a, variant) : crossingPaperCard(a, variant);
     }
     const r = a.rules || {}, c = a.counts || {}, event = a.last_event || {};
     const pending = (a.pending || []).length;

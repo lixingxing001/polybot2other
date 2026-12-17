@@ -173,17 +173,7 @@
       ["已买入成本", money(a.basis), "待买预留 " + money(a.reserved)],
       ["当前跟随比例", total ? number(100 * rules.deploy / total, 4) + "%" : "—", "对方总资产 " + money(total || null)],
     ];
-    const key = JSON.stringify(metrics);
-    if (cache.get("metrics") !== key) {
-      cache.set("metrics", key);
-      byId("metrics").replaceChildren(...metrics.map(([label, figure, detail, pnl]) => {
-        const box = node("div");
-        const amount = node("strong", figure);
-        amount.className = profitColor(pnl);
-        box.append(node("span", label), amount, node("small", detail));
-        return box;
-      }));
-    }
+    renderMetrics("metrics", metrics);
     byId("counts").textContent = "观察到 " + c.tracked + " 笔 · 已跟到 " + c.matched + " 笔 · 待处理 " + c.waiting + " 笔";
     table("decisions", ["市场 / 方向","对方成交","发现时间 / 延迟","目标金额或份额","我的模拟成交","结果"], d.recent, (r) => {
       const avg = r.filled ? r.gross * scale / r.filled : null;
@@ -493,11 +483,7 @@
       ["单一市场上限", precise(d.limits?.market_cap)], ["相关方向上限", precise(d.limits?.group_cap)],
       ["跟随比例", ratio]
     ];
-    byId("live-metrics").replaceChildren(...metrics.map(([label, value]) => {
-      const box = node("div");
-      box.append(node("span", label), node("strong", value));
-      return box;
-    }));
+    renderMetrics("live-metrics", metrics);
     byId("live-plan").textContent = liveBudgetRules(d) + firstBuyRule + sellRule;
     const details = [];
     if (Number.isSafeInteger(d.budget_basis)) details.push("当前跟单本金 " + precise(d.budget_basis) + "。");
@@ -523,16 +509,26 @@
     const execution = liveSnapshot?.execution;
     const realized = execution?.realized_pnl;
     const positions = execution?.positions;
-    const fullyPriced = !execution?.positions_pending && Array.isArray(positions) && positions.every(p => Number.isSafeInteger(p.floating_pnl));
+    // positions 只含所选账户已核实的持仓。归属待核对时可展示已知部分，但不能把尚未核实的空列表当成零盈亏。
+    const pending = execution?.positions_pending;
+    const reviewCount = pending ? liveSnapshot.position_reviews?.filter(r => r.leaders?.includes(selectedLeader)).length : 0;
+    const pendingNote = reviewCount ? `本账户有 ${reviewCount} 个市场待核对，未计入` : "未计入待核对部分";
+    const fullyPriced = Array.isArray(positions) && (!pending || positions.length > 0) &&
+      positions.every(p => Number.isSafeInteger(p.floating_pnl));
     const floating = fullyPriced ? positions.reduce((sum, p) => sum + p.floating_pnl, 0) : null;
+    const markNote = !Array.isArray(positions) ? "等待核对实盘持仓" :
+      pending && !positions.length ? "持仓待核对，暂无已核实持仓" :
+      fullyPriced ? "" : "持仓缺少有效买价";
     const total = Number.isSafeInteger(realized) && Number.isSafeInteger(floating) ? realized + floating : null;
     const ledgerNote = Number.isSafeInteger(realized) ? "" : "等待核对实盘账本";
-    const markNote = execution?.positions_pending ? "钱包持仓或成本归属待核对" : !Array.isArray(positions) ? "等待核对实盘持仓" : fullyPriced ? "" : "持仓缺少有效买价";
-    const cached = execution && !fresh ? "上次读取 " + when(liveSnapshot.as_of) : "";
+    const cached = execution && !fresh ? "上次读取 " + when(liveSnapshot.as_of) + " · " : "";
     renderMetrics("live-pnl", [
-      ["总盈亏", profit(total), cached || ledgerNote || markNote || "已实现盈亏 ＋ 持仓浮动盈亏", total],
-      ["持仓浮动盈亏", profit(floating), cached || markNote || "按买一估值，未扣未来卖出费", floating],
-      ["已实现盈亏", profit(realized), cached || ledgerNote || (execution?.positions_pending ? "已入账部分，待核对成交另列" : "卖出或官方结算时计入，已扣成交费"), realized],
+      [pending ? "已核实盈亏小计" : "总盈亏", profit(total),
+        cached + (ledgerNote || markNote || (pending ? pendingNote : "已实现盈亏 ＋ 持仓浮动盈亏")), total],
+      ["持仓浮动盈亏", profit(floating),
+        cached + (markNote || (pending ? "仅计已核实持仓，未扣卖出费" : "按买一估值，未扣未来卖出费")), floating],
+      ["已实现盈亏", profit(realized),
+        cached + (ledgerNote || (pending ? "已入账部分，待核对成交另列" : "卖出或官方结算时计入，已扣成交费")), realized],
     ]);
   }
 

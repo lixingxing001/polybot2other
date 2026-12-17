@@ -468,6 +468,15 @@ def test_watched_pullback_survives_restart_fills_once_and_keeps_original_trainin
     case.clock.now += 14
     bot._poll_once()
     assert all(e.store.open_trade_count() == 1 for e in bot.engines.values())
+    shadow = bot.snapshot()["pullback_shadow"]
+    assert (shadow["candidates"], shadow["learning"], shadow["comparable"]) == (1, 1, 0)
+    assert "pullback_shadow_poll" not in bot.errors
+    case.clock.now = case.base + 302
+    bot._settle_once()
+    assert bot.shadow.snapshot()["labeled"] == 1
+    bot.close()
+    restarted = case.build(ready=True)
+    assert restarted.shadow.snapshot() == {**shadow, "labeled": 1}
 
 
 @pytest.mark.parametrize("reason, advance, spot", [

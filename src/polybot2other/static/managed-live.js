@@ -26,7 +26,7 @@
   };
   const key=()=>accountScope==="main"?"MAIN":parseAccountScope(accountScope).variantId||"MAIN";
   const firstStrongSelected=()=>key()===FIRST_STRONG_ID;
-  const crossingSelected=()=>/^MAIN_OPTIMIZED_CROSSING(?:_20)?$/.test(key());
+  const crossingSelected=()=>/^MAIN_OPTIMIZED_(?:CROSSING(?:_20)?|CALIBRATED)$/.test(key());
   const separatePaperWallet=id=>id===EXIT_SETTLE_ID||id===FIRST_STRONG_ID;
   const paperOnly=data=>crossingSelected()||isForecastPaperStrategy(key())||(firstStrongSelected()&&!state(data).settings?.strategies?.[FIRST_STRONG_ID]);
   const active=data=>!paperOnly(data)&&(dataView==="live"||(dataView==="auto"&&state(data).enabled===true&&state(data).settings?.strategies?.[key()]?.enabled===true));
@@ -92,7 +92,10 @@
     if(busy)return;busy=true;el("managed-live-message").textContent="正在保存设置…";
     try{const d=await post("/api/managed-live/settings",payload);acknowledged=d;latestStatus.runtime.managed_live=d;
       for(const id of Object.keys(payload.strategies||{}))el("managed-strategy-controls").querySelectorAll(`[data-live-card="${id}"] input[data-setting]`).forEach(input=>delete input.dataset.dirty);
-      el("managed-live-message").textContent="设置已保存。单笔预算用于后续新开仓，原有持仓份额保持不变。";renderAll(latestStatus,{force:true,forceChart:true});
+      const saved=d.settings?.strategies?.MAIN_OPTIMIZED;
+      el("managed-live-message").textContent=payload.strategies?.MAIN_OPTIMIZED?.stake_dollars!=null&&saved?.principal_dollars!=null
+        ?`主账户（优化版）已保存。模拟和实盘新开仓每笔含费最多 ${amount(saved.stake_dollars)}，本金上限 ${amount(saved.principal_dollars)}。已有持仓不变。`
+        :"设置已保存。单笔预算用于后续新开仓，原有持仓份额保持不变。";renderAll(latestStatus,{force:true,forceChart:true});
     }catch(error){el("managed-live-message").textContent=error.message;}finally{busy=false;if(latestStatus)render(latestStatus);}
   }
   async function resetLossLimit(id){
@@ -121,6 +124,7 @@
       <div class="managed-strategy-title"><strong>${esc(name)}</strong><label class="managed-small-switch"><input type="checkbox" data-live-toggle="${id}" aria-label="${esc(name)}实盘开关"><span>允许实盘开仓</span></label></div>
       <div class="managed-inputs"><label>每笔金额（${separatePaperWallet(id)?"仅实盘":"Paper / 实盘共用"}，含费）<div><span>$</span><input type="number" min="0.1" step="0.1" data-setting="stake_dollars" aria-label="${esc(name)}每笔金额"></div></label><button type="button" data-live-save="${id}">保存</button></div>
       <details><summary>风险设置（${separatePaperWallet(id)?"仅实盘":"Paper / 实盘共用"}）</summary><label>最多持仓（含待确认）<input type="number" min="1" max="${id===FIRST_STRONG_ID?2:10}" step="1" data-setting="max_open_trades" aria-label="${esc(name)}最多持仓"></label><label>24 小时亏损限额（$）<input type="number" min="0" step="1" data-setting="max_daily_loss" aria-label="${esc(name)}每日亏损限额"></label>
+      ${id==="MAIN_OPTIMIZED"?`<label>策略本金上限（$）<input type="number" min="0.1" max="1000000" step="0.01" data-setting="principal_dollars" aria-label="${esc(name)}策略本金上限"></label><small>仅限制新开仓，模拟和实盘各用自己的余额，不改历史盈亏。</small>`:""}
       <button type="button" data-live-reset-loss="${id}" aria-label="${esc(name)}重置亏损限额" title="按已保存的限额，从现在重新统计本策略实盘亏损；历史盈亏和持仓保留。">重置亏损限额</button><small class="managed-loss-reset-note" data-live-loss-reset-note></small>
       </details>${id===EXIT_SETTLE_ID?'<small>Paper 沿用候选账户，每笔 $5。实盘按此处设置开仓。</small>':""}<small class="managed-card-state" data-live-card-state></small>${id===FIRST_STRONG_ID?paperDetails+accountButtons:""}</div>`).join("")+(paper&&!strongLive?`
       <div class="managed-strategy-card" data-first-strong-card>
@@ -182,7 +186,7 @@
     const cashDetail=s.reason==="真实可用余额不足本笔含费预算"&&wallet.available!=null
       ?`：可用 ${amount(wallet.available)}（余额 ${amount(wallet.balance)} − 预留 ${amount(wallet.reserved)}），本笔预算 ${amount(r?.settings?.stake_dollars)}`:"";
     const capital=r?.capital;
-    const budget=capital?` · 独立本金 ${amount(capital.principal)}，可用于开仓 ${amount(capital.spendable)}，每笔含费最多 ${amount(capital.max_order)}${capital.pending_redemption>0?`，待兑付到账 ${amount(capital.pending_redemption)}`:""}`:"";
+    const budget=capital?` · 本金上限 ${amount(capital.principal)}，可用于开仓 ${amount(capital.spendable)}，每笔含费最多 ${amount(capital.max_order)}${capital.pending_redemption>0?`，待兑付到账 ${amount(capital.pending_redemption)}`:""}`:"";
     put("[data-execution-reason]",(s.reason||"等待服务更新")+cashDetail+budget);
     put("[data-execution-time]",`最近检查 ${s.checked_at?at(s.checked_at):"等待首次检查"}`);
     put("[data-execution-duration]",s.state==="blocked"?`已持续 ${duration}`:"");

@@ -18,6 +18,7 @@ import time
 
 from . import main_r1_paper as r1
 from .kelly_entry import POLICY as ENTRY_POLICY, EntryWatches, plan_watch, review_watch
+from .kelly_pullback_shadow import PullbackShadow
 from .main_r1_feed import R1TrialFeed
 from .main_r1_execution import _fee_safe_ceiling
 from .managed_live_client import number
@@ -104,7 +105,8 @@ def fingerprint():
     directory = Path(__file__).parent
     # The observer runs in a separate image and never enters the three formal wallets' decisions.
     for filename in ("kelly_paper.py", "kelly_model.py", "kelly_execution.py", "kelly_web.py",
-                     "paper_kelly_budget_policy.py", "split_settings.py", "kelly_entry.py", "main_r1_feed.py"):
+                     "paper_kelly_budget_policy.py", "split_settings.py", "kelly_entry.py", "main_r1_feed.py",
+                     "kelly_pullback_shadow.py"):
         result["source_sha256"]["src/polybot2other/" + filename] = hashlib.sha256(
             (directory / filename).read_bytes()).hexdigest()
     return result
@@ -115,7 +117,8 @@ def campaign(root, config, now):
     frozen = {"config": validate_config(config), "runtime": fingerprint(), "model_policy": POLICY_VERSION,
               "execution_policy": r1.POLICY, "risk_template": r1.RISK_TEMPLATE,
               "accounts": {k: {"label": v[0], "fraction": v[1]} for k, v in ACCOUNTS.items()},
-              "signal_family": "MAIN", "opportunity_policy": "first-main-signal-with-spot-confirmed-pullback-v3"}
+              "signal_family": "MAIN", "opportunity_policy": "first-main-signal-with-spot-confirmed-pullback-v3",
+              "shadow_policy": "paired-pullback-repricing-v1"}
     digest = hashlib.sha256(json.dumps(frozen, sort_keys=True, allow_nan=False).encode()).hexdigest()
     path = root / "campaign.json"
     if path.exists():
@@ -152,6 +155,7 @@ class KellyRunner:
         self.limit_file = Path(limit_file)
         self.threads, self.wallets, self.engines = [], {}, {}
         self.feed = self.exchange = self.model = self.writer_lock = None
+        self.shadow = None
         self._started = self._closed = False
         self.lock = threading.RLock()
         self.poll_local = threading.local()
@@ -170,6 +174,9 @@ class KellyRunner:
             self.resolver = resolver_factory(self.settings, self.feed.references)
             self.model = (model_factory or KellyModel)(self.root/"probabilities.sqlite3", clock=clock)
             self.watches = EntryWatches(self.model)
+            self.shadow = PullbackShadow(self.root/"pullback-shadow.sqlite3", started_at=clock(),
+                                         min_edge=self.settings.min_edge,
+                                         policy=ExecutionPolicy(**self.run["execution_policy"]))
             engine_factory = engine_factory or KellyExecution
             for name, ident in zip(ACCOUNTS, (KEY_FIXED, KEY_010, KEY_025)):
                 path = self.root/name/"paper.sqlite3"
@@ -280,6 +287,9 @@ class KellyRunner:
         with self.lock:
             self.latest_opportunity = deepcopy(opportunity)
         completed = True
+        if opportunity.get("entry_policy") == ENTRY_POLICY:
+            self._shadow_call("capture", self.shadow.capture, frame, info, opportunity, self.clock())
+            completed = "pullback_shadow_capture" not in self.errors
         for name, engine in self.engines.items():
             try:
                 engine.submit_opportunity(frame, info, opportunity)
@@ -290,6 +300,21 @@ class KellyRunner:
                 LOG.error("Kelly %s opportunity failed (%s)", name, type(exc).__name__)
         self.last_step = self.clock()
         return completed
+
+    def _shadow_call(self, key, method, *args):
+        # A research-ledger failure must never replay or suppress a formal wallet's order.
+        key = "pullback_shadow_" + key
+        try:
+            result = method(*args)
+        except Exception as exc:
+            with self.lock:
+                if key not in self.errors:
+                    LOG.exception("Kelly pullback comparison unavailable (%s)", key)
+                self.errors[key] = type(exc).__name__
+            return None
+        with self.lock:
+            self.errors.pop(key, None)
+        return result
 
     def _drive(self):
         while not self.stop.is_set():
@@ -309,6 +334,8 @@ class KellyRunner:
                     engine.poll(); self.errors.pop(name+"_poll", None)
                 except Exception as exc:
                     self.errors[name+"_poll"] = type(exc).__name__
+            self._shadow_call("poll", self.shadow.poll, self.poll_local.frame, self.clock(),
+                              getattr(self.feed, "request_arrival_book", None))
         finally:
             del self.poll_local.frame
 
@@ -342,6 +369,13 @@ class KellyRunner:
                     engine.store.settle_round_outcome(rid, result["outcome"], self.clock(),
                         result.get("final_price"), result.get("target_price"), "polymarket_official")
         self.retry = {k: v for k, v in self.retry.items() if k in due}
+        self._shadow_call("settlement", self._settle_shadow, now)
+
+    def _settle_shadow(self, now):
+        for rid in self.shadow.pending_labels(now):
+            row = self.model.get(rid)
+            if row and row["outcome"] is not None and row["label_source"] == "Gamma:outcomePrices":
+                self.shadow.settle(rid, row["outcome"], row["label_observed_at"], row["label_source"])
 
     def _settle(self):
         while not self.stop.is_set():
@@ -468,7 +502,8 @@ class KellyRunner:
             "errors": dict(self.errors), "feed": {"ready": ready, "error": frame.error,
                 "round_id": getattr(frame.market, "round_id", None), "last_error": self.feed.last_error},
             "last_signal": deepcopy(self.last_signal), "model": model, "latest_opportunity": opportunity,
-            "accounts": accounts, "comparison": self._comparison(), "entry_watch": self.watches.snapshot()}
+            "accounts": accounts, "comparison": self._comparison(), "entry_watch": self.watches.snapshot(),
+            "pullback_shadow": self._shadow_call("snapshot", self.shadow.snapshot)}
 
     def close(self):
         if self._closed:
@@ -485,6 +520,8 @@ class KellyRunner:
             wallet.store.conn.close()
         if self.model is not None:
             self.model.close()
+        if self.shadow is not None:
+            self.shadow.close()
         if self.exchange is not None:
             self.exchange.close()
         if self.writer_lock is not None:

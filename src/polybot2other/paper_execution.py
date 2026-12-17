@@ -16,8 +16,9 @@ import threading
 import time
 
 from .managed_live_client import fee_amount, maximum_fee_ratio
+from .managed_live_store import OPTIMIZED_LIVE, optimized_budget
 from .managed_live_book import market_book_key
-from .experiments import (CROSSING_PAPER_NAMES, FORECAST_LIMIT_060_PAPER_ID,
+from .experiments import (CALIBRATED_PAPER_ID, CALIBRATED_PAPER_NAME, CROSSING_PAPER_NAMES, FORECAST_LIMIT_060_PAPER_ID,
                           FORECAST_LIMIT_CONTROL_PAPER_ID, FORECAST_PAPER_NAMES)
 from .models import MarketRound, Signal
 from .shared_market_inputs import quote_error
@@ -29,7 +30,8 @@ NAMES = {"MAIN": "主账户", "MAIN_TP_SL": "主账户止盈止损",
          "MAIN_OPTIMIZED": "主账户（优化版）", "MAIN_ADAPTIVE": "主账户自适应成长版",
          "MAIN_OPTIMIZED_FAST": "主账户（优化极速赚钱版）",
          "MAIN_OPTIMIZED_PLUS": "主账户（优化进阶版）",
-         "VALUE_CONFIRM_V1": "价值确认 V1", **CROSSING_PAPER_NAMES, **FORECAST_PAPER_NAMES}
+         "VALUE_CONFIRM_V1": "价值确认 V1", CALIBRATED_PAPER_ID: CALIBRATED_PAPER_NAME,
+         **CROSSING_PAPER_NAMES, **FORECAST_PAPER_NAMES}
 
 
 @dataclass(frozen=True)
@@ -204,11 +206,29 @@ class PaperExecution:
             base_settings,
             self.risk,
             feed,
-            lambda: self.store.account()["cash_balance"],
+            self._signal_cash,
             lambda: {},
             adaptive_model=getattr(self.bot, "adaptive_model", None),
             execution_mode="paper",
         )
+
+    def _optimized_capital(self, rule, risk=None):
+        # 本金是开仓上限，不调整模拟账本的初始资金、余额或历史盈亏。
+        with self.store._lock:
+            account = self.store.account()
+            if "principal_dollars" not in rule:
+                # 兼容仅有模拟账本、没有共享本金字段的历史回放。
+                rule = {**rule, "principal_dollars": account["initial_balance"]}
+            usage = risk if risk is not None else self.risk.risk_usage(self.strategy_id)
+            capital = optimized_budget(rule, account["realized_pnl"], self.pending_cash(), usage["loss_exposure"])
+            capital["spendable"] = min(capital["available"], account["cash_balance"])
+            return capital
+
+    def _signal_cash(self):
+        if self.strategy_id == OPTIMIZED_LIVE:
+            rule = self.config_reader()["strategies"][self.strategy_id]
+            return self._optimized_capital(rule)["spendable"]
+        return self.store.account()["cash_balance"]
 
     def _evaluate(self, rule, frame, info):
         return self.signals.evaluate(self.strategy_id, rule, frame.market, frame.reference,
@@ -348,6 +368,8 @@ class PaperExecution:
         _, blocked = self._loss_budget(rule, daily, risk["loss_exposure"])
         if blocked:
             return "本策略剩余亏损额度不足以覆盖本笔预算和已有持仓风险"
+        if self.strategy_id == OPTIMIZED_LIVE and rule["stake_dollars"] > self._optimized_capital(rule, risk)["available"]:
+            return "主账户优化版模拟本金剩余额度不足本笔含费预算"
         if self.store.account()["cash_balance"]+.000001 < rule["stake_dollars"]:
             return "模拟可用资金不足整笔预算（待确认和待领取资金不可复用）"
         return None
@@ -438,6 +460,7 @@ class PaperExecution:
         block = self._entry_block(market, signal.side, rule)
         if block: raise ValueError(block)
         if (self.strategy_id in FORECAST_PAPER_NAMES or self.strategy_id in CROSSING_PAPER_NAMES
+                or self.strategy_id == CALIBRATED_PAPER_ID
                 or self.strategy_id in {"MAIN_ADAPTIVE", "MAIN_OPTIMIZED_FAST", "MAIN_OPTIMIZED_PLUS"}):
             # Bind the exact final score and raw provenance, not the earlier candidate.
             signal = again
@@ -467,7 +490,15 @@ class PaperExecution:
         with self.store._lock, self.store.conn:
             if now >= market.ends_at: raise ValueError("市场已结束，取消本次提交")
             if self.pending(): raise ValueError("已有模拟订单等待确认")
-            if self.strategy_id in CROSSING_PAPER_NAMES and action == "BUY":
+            if self.strategy_id == OPTIMIZED_LIVE and action == "BUY":
+                # 盘口和信号复查期间可能保存了新预算，不能按旧金额扣款。
+                current = self.config_reader()
+                saved = current["strategies"][self.strategy_id]
+                if current["revision"] != revision or amount != saved["stake_dollars"]:
+                    raise ValueError("金额或风险设置已变化，取消原模拟预算预留")
+                block = self._entry_block(market, signal.side, saved)
+                if block: raise ValueError(block)
+            if (self.strategy_id in CROSSING_PAPER_NAMES or self.strategy_id == CALIBRATED_PAPER_ID) and action == "BUY":
                 # 在同一预留事务中复核，防止并行信号越过单仓或滚动亏损额度。
                 block = self._entry_block(market, signal.side, self.config_reader()["strategies"][self.strategy_id])
                 if block: raise ValueError(block)
@@ -733,11 +764,15 @@ class PaperExecution:
             counts = dict(self.store.conn.execute("SELECT phase,count(*) FROM paper_sim_orders GROUP BY phase").fetchall())
             events = [dict(x) for x in self.store.conn.execute("SELECT * FROM paper_sim_events ORDER BY id DESC LIMIT 8")]
         rules = self.config_reader()["strategies"][self.strategy_id]
+        optimized = self.strategy_id == OPTIMIZED_LIVE
         return {"enabled": True, "strategy_id": self.strategy_id, "name": NAMES[self.strategy_id], "version": VERSION,
+                **({"capital": self._optimized_capital(rules)} if optimized else {}),
                 "started_at": run["started_at"], "policy": asdict(self.policy), "rules": rules,
                 "last_event": dict(self.last_event), "counts": counts, "events": events,
                 "pending": [{k: x.get(k) for k in ("order_id", "action", "phase", "due_at", "amount", "limit")} for x in self.pending()],
-                "pending_settlement_cash": self.pending_cash(), "capital_scope": "独立 $100 模拟钱包；不与其他策略共用资金"}
+                "pending_settlement_cash": self.pending_cash(),
+                "capital_scope": ("模拟与实盘共用本金和单笔上限，现金和盈亏独立核算" if optimized
+                                  else "独立 $100 模拟钱包；不与其他策略共用资金")}
 
 
 class PaperExecutionService:
@@ -759,7 +794,8 @@ class PaperExecutionService:
             if key not in NAMES: continue
             def config_reader(strategy_id=key, strategy_bot=bot):
                 # 这些独立候选使用自己的模拟风险参数。
-                paper_only = strategy_id in FORECAST_PAPER_NAMES or strategy_id in CROSSING_PAPER_NAMES
+                paper_only = (strategy_id in FORECAST_PAPER_NAMES or strategy_id in CROSSING_PAPER_NAMES
+                              or strategy_id == CALIBRATED_PAPER_ID)
                 config = {"revision": 1, "strategies": {}} if paper_only else manager.store.config()
                 if strategy_id in config.get("strategies", {}):
                     return config
@@ -777,6 +813,9 @@ class PaperExecutionService:
                 }
                 return {**config, "strategies": strategies}
             engine_type = PaperExecution
+            if key == CALIBRATED_PAPER_ID:
+                from .calibrated_paper import CalibratedPaperExecution
+                engine_type = CalibratedPaperExecution
             if key in CROSSING_PAPER_NAMES:
                 from .crossing_policy import CrossingPaperExecution
                 engine_type = CrossingPaperExecution
@@ -784,18 +823,21 @@ class PaperExecutionService:
                 from .forecast_execution import ForecastPaperExecution
                 engine_type = ForecastPaperExecution
             exchange = manager.exchange
-            info_reader = exchange.market_info
-            market_book_reader = None
-            if key in CROSSING_PAPER_NAMES and not all(callable(getattr(exchange, name, None))
+            public_only = key in CROSSING_PAPER_NAMES or key == CALIBRATED_PAPER_ID
+            if public_only and not all(callable(getattr(exchange, name, None))
                     for name in ("paper_market_info", "paper_rest_book")):
                 # 缺少公开读取接口时留待行情恢复，不能回退到会加载钱包的接口。
                 bot.paper_execution = None
                 continue
-            if (key in {"MAIN", "MAIN_OPTIMIZED", "MAIN_OPTIMIZED_FAST"} or key in CROSSING_PAPER_NAMES) and hasattr(exchange, "paper_rest_book"):
+            if public_only or (key in {"MAIN", "MAIN_OPTIMIZED", "MAIN_OPTIMIZED_FAST"} and hasattr(exchange, "paper_rest_book")):
                 info_reader = exchange.paper_market_info
                 market_book_reader = exchange.paper_rest_book
+            else:
+                info_reader = exchange.market_info
+                market_book_reader = None
             engine = engine_type(bot, key, owner.settings, frame_reader=manager.market_input_snapshot,
-                info_reader=info_reader, book_reader=exchange.rest_book, market_book_reader=market_book_reader,
+                info_reader=info_reader, book_reader=None if key == CALIBRATED_PAPER_ID else exchange.rest_book,
+                market_book_reader=market_book_reader,
                 config_reader=config_reader, feed=manager.feed, policy=policy)
             bot.paper_execution = engine
             self.engines[key] = engine

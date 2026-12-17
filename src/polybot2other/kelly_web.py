@@ -55,6 +55,51 @@ def _metric(label, value, note=None):
             + (f'<small>{_text(note)}</small>' if note else "") + '</div>')
 
 
+def _pullback_shadow_panel(shadow):
+    if not shadow:
+        return ""
+    comparable = shadow.get("comparable")
+    has_pairs = _number(comparable) and comparable > 0
+    rows = []
+    for arm in shadow.get("rows") or []:
+        if not isinstance(arm, dict):
+            continue
+        rows.append(
+            f'<tr><th scope="row">{_text(arm.get("label") or "—")}</th>'
+            f'<td>{_fmt(arm.get("settled_trades"), 0)}</td>'
+            f'<td>{_percent(arm.get("win_rate"), fraction=False) if has_pairs else "—"}</td>'
+            f'<td>{_signed_money(arm.get("realized_pnl")) if has_pairs else "—"}</td>'
+            f'<td>{_money(arm.get("max_drawdown")) if has_pairs else "—"}</td></tr>'
+        )
+    latest = _dict(shadow.get("latest"))
+    if latest:
+        side = {"Up": "看涨", "Down": "看跌"}.get(latest.get("side"), "—")
+        last = (f'<p class="caption">最近到价 {_time(latest.get("at"))}（北京）· {side}'
+                f' · 首报保守概率 {_percent(latest.get("origin_p"))}'
+                f' · 到价保守概率 {_percent(latest.get("p_conservative"))}'
+                f' · 训练 {_fmt(latest.get("training_markets"), 0)} 场'
+                f' · 前向验证 {_fmt(latest.get("validation_markets"), 0)} 场'
+                f' · {_text(latest.get("reason") or "等待评估")}</p>')
+    else:
+        last = '<p class="caption">等待启动后的首次回调到价。</p>'
+    cap = shadow.get("max_budget")
+    budget = f"两组预算相同，单笔最高 {_money(cap)}，同时受页面设置的额度约束。" if _number(cap) else "两组预算相同。"
+    note = ("胜率按各组已结成交计算。配对样本少时，盈亏差距仍待验证。"
+            if has_pairs else "尚无已结配对样本，暂时无法判断重估效果。")
+    return f'''<section class="panel" aria-label="到价重估对照"><div class="section-title">
+      <h2>到价重估 · 前向模拟</h2><span class="muted">{_time(shadow.get("start_at"))} 开始（北京）</span></div>
+      <p>首次出现可成交的回调盘口时，比较沿用首报概率和按到价行情重估两种做法。{budget}重估通过前向验证后开始配对。</p>
+      <div class="probability-grid comparison-counts">
+      {_metric("回调到价场次", _fmt(shadow.get("candidates"), 0))}
+      {_metric("已获官方结果", _fmt(shadow.get("labeled"), 0))}
+      {_metric("同额已结配对", _fmt(comparable, 0), "两组均有成交或跳过的依据")}
+      {_metric("缺少成交证据", _fmt(shadow.get("no_evidence"), 0), "从配对结果中排除")}</div>
+      <div class="table-scroll" role="region" tabindex="0" aria-label="到价重估配对结果，可横向滚动">
+      <table><thead><tr><th>入场规则</th><th>已结成交</th><th>胜率</th><th>扣费净盈亏</th><th>最大已实现回撤</th></tr></thead>
+      <tbody>{''.join(rows) or '<tr><td colspan="5">等待两组模拟账本</td></tr>'}</tbody></table></div>
+      <p class="caption">{note}</p>{last}</section>'''
+
+
 STATE_NAMES = {
     "observing": "采样观察中", "learning": "概率验证中", "collecting": "采样观察中",
     "waiting_data": "等待有效行情", "waiting_start": "等待实验开始", "ready": "正在评估机会",
@@ -198,7 +243,8 @@ def fragment(data):
           <div class="probability-grid">{_metric("累计等价场次", _fmt(watch.get("watched"), 0))}
           {_metric("正在等价", _fmt(watch.get("waiting"), 0))}{_metric("达到买价场次", _fmt(watch.get("triggered"), 0))}
           {_metric("到期 / 反向取消", _fmt(watch.get("expired"), 0) + " / " + _fmt(watch.get("reversed"), 0))}</div>{last}</section>'''
-    return intro + entry + accounts_html + probability + common + table + diagnostics
+    shadow = _pullback_shadow_panel(_dict(data.get("pullback_shadow")))
+    return intro + entry + shadow + accounts_html + probability + common + table + diagnostics
 
 
 STYLE = """

@@ -14,7 +14,7 @@ from . import first_strong_rules as first_strong
 from .models import MarketRound
 from .managed_live_store import (ManagedLiveStore, STRATEGIES, STRATEGY_LABELS, ACTIVE_ORDER_STATES,
                                  BUDGET_ERROR, EXIT_SETTLE_LIVE, TAIL_LIVE, IncompleteFillReceipt,
-                                 OPTIMIZED_LIVE, OPTIMIZED_MAX_ORDER)
+                                 OPTIMIZED_LIVE)
 from .tail_live import TailLive
 from .managed_live_client import ManagedExchange, OrderConfirmationPending, OrderSubmissionUncertain, fee_amount, maximum_fee_ratio
 from .managed_live_signals import LiveMarketFeed, LiveSignals
@@ -364,8 +364,6 @@ class ManagedLiveAccounts:
             if block:
                 self._record_signal(key,{"side":"NO_TRADE","reason":block,"block_scope":"access"},"blocked");continue
             if time.time()<self._retry_after.get((key,market.round_id),0):continue
-            if key == OPTIMIZED_LIVE:
-                rule = {**rule, "stake_dollars": min(OPTIMIZED_MAX_ORDER, rule["stake_dollars"])}
             signal,limit=self.signals.evaluate(key,rule,market,reference,quotes,now,info,market_input=frame)
             if signal.side in ("Up","Down"):
                 try:
@@ -409,7 +407,7 @@ class ManagedLiveAccounts:
         if risk["slots"]>=rule["max_open_trades"]:return "持仓与待确认订单已达到本策略持仓数量上限"
         daily=self.store.daily_pnl(key)
         if rule["max_daily_loss"] and daily<=-rule["max_daily_loss"]:return "达到本策略每日亏损限额"
-        amount=min(OPTIMIZED_MAX_ORDER, rule["stake_dollars"]) if key == OPTIMIZED_LIVE else rule["stake_dollars"]
+        amount=rule["stake_dollars"]
         if rule["max_daily_loss"] and amount>rule["max_daily_loss"]+min(0,daily)-risk["loss_exposure"]+.000001:
             return "本策略剩余风控额度不足以覆盖本笔预算（含待确认风险）"
         if key == OPTIMIZED_LIVE and amount > self.store.optimized_capital()["available"]:
@@ -446,7 +444,7 @@ class ManagedLiveAccounts:
             return "本局方向评分未达到首个强信号门槛"
         reason=self._entry_restriction(key,rule,market,signal.side)
         if reason:return reason
-        amount=min(OPTIMIZED_MAX_ORDER, rule["stake_dollars"]) if key == OPTIMIZED_LIVE else rule["stake_dollars"]
+        amount=rule["stake_dollars"]
         token=market.up_token if signal.side=="Up" else market.down_token
         v2 = key == OPTIMIZED_LIVE and info.get("market_protocol") == "v2"
         if v2:
@@ -472,7 +470,8 @@ class ManagedLiveAccounts:
         budget=amount/(1+ratio)
         depth=sum(x["size"]*x["price"] for x in book["asks"] if x["price"]<=limit)
         if depth<budget or budget/limit<book["min_order_size"]:raise ValueError("真实盘口深度或最小成交份额不满足预算")
-        prepared=(optimized_live.prepare(self.exchange,market,token,"BUY",amount,limit,info,book) if v2
+        prepared=(optimized_live.prepare(self.exchange,market,token,"BUY",amount,limit,info,book,
+                                         buy_limit=self.store.config()["strategies"][key]["stake_dollars"]) if v2
                   else self.exchange.prepare(market,token,"BUY",amount,limit,info))
         with self._order_lock:
             current=self.store.config()
@@ -504,6 +503,9 @@ class ManagedLiveAccounts:
                 signal = replace(fresh, reason=f"首个强信号：初评 {signal.confidence:.6f}，"
                     f"提交前方向评分 {fresh.confidence:.6f}，{fresh.reason}")
             adaptive_args = {}
+            if key == OPTIMIZED_LIVE:
+                # 在实盘账本取得写锁后再核对本次信号使用的配置版本。
+                adaptive_args["settings_revision"] = revision
             if v2:
                 if time.time() >= prepared.valid_until:
                     return "签名对应的 BTC 盘口已过期，等待下一次检查"

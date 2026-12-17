@@ -4,7 +4,7 @@ import time
 from .copy_live_broker import BOOK_TTL, CopyLiveBroker
 from .copy_live_protocol import exchange_domain
 from .copy_ledger import LOT
-from .managed_live_store import OPTIMIZED_MAX_ORDER
+from .managed_live_store import finite
 from .tail_market import SCALE, units
 
 
@@ -43,7 +43,7 @@ def checked_context(info, market, token, outcome):
     return info
 
 
-def prepare(exchange, market, token, action, amount, limit, info, book, *, peer_shares=0):
+def prepare(exchange, market, token, action, amount, limit, info, book, *, peer_shares=0, buy_limit=None):
     if (not exchange.settings.live_trading_runtime_enabled or exchange.settings.live_trading_chain_id != 137
             or exchange.legacy.readiness_errors()):
         raise ValueError("BTC 实盘签名环境不匹配")
@@ -55,12 +55,14 @@ def prepare(exchange, market, token, action, amount, limit, info, book, *, peer_
         raise ValueError("BTC 实盘限价不符合市场精度")
     valid_until = min(book["source_ms"] / 1000 + BOOK_TTL, book["received_ms"] / 1000 + 2.5, market.ends_at)
     buy = action == "BUY"
-    if buy and not 0 < amount <= OPTIMIZED_MAX_ORDER:
-        raise ValueError("BTC 优化版每笔含费最多 5 美元")
+    if buy and not 0 < finite(amount) <= finite(buy_limit, .1, 10000):
+        raise ValueError("BTC 优化版买单超过已保存的单笔含费预算")
     spendable = broker._spendable(sdk, client, token, buy, info)
     if buy:
         depth = sum(units(level["size"]) for level in book["asks"] if level["price"] <= limit)
-        qty, cash, _, _ = broker._buy_quote(price, depth, minimum, units(amount), spendable, None, info)
+        qty, cash, reserved, _ = broker._buy_quote(price, depth, minimum, units(amount), spendable, None, info)
+        if not 0 < cash <= reserved <= units(amount):
+            raise ValueError("BTC 优化版签名报价含费支出超出预算")
     elif action == "SELL":
         # FAK 最多出售本持仓可签名的整份精度，尾差留在原持仓等结算。
         qty = units(amount) // LOT * LOT

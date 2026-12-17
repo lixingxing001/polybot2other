@@ -48,6 +48,10 @@ CROSSING_PAPER_NAMES = {
 }
 # 单位为美元。两组只改变滚动 24 小时可承受的净亏损，单次买入均含费最多 5 美元。
 CROSSING_LOSS_LIMITS = {CROSSING_PAPER_ID: 8.0, CROSSING_CONTROL_ID: 20.0}
+CALIBRATED_PAPER_ID = "MAIN_OPTIMIZED_CALIBRATED"
+CALIBRATED_PAPER_NAME = "主账户（优化版）· 概率校准候选"
+# 仅模拟，沿用原候选滚动 24 小时 8 美元亏损额度，独立计算占用。
+CALIBRATED_LOSS_LIMIT = 8.0
 FORECAST_PAPER_ID = "FORECAST_PAPER"
 FORECAST_PAPER_NAME = "本局方向预测"
 FORECAST_EARLY_PAPER_ID = "FORECAST_EARLY_PAPER"
@@ -80,6 +84,8 @@ class StrategyVariant:
 
     @property
     def combo(self) -> str:
+        if self.variant_id == CALIBRATED_PAPER_ID:
+            return CALIBRATED_PAPER_NAME
         if self.variant_id in CROSSING_PAPER_NAMES:
             return CROSSING_PAPER_NAMES[self.variant_id]
         if self.variant_id in FORECAST_PAPER_NAMES:
@@ -168,6 +174,11 @@ STRATEGY_VARIANTS: tuple[StrategyVariant, ...] = (
 DEPRECATED_STRATEGY_VARIANT_IDS = frozenset({"MAIN_TP_SL", "VALUE_CONFIRM_V1"})
 
 # Enabled explicitly by the Paper deployment. A blank selector preserves existing accounts.
+CALIBRATED_PAPER_VARIANT = StrategyVariant(
+    CALIBRATED_PAPER_ID, STRATEGY_FAMILY_SINGLE, ORDER_TYPE_FAK,
+    "已实现", "待前向验证", "仅模拟 · 原优化版首个信号，按官方结果校准概率，独立验证盘口与成交后价格",
+    signal_filter_mode=CALIBRATED_PAPER_ID,
+)
 CROSSING_PAPER_VARIANT = StrategyVariant(
     CROSSING_PAPER_ID, STRATEGY_FAMILY_SINGLE, ORDER_TYPE_FAK,
     "已实现", "待前向验证", "仅模拟 · 近30秒现价变化与买入方向一致，60秒均价仍在开盘线另一侧",
@@ -220,7 +231,7 @@ def selected_strategy_variants(raw_variant_ids: str | None) -> tuple[StrategyVar
         return tuple()
     available = (*STRATEGY_VARIANTS, FORECAST_PAPER_VARIANT, FORECAST_EARLY_PAPER_VARIANT,
                  FORECAST_LIMIT_060_PAPER_VARIANT, FORECAST_LIMIT_CONTROL_PAPER_VARIANT,
-                 CROSSING_PAPER_VARIANT, CROSSING_CONTROL_VARIANT)
+                 CROSSING_PAPER_VARIANT, CROSSING_CONTROL_VARIANT, CALIBRATED_PAPER_VARIANT)
     by_id = {variant.variant_id: variant for variant in available}
     unknown = sorted(wanted.difference(by_id))
     if unknown:

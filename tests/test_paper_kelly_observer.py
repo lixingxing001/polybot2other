@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -12,7 +13,9 @@ import pytest
 
 from polybot2other.kelly_observer_quotes import ObserverQuotes
 from polybot2other.models import MarketRound
-from polybot2other.paper_kelly_observer import IDENTITY, SOURCE, Observer, encode, publish, source_connection
+from polybot2other.paper_kelly_observer import (
+    IDENTITY, SOURCE, KellyPublicExchange, Observer, encode, publish, source_connection,
+)
 from polybot2other.web import Handler
 
 
@@ -36,7 +39,7 @@ class PublicBooks:
 
     def rest_book(self, token):
         self.calls.append((self.clock[0], token))
-        return {"token_id": token, "tick_size": "0.01", "min_order_size": 5, "best_ask": self.ask,
+        return {"token_id": token, "condition_id": "C", "tick_size": "0.01", "min_order_size": 5, "best_ask": self.ask,
                 "best_bid": self.ask-.01, "bids": [{"price": self.ask-.01, "size": self.size}],
                 "asks": [{"price": self.ask, "size": self.size}],
                 "source_ms": (self.clock[0]-self.age)*1000, "received_ms": (self.clock[0]-self.receipt_lag)*1000}
@@ -329,6 +332,56 @@ def test_prepared_quotes_identity_freshness_parallel_fallback_and_independent_ar
         exchange.market_info.side_effect, exchange.rest_book.side_effect = metadata, depth
         _, cold = quotes.entry(market, "Up", "U")
         assert cold["best_ask"] == .91
+
+
+@pytest.mark.parametrize("issue", [None, "wrong-condition", "wrong-token", "future-version", "size-change"])
+def test_public_v2_book_from_entry_through_independent_arrival(case, monkeypatch, issue):
+    observer, writer, clock, fixture = case
+    monkeypatch.setattr(time, "time", lambda:clock[0])
+    rest = object.__new__(KellyPublicExchange)
+    rest._reader = Mock()
+    rest._reader.settings.clob_url = "https://public.test"
+    rest.market_info = fixture.market_info
+    wire = {"asset_id": "U", "market": "C", "version": "v2", "min_order_size": "5", "tick_size": "0.01",
+            "bids": [{"size":"100", "price":"0.60"}], "asks": [{"size":"100", "price":"0.61"}]}
+    def get_book(url, *, params):
+        assert url == "https://public.test/book" and params == {"token_id":"U"}
+        response = Mock()
+        response.json.return_value = {**wire, "timestamp":str(clock[0]*1000)}
+        return response
+    rest._reader.http.get.side_effect = get_book
+    feed = SimpleNamespace(lock=threading.Lock(), market=None)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        observer.exchange = ObserverQuotes(rest, feed, pool, lambda:clock[0])
+        add(writer)
+        observer.step()
+        assert observer.summary()["pending"] == 1
+        # Use a second, independently fetched book at arrival; a changed rule or identity cannot fill.
+        clock[0] += 1.15
+        if issue == "wrong-condition":
+            wire["market"] = "other"
+        elif issue == "wrong-token":
+            wire["asset_id"] = "D"
+        elif issue == "future-version":
+            wire["version"] = "unsupported"
+        elif issue == "size-change":
+            wire["min_order_size"] = "20"
+        wire["bids"][0]["price"] = "0.57"
+        wire["asks"][0]["price"] = "0.58"
+        observer.step()
+        assert rest._reader.http.get.call_count == 2
+        clock[0] += 3
+        observer.step()
+        row = observer.db.execute("SELECT * FROM observations").fetchone()
+        if issue:
+            assert row["state"] == "NO_EVIDENCE" and row["quantity"] == 0
+            assert "模拟盘口" in row["reason"]
+        else:
+            assert row["state"] == "OPEN" and row["quantity"] > 0
+            assert json.loads(row["submission_book"])["best_ask"] == .61
+            arrival = json.loads(row["arrival_book"])
+            assert arrival["best_ask"] == .58 and arrival["condition_id"] == "C"
+            assert arrival["received_ms"] >= row["due"]*1000
 
 
 def test_public_status_route_reads_atomic_ledger_and_flags_staleness(case, tmp_path, monkeypatch):

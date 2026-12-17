@@ -273,8 +273,6 @@ class CopyLiveWorker:
             return
         self._since = self.clock()
         self._stop.clear()
-        with self.ledger.connection(write=True) as db:
-            db.execute("UPDATE signals SET state='STOPPED',allocation=0 WHERE state='WAIT'")
         self._thread = threading.Thread(target=self._loop, name="live-tsamam-copy", daemon=True)
         self._thread.start()
 
@@ -385,11 +383,12 @@ class CopyLiveWorker:
         from .copy_live_broker import CopyUnsupported, CopyWait
 
         latest = group[-1]
+        # Keep durable allocations on restart. Only a new fill for this token and side
+        # can release them; ingest still expires each allocation at its original deadline.
+        if latest["at"] <= self._since or not 0 <= self.clock() - latest["at"] <= FOLLOW_SECS:
+            return False
         signal = json.loads(latest["payload"])
         signal["price"] = (min if signal["side"] == "BUY" else max)(r["price"] for r in group)
-        # Only a new, timely public fill can release accumulated amounts.
-        if not 0 <= self.clock() - latest["at"] <= FOLLOW_SECS:
-            return False
         limits, free = self._funds()
         with self.ledger.connection() as db:
             amount, first_buy_cap = self._budget(db, group, limits, free, equity)

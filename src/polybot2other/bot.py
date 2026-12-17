@@ -52,6 +52,8 @@ from .execution import (
 from .evidence import MarketEvidenceScout
 from .shared_market_inputs import MarketInputs
 from .experiments import (
+    CALIBRATED_LOSS_LIMIT,
+    CALIBRATED_PAPER_ID,
     CROSSING_LOSS_LIMITS,
     FORECAST_PAPER_NAMES,
     ANTI_BOT_GUARD_MODE_NONE,
@@ -7009,6 +7011,10 @@ class StrategyExperimentRunner:
                 store = OptimizedTradeStore(variant_settings.db_path, variant_settings.initial_balance)
                 variant_settings = replace(variant_settings, initial_balance=store.account()["initial_balance"])
                 bot = PlusMainBot(variant_settings, store)
+            elif variant.variant_id == CALIBRATED_PAPER_ID:
+                from .calibrated_paper import CalibratedPaperBot, CalibratedTradeStore
+                store = CalibratedTradeStore(variant_settings.db_path, variant_settings.initial_balance)
+                bot = CalibratedPaperBot(variant_settings, store)
             elif variant.variant_id in CROSSING_LOSS_LIMITS:
                 from .crossing_paper_bot import CrossingPaperBot, CrossingTradeStore
                 store = CrossingTradeStore(variant_settings.db_path, variant_settings.initial_balance)
@@ -7061,9 +7067,12 @@ class StrategyExperimentRunner:
             if variant.strategy_family in {STRATEGY_FAMILY_PAIR, STRATEGY_FAMILY_LLM_SUPER_AGENT}
             else settings.max_open_trades
         )
-        if variant.variant_id in FORECAST_PAPER_NAMES or variant.variant_id in CROSSING_LOSS_LIMITS:
+        if (variant.variant_id in FORECAST_PAPER_NAMES or variant.variant_id in CROSSING_LOSS_LIMITS
+                or variant.variant_id == CALIBRATED_PAPER_ID):
             # 候选共用行情，资金与滚动24小时已实现净亏损额度取各自独立配置。
             max_daily_loss = CROSSING_LOSS_LIMITS.get(variant.variant_id, 15.0)
+            if variant.variant_id == CALIBRATED_PAPER_ID:
+                max_daily_loss = CALIBRATED_LOSS_LIMIT
             return replace(
                 settings, db_path=db_path, initial_balance=100.0, stake_dollars=5.0,
                 max_open_trades=1, max_daily_loss=max_daily_loss, paper_entry_order_type=variant.order_type,

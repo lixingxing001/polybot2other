@@ -89,6 +89,41 @@ def test_common_opportunity_subset_is_distinct_from_actual_ledger_totals():
     assert "确认未入场" in html
 
 
+def test_pullback_shadow_renders_only_the_new_snapshot_and_pairs():
+    data = snapshot_fixture()
+    assert "到价重估 · 前向模拟" not in fragment(data)
+    data["pullback_shadow"] = {
+        "candidates": 46, "labeled": 44, "comparable": 6, "no_evidence": 2,
+        "start_at": data["start_at"], "max_budget": 5, "rows": [
+            {"label": "首报概率", "settled_trades": 5, "win_rate": 60, "realized_pnl": 2.12,
+             "max_drawdown": 3.5},
+            {"label": "到价重估", "settled_trades": 0, "win_rate": None, "realized_pnl": 0,
+             "max_drawdown": 0}
+        ],
+        "latest": {"side": "Down", "at": data["as_of"], "origin_p": .7, "p_conservative": .49,
+                   "training_markets": 34, "validation_markets": 17, "reason": '<img src=x>'},
+    }
+    panel = fragment(data).split('<section class="panel" aria-label="到价重估对照">')[1].split('</section>')[0]
+    assert '同额已结配对</span><strong>6</strong>' in panel
+    assert '缺少成交证据</span><strong>2</strong>' in panel
+    assert '单笔最高 $5.00' in panel
+    assert '<td>60.00%</td>' in panel and '+$2.12' in panel and '$3.50' in panel
+    assert '<td>0</td><td>—</td><td><span class="muted">$0.00</span>' in panel
+    assert '看跌' in panel and '到价保守概率 49.00%' in panel
+    assert '前向验证 17 场' in panel and '&lt;img src=x&gt;' in panel and '<img' not in panel
+
+
+def test_pullback_shadow_without_comparable_outcomes_displays_learning_status():
+    data = snapshot_fixture()
+    data["pullback_shadow"] = {"candidates": 12, "labeled": 11, "comparable": 0, "no_evidence": 1,
+                               "rows": [{"label": "首报概率", "settled_trades": 0, "win_rate": None,
+                                         "realized_pnl": 0, "max_drawdown": 0}]}
+    panel = fragment(data).split('<section class="panel" aria-label="到价重估对照">')[1].split('</section>')[0]
+    assert '尚无已结配对样本，暂时无法判断重估效果' in panel
+    assert '首报概率</th><td>0</td><td>—</td><td>—</td><td>—</td>' in panel
+    assert '$0.00' not in panel
+
+
 def test_execution_nested_attempt_exposes_actual_sizing_and_skip_reason():
     data = snapshot_fixture()
     data["accounts"][0]["sizing"] = {"fraction": .1, "last_attempt": {

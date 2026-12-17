@@ -7,6 +7,18 @@ import httpx
 from .managed_live_book import fresh_book
 
 
+def quote_issue(exc):
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"公开行情接口返回 HTTP {exc.response.status_code}"
+    if isinstance(exc, (httpx.TransportError, OSError)):
+        return "公开行情连接失败"
+    if str(exc) == "Public market metadata refresh is unavailable":
+        return "官方市场交易规则暂不可读"
+    if isinstance(exc, ValueError) and str(exc).startswith(("模拟盘口", "模拟交易需要")):
+        return str(exc)
+    return "官方市场或盘口数据无法验证"
+
+
 class ObserverQuotes:
     def __init__(self, exchange, feed, pool, clock=time.time):
         self.exchange, self.feed, self.pool, self.clock = exchange, feed, pool, clock
@@ -63,13 +75,16 @@ class ObserverQuotes:
             rule = self.feed.rules.get(side, {})
             # WS frames carry depth, but minimum size and tick come from the official book.
             if (rule.get("token_id") != token or not 0 <= now - self.feed.rules_checked_at <= 45
+                    or book.get("condition_id", market.condition_id) != market.condition_id
                     or not fresh_book(book, token, now, source_age=1000, receive_age=500)
                     or ("tick_size" in book and book["tick_size"] != rule["tick_size"])
                     or ("min_order_size" in book and book["min_order_size"] != rule["min_order_size"])):
                 return None
-            return {**rule, **book}
+            return {**rule, **book, "condition_id": market.condition_id}
 
     def entry(self, market, side, token):
+        if (side, token) not in (("Up", market.up_token), ("Down", market.down_token)):
+            raise ValueError("模拟盘口代币与信号方向不匹配")
         book = self.cached_book(market, side, token)
         pending = None if book else self.pool.submit(self.exchange.rest_book, token)
         try:

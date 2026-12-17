@@ -28,9 +28,6 @@ ACTIVE_ORDER_STATES = ("PREPARED", "SUBMITTING", "PENDING", "UNKNOWN", "QUARANTI
 BUDGET_ERROR = "官方成交费用超出预算，需核对"
 BUDGET_TOLERANCE_MICROS = 10
 OPTIMIZED_LIVE = "MAIN_OPTIMIZED"
-# 从本次实盘预算生效时起独立核算。单位为美元，单笔包含吃单费。
-OPTIMIZED_PRINCIPAL = 100.0
-OPTIMIZED_MAX_ORDER = 5.0
 
 
 class IncompleteFillReceipt(RuntimeError):
@@ -44,6 +41,8 @@ def defaults():
                                 "max_daily_loss": 6.0 if key == "VALUE_CONFIRM_V1" else 30.0 if key == "MAIN_OPTIMIZED_PLUS" else 21.0,
                                 "take_profit_pct": 20.0, "stop_loss_pct": 40.0}
                            for key in STRATEGIES}}
+    # 仅为新账本或缺少该字段的旧配置提供初值，已有单笔金额和开关由迁移逻辑保留。
+    config["strategies"][OPTIMIZED_LIVE]["principal_dollars"] = 100.0
     config["strategies"][EXIT_SETTLE_LIVE].update(max_open_trades=1, max_daily_loss=15.0)
     config["strategies"][first_strong.KEY].update(stake_dollars=first_strong.BUDGET,
         max_open_trades=first_strong.SLOTS, max_daily_loss=15.0)
@@ -54,6 +53,15 @@ def finite(value, low=0, high=1_000_000):
     if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or not low <= value <= high:
         raise ValueError(f"金额/参数须为 {low} 至 {high} 之间的有限数字")
     return float(value)
+
+
+def optimized_budget(rule, realized, due, exposure):
+    """模拟和实盘共用美元预算规则，各自扣除亏损、待兑付和持仓占用，盈利不提高本金上限。"""
+    principal = finite(rule["principal_dollars"], .1)
+    stake = finite(rule["stake_dollars"], .1, 10000)
+    cash = min(principal, principal + realized - due) - exposure
+    return {"principal": principal, "max_order": stake, "realized_since_start": realized,
+            "pending_redemption": due, "committed": exposure, "available": max(0., round(cash, 6))}
 
 
 def _settlement_curve_points(points, max_points=1200):
@@ -230,6 +238,8 @@ class ManagedLiveStore:
                         if not isinstance(value, bool):
                             raise ValueError("策略开关须为 true/false")
                         config["strategies"][key][field] = value
+                    elif field == "principal_dollars" and key == OPTIMIZED_LIVE:
+                        config["strategies"][key][field] = round(finite(value, .1), 2)
                     elif field == "max_open_trades":
                         number = finite(value, 1, first_strong.SLOTS if key == first_strong.KEY else 10)
                         if int(number) != number:
@@ -239,6 +249,10 @@ class ManagedLiveStore:
                         low, high = (.1, 10000) if field == "stake_dollars" else (1, 99) if field == "stop_loss_pct" else (1, 1000) if field == "take_profit_pct" else (0, 100000)
                         config["strategies"][key][field] = round(finite(value, low, high), 2)
                 settings = config["strategies"][key]
+                if (key == OPTIMIZED_LIVE and ("stake_dollars" in values or "principal_dollars" in values
+                                               or values.get("enabled"))
+                        and settings["stake_dollars"] > settings["principal_dollars"]):
+                    raise ValueError("单笔含费金额不能超过本策略的本金上限")
                 if settings["max_daily_loss"] and settings["stake_dollars"] > settings["max_daily_loss"]:
                     raise ValueError("单笔金额不能超过本策略的每日亏损限额")
             config["revision"] += 1
@@ -268,14 +282,17 @@ class ManagedLiveStore:
 
     def prepare_order(self, external_id, strategy_id, market, token_id, outcome, action,
                       limit_price, cash=0, shares=0, position_id=None, reason="", now=None, adaptive_decision=None,
-                      fast_decision=None, plus_decision=None, execution_context=None):
+                      fast_decision=None, plus_decision=None, execution_context=None, settings_revision=None):
         now = time.time() if now is None else now
         with self.lock, self.conn:
             if strategy_id == OPTIMIZED_LIVE and action == "BUY":
                 # 先取得数据库写锁再查额度。部分成交、重试和第二个连接都只能使用剩余额度。
                 if not self.conn.in_transaction:
                     self.conn.execute("BEGIN IMMEDIATE")
-                if not 0 < finite(cash) <= OPTIMIZED_MAX_ORDER or cash > self.optimized_capital()["available"]:
+                if settings_revision is not None and self.config()["revision"] != settings_revision:
+                    raise ValueError("金额或风险设置已变化，取消原实盘预算预留")
+                capital = self.optimized_capital()
+                if not 0 < finite(cash) <= capital["max_order"] or cash > capital["available"]:
                     raise ValueError("主账户优化版独立实盘资金或单笔含费额度不足")
             context_json = None
             if execution_context is not None:
@@ -490,10 +507,8 @@ class ManagedLiveStore:
                 (baseline["started_at"], OPTIMIZED_LIVE)).fetchone()
             exposure = self.risk_usage(OPTIMIZED_LIVE)["loss_exposure"]
             settled = round(pnl - baseline["starting_pnl"], 6)
-            cash = min(OPTIMIZED_PRINCIPAL, OPTIMIZED_PRINCIPAL + settled - due) - exposure
-            return {"principal": OPTIMIZED_PRINCIPAL, "max_order": OPTIMIZED_MAX_ORDER,
-                    "started_at": baseline["started_at"], "realized_since_start": settled,
-                    "pending_redemption": due, "committed": exposure, "available": max(0., round(cash,6))}
+            rule = self.config()["strategies"][OPTIMIZED_LIVE]
+            return {"started_at": baseline["started_at"], **optimized_budget(rule, settled, due, exposure)}
 
     def optimized_pending_redemptions(self):
         with self.lock:
